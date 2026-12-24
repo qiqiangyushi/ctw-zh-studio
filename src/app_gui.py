@@ -26,6 +26,15 @@ from core_catalog import (
     ItemEntry,
     load_item_catalog,
 )
+from core_save import (
+    SaveFileInfo,
+    SaveItemRecord,
+    default_saves_root,
+    parse_save_inventory,
+    restore_save_backup,
+    save_inventory_changes,
+    scan_save_files,
+)
 from core_scanner import (
     GameInstall,
     inspect_install,
@@ -61,7 +70,7 @@ from core_tweaker import (
     save_world_quick,
 )
 
-APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.1.1"
+APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.2.0"
 
 
 class ScrollableFrame(ttk.Frame):
@@ -154,6 +163,23 @@ class CTWStudioApp(tk.Tk):
         self._grid_img_refs: list = []
         self._list_img_refs_map: Dict[str, list] = {"quest": [], "start": []}
 
+        # Save inventory editor state
+        self.save_infos: List[SaveFileInfo] = []
+        self.current_sav_path: Optional[Path] = None
+        self.sav_records: Dict[str, SaveItemRecord] = {}
+        self.sav_order: List[str] = []
+        self.sav_pending: Dict[str, int] = {}
+        self.sav_filtered: List[str] = []
+        self.sav_combo_var = tk.StringVar()
+        self.sav_only_owned = tk.BooleanVar(value=True)
+        self.sav_search_var = tk.StringVar(value="")
+        self.sav_cat_var = tk.StringVar(value="all")
+        self.sav_page = 0
+        self.sav_page_size = 48  # 6 cols x 8 rows
+        self.sav_selected_id: Optional[str] = None
+        self.sav_qty_var = tk.StringVar(value="0")
+        self._sav_img_refs: list = []
+
         self._setup_style()
         self._build_top_bar()
         self._build_tabs()
@@ -217,6 +243,7 @@ class CTWStudioApp(tk.Tk):
         self._build_tab_worker_skills()
         self._build_tab_multipliers()
         self._build_tab_world_rewards()
+        self._build_tab_save_editor()
 
     def _build_status_bar(self):
         bar = ttk.Frame(self, padding=(12, 4, 12, 8))
@@ -555,6 +582,73 @@ class CTWStudioApp(tk.Tk):
         self.bp_grid_wrap.pack(fill="both", expand=True)
 
     # ------------------------------------------------------------------
+    # Tab 6: Save Inventory Viewer & Direct Editor (.sav)
+    # ------------------------------------------------------------------
+
+    def _build_tab_save_editor(self):
+        tab = ttk.Frame(self.nb, padding=8)
+        self.nb.add(tab, text="  存档背包直改  ")
+
+        # Top save selector row
+        top = ttk.Frame(tab)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(top, text="选择存档：", font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        self.sav_combo = ttk.Combobox(top, textvariable=self.sav_combo_var, state="readonly", width=58)
+        self.sav_combo.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        self.sav_combo.bind("<<ComboboxSelected>>", self._on_select_save)
+        ttk.Button(top, text="刷新存档", command=self._refresh_saves).pack(side="left", padx=2)
+        ttk.Button(top, text="打开存档目录", command=self._open_saves_dir).pack(side="left", padx=2)
+        ttk.Button(top, text="还原此存档", command=self._restore_current_save).pack(side="left", padx=2)
+
+        # Filter row
+        frow = ttk.Frame(tab)
+        frow.pack(fill="x", pady=(0, 6))
+        ttk.Checkbutton(
+            frow, text="仅显示当前有库存 (>0)", variable=self.sav_only_owned,
+            command=lambda: self._filter_save_items(reset_page=True),
+        ).pack(side="left", padx=(0, 10))
+        ttk.Label(frow, text="搜索：").pack(side="left")
+        se = ttk.Entry(frow, textvariable=self.sav_search_var, width=22)
+        se.pack(side="left", padx=(2, 4))
+        self.sav_search_var.trace_add("write", lambda *_: self._filter_save_items(reset_page=True))
+        ttk.Button(frow, text="清空", width=5, command=lambda: self.sav_search_var.set("")).pack(side="left", padx=(0, 10))
+
+        for cid, clbl in CATEGORY_LABELS:
+            ttk.Button(frow, text=clbl, command=lambda c=cid: self._set_sav_category(c)).pack(side="left", padx=1)
+
+        # Pinned bottom editor bar (packed BEFORE scrollable grid so always visible!)
+        edit_bar = ttk.LabelFrame(tab, text="选中物品修改（改完务必点右侧「保存修改到存档」；建议先退出游戏或保存后重读档）", style="Section.TLabelframe", padding=8)
+        edit_bar.pack(side="bottom", fill="x", pady=(6, 0))
+        self.sav_sel_lbl = ttk.Label(edit_bar, text="点击上方任意物品图标修改数量", width=30, anchor="w")
+        self.sav_sel_lbl.pack(side="left", padx=(0, 8))
+        ttk.Button(edit_bar, text="-1", width=3, command=lambda: self._bump_sav_qty(-1)).pack(side="left", padx=1)
+        ttk.Entry(edit_bar, textvariable=self.sav_qty_var, width=9, justify="center").pack(side="left", padx=2)
+        ttk.Button(edit_bar, text="+1", width=3, command=lambda: self._bump_sav_qty(1)).pack(side="left", padx=1)
+        for q in (0, 50, 99, 999, 9999):
+            ttk.Button(edit_bar, text=str(q), width=5, command=lambda n=q: self._set_sav_quick_qty(n)).pack(side="left", padx=1)
+        ttk.Button(edit_bar, text="暂存", width=5, command=self._stage_sav_qty).pack(side="left", padx=(6, 8))
+        self.sav_pending_lbl = ttk.Label(edit_bar, text="待保存: 0", foreground="#b45309")
+        self.sav_pending_lbl.pack(side="left", padx=(0, 8))
+        ttk.Button(edit_bar, text="保存修改到存档", style="Accent.TButton", command=self._commit_save_edits).pack(side="right")
+
+        # Pinned pagination bar
+        p_row = ttk.Frame(tab)
+        p_row.pack(side="bottom", fill="x", pady=(4, 0))
+        ttk.Button(p_row, text="◀ 上一页", width=9, command=lambda: self._turn_sav_page(-1)).pack(side="left")
+        self.sav_page_lbl = ttk.Label(p_row, text="0 / 0")
+        self.sav_page_lbl.pack(side="left", expand=True)
+        ttk.Button(p_row, text="下一页 ▶", width=9, command=lambda: self._turn_sav_page(1)).pack(side="right")
+
+        # Scrollable dark backpack grid
+        self.sav_grid_sf = ScrollableFrame(tab, bg="#262930")
+        self.sav_grid_sf.pack(fill="both", expand=True)
+        self.sav_grid_wrap = tk.Frame(self.sav_grid_sf.inner, bg="#262930", padx=6, pady=6)
+        self.sav_grid_wrap.pack(fill="both", expand=True)
+
+        # Initial load of saves list
+        self.after(250, self._refresh_saves)
+
+    # ------------------------------------------------------------------
     # Logging & threading helpers
     # ------------------------------------------------------------------
 
@@ -689,6 +783,9 @@ class CTWStudioApp(tk.Tk):
             wq = read_world_quick(d)
             for k, v in self.world_vars.items():
                 v.set(wq.get(k, ""))
+
+            if self.current_sav_path is not None:
+                self._filter_save_items(reset_page=False)
         except Exception as exc:
             self.log(f"[读取提示] 部分参数加载失败：{exc}")
 
@@ -1055,6 +1152,213 @@ class CTWStudioApp(tk.Tk):
         save_world_quick(d, {k: v.get() for k, v in self.world_vars.items()})
         self.log("已保存 data/world.xml 常用世界参数。")
         messagebox.showinfo("已保存", "world.xml 参数已保存并通过 XML 校验！")
+
+    # ------------------------------------------------------------------
+    # Save Inventory Viewer & Editor actions
+    # ------------------------------------------------------------------
+
+    def _refresh_saves(self):
+        infos = scan_save_files()
+        self.save_infos = infos
+        if not infos:
+            self.sav_combo["values"] = []
+            self.sav_combo_var.set("")
+            self.sav_page_lbl.config(text="未找到存档")
+            return
+        self.sav_combo["values"] = [i.display_text() for i in infos]
+        keep_idx = 0
+        if self.current_sav_path is not None:
+            for idx, i in enumerate(infos):
+                if i.path == self.current_sav_path:
+                    keep_idx = idx
+                    break
+        self.sav_combo.current(keep_idx)
+        self._load_save_file(infos[keep_idx].path)
+
+    def _on_select_save(self, _e=None):
+        idx = self.sav_combo.current()
+        if 0 <= idx < len(self.save_infos):
+            if self.sav_pending and not messagebox.askyesno("未保存修改", "切换存档会丢弃当前未保存的修改，确定继续吗？"):
+                return
+            self._load_save_file(self.save_infos[idx].path)
+
+    def _load_save_file(self, sav_path: Path):
+        try:
+            _info, records = parse_save_inventory(sav_path)
+        except Exception as exc:
+            messagebox.showerror("读取存档失败", str(exc))
+            return
+        self.current_sav_path = sav_path
+        self.sav_records = {r.item_id: r for r in records}
+        self.sav_order = [r.item_id for r in records]
+        self.sav_pending = {}
+        self.sav_selected_id = None
+        self.sav_pending_lbl.config(text="待保存: 0")
+        self._filter_save_items(reset_page=True)
+
+    def _open_saves_dir(self):
+        d = default_saves_root()
+        if d.is_dir():
+            os.startfile(str(d))
+
+    def _set_sav_category(self, cid: str):
+        self.sav_cat_var.set(cid)
+        self._filter_save_items(reset_page=True)
+
+    def _effective_sav_qty(self, item_id: str) -> int:
+        if item_id in self.sav_pending:
+            return self.sav_pending[item_id]
+        rec = self.sav_records.get(item_id)
+        return rec.count if rec else 0
+
+    def _filter_save_items(self, reset_page: bool = False):
+        only_owned = self.sav_only_owned.get()
+        cat = self.sav_cat_var.get()
+        kw = self.sav_search_var.get().strip().lower()
+        out = []
+        for item_id in self.sav_order:
+            qty = self._effective_sav_qty(item_id)
+            if only_owned and qty <= 0 and item_id not in self.sav_pending:
+                continue
+            it = self.catalog_map.get(item_id)
+            if cat != "all" and (it is None or it.category != cat):
+                continue
+            cn = it.cn_name if it else item_id
+            if kw and (kw not in cn.lower() and kw not in item_id.lower()):
+                continue
+            out.append(item_id)
+        self.sav_filtered = out
+        if reset_page:
+            self.sav_page = 0
+        self._render_sav_grid()
+
+    def _turn_sav_page(self, delta: int):
+        total_pages = max(1, (len(self.sav_filtered) + self.sav_page_size - 1) // self.sav_page_size)
+        self.sav_page = max(0, min(total_pages - 1, self.sav_page + delta))
+        self._render_sav_grid()
+        self.sav_grid_sf.scroll_to_top()
+
+    def _render_sav_grid(self):
+        for w in self.sav_grid_wrap.winfo_children():
+            w.destroy()
+        self._sav_img_refs.clear()
+
+        total = len(self.sav_filtered)
+        total_pages = max(1, (total + self.sav_page_size - 1) // self.sav_page_size)
+        if self.sav_page >= total_pages:
+            self.sav_page = total_pages - 1
+        start = self.sav_page * self.sav_page_size
+        page_ids = self.sav_filtered[start : start + self.sav_page_size]
+        self.sav_page_lbl.config(text=f"第 {self.sav_page + 1}/{total_pages} 页（共 {total} 项）")
+
+        if not page_ids:
+            tk.Label(self.sav_grid_wrap, text="没有符合筛选条件的物品（可取消“仅显示有库存”搜索全部物品）", bg="#262930", fg="#9ca3af").pack(pady=40)
+            return
+
+        cols = 6
+        for c in range(cols):
+            self.sav_grid_wrap.grid_columnconfigure(c, weight=1, uniform="savslot")
+
+        for i, item_id in enumerate(page_ids):
+            r, c = divmod(i, cols)
+            qty = self._effective_sav_qty(item_id)
+            is_sel = (item_id == self.sav_selected_id)
+            is_mod = (item_id in self.sav_pending)
+            bg = "#3b4e6b" if is_sel else ("#4a3b2a" if is_mod else "#343942")
+            border = "#60a5fa" if is_sel else ("#f59e0b" if is_mod else "#4b5260")
+            slot = tk.Frame(self.sav_grid_wrap, bg=bg, highlightbackground=border, highlightthickness=1, padx=4, pady=4, cursor="hand2")
+            slot.grid(row=r, column=c, sticky="nsew", padx=2, pady=2)
+
+            it = self.catalog_map.get(item_id)
+            img = self.icon_cache_grid.get(it.icon_path) if it else None
+            if img is not None:
+                self._sav_img_refs.append(img)
+                icon_lbl = tk.Label(slot, image=img, bg=bg, cursor="hand2")
+            else:
+                icon_lbl = tk.Label(slot, text="?", bg=bg, fg="#9ca3af", width=4, height=2, cursor="hand2")
+            icon_lbl.pack()
+
+            cn = it.cn_name if it else item_id
+            short = cn if len(cn) <= 6 else cn[:6] + "…"
+            name_lbl = tk.Label(slot, text=short, bg=bg, fg="#f3f4f6", font=("Microsoft YaHei UI", 8), cursor="hand2")
+            name_lbl.pack()
+
+            qty_fg = "#fde047" if is_mod else ("#86efac" if qty > 0 else "#9ca3af")
+            qty_lbl = tk.Label(slot, text=f"×{qty}", bg=bg, fg=qty_fg, font=("Microsoft YaHei UI", 8, "bold"), cursor="hand2")
+            qty_lbl.pack()
+
+            tip_txt = f"{cn} ({item_id})\n当前数量：{qty}"
+            if it and it.desc:
+                tip_txt += f"\n{it.desc}"
+            for wg in (slot, icon_lbl, name_lbl, qty_lbl):
+                wg.bind("<Button-1>", lambda _e, nid=item_id: self._select_sav_item(nid))
+                _ToolTip(wg, tip_txt)
+
+    def _select_sav_item(self, item_id: str):
+        self.sav_selected_id = item_id
+        it = self.catalog_map.get(item_id)
+        cn = it.cn_name if it else item_id
+        self.sav_sel_lbl.config(text=f"{cn} ({item_id})")
+        self.sav_qty_var.set(str(self._effective_sav_qty(item_id)))
+        self._render_sav_grid()
+
+    def _bump_sav_qty(self, delta: int):
+        if not self.sav_selected_id:
+            return
+        try:
+            cur = int(float(self.sav_qty_var.get().strip()))
+        except ValueError:
+            cur = self._effective_sav_qty(self.sav_selected_id)
+        new_q = max(0, cur + delta)
+        self.sav_qty_var.set(str(new_q))
+        self._stage_sav_qty()
+
+    def _set_sav_quick_qty(self, q: int):
+        if not self.sav_selected_id:
+            return
+        self.sav_qty_var.set(str(q))
+        self._stage_sav_qty()
+
+    def _stage_sav_qty(self):
+        if not self.sav_selected_id:
+            messagebox.showinfo("提示", "请先点击一个物品图标。")
+            return
+        try:
+            new_q = max(0, min(99999999, int(float(self.sav_qty_var.get().strip()))))
+        except ValueError:
+            messagebox.showwarning("格式错误", "请输入合法的非负整数。")
+            return
+        orig_q = self.sav_records[self.sav_selected_id].count
+        if new_q == orig_q:
+            self.sav_pending.pop(self.sav_selected_id, None)
+        else:
+            self.sav_pending[self.sav_selected_id] = new_q
+        self.sav_pending_lbl.config(text=f"待保存: {len(self.sav_pending)}")
+        self._render_sav_grid()
+
+    def _commit_save_edits(self):
+        if not self.current_sav_path:
+            messagebox.showwarning("提示", "未选择存档文件。")
+            return
+        if not self.sav_pending:
+            messagebox.showinfo("提示", "当前没有待保存的修改。")
+            return
+        cnt = save_inventory_changes(self.current_sav_path, self.sav_pending)
+        self.log(f"已写入存档 {self.current_sav_path.name}：修改了 {cnt} 项资源（首次修改已自动创建 .ctwzh_orig 备份）。")
+        self._refresh_saves()
+        messagebox.showinfo("保存成功", f"已修改 {cnt} 项资源！\n（首次修改已自动备份为 .ctwzh_orig）\n\n如果游戏正开着，请重新读取存档即可生效。")
+
+    def _restore_current_save(self):
+        if not self.current_sav_path:
+            return
+        if not messagebox.askyesno("确认还原", f"确定从 .ctwzh_orig 备份还原\n{self.current_sav_path.name} 吗？"):
+            return
+        if restore_save_backup(self.current_sav_path):
+            self.log(f"已从备份还原存档：{self.current_sav_path.name}")
+            self._refresh_saves()
+            messagebox.showinfo("已还原", "存档已恢复为初次修改前的原版！")
+        else:
+            messagebox.showinfo("无备份", "该存档尚未创建 .ctwzh_orig 备份。")
 
 
 def main():
