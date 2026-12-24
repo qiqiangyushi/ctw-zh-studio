@@ -2,10 +2,12 @@
 
 mod annotator;
 mod catalog;
+mod i18n;
 mod save_ed;
 mod scanner;
 mod tweaker;
 mod ui;
+mod updater;
 
 use std::fs;
 use std::path::PathBuf;
@@ -128,9 +130,31 @@ pub fn resolve_palette(mode: ThemeMode) -> Palette {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub lang: i18n::Lang,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    #[serde(default)]
+    pub mirror_idx: usize,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::System,
+            lang: i18n::Lang::ZhCn,
+            auto_check_update: true,
+            mirror_idx: 1, // Cloudflare v4 recommended mirror
+        }
+    }
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -269,7 +293,7 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("CTW-ZHRust · 《打造世界》中文注释与可视化修改器 v2.0.1")
+            .with_title("CTW-ZHRust · v2.1.0")
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()

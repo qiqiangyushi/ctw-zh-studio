@@ -33,6 +33,10 @@ pub struct LocaleDicts {
 
 impl LocaleDicts {
     pub fn load(lang_dir: &Path) -> Self {
+        Self::load_with_col(lang_dir, "chinese")
+    }
+
+    pub fn load_with_col(lang_dir: &Path, col_name: &str) -> Self {
         let mut res = HashMap::new();
         let mut quests = HashMap::new();
         let mut beast = HashMap::new();
@@ -46,15 +50,15 @@ impl LocaleDicts {
                 for p in &files {
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     if name.starts_with("craft_resources") && name.ends_with(".csv") {
-                        read_csv_cn(p, &mut res);
+                        read_csv_col(p, col_name, &mut res);
                     } else if name.starts_with("local") && name.ends_with(".csv") {
-                        read_csv_cn(p, &mut local);
+                        read_csv_col(p, col_name, &mut local);
                     }
                 }
             }
-            read_csv_cn(&lang_dir.join("quests.csv"), &mut quests);
-            read_csv_cn(&lang_dir.join("beastiary_locale.csv"), &mut beast);
-            read_csv_cn(&lang_dir.join("tech_locale.csv"), &mut tech);
+            read_csv_col(&lang_dir.join("quests.csv"), col_name, &mut quests);
+            read_csv_col(&lang_dir.join("beastiary_locale.csv"), col_name, &mut beast);
+            read_csv_col(&lang_dir.join("tech_locale.csv"), col_name, &mut tech);
         }
 
         Self {
@@ -93,7 +97,7 @@ impl LocaleDicts {
     }
 }
 
-fn read_csv_cn(path: &Path, target: &mut HashMap<String, String>) {
+fn read_csv_col(path: &Path, col_name: &str, target: &mut HashMap<String, String>) {
     let Ok(raw) = fs::read_to_string(path) else {
         return;
     };
@@ -106,15 +110,29 @@ fn read_csv_cn(path: &Path, target: &mut HashMap<String, String>) {
     let Some(ki) = cols.iter().position(|c| c == "key") else {
         return;
     };
-    let Some(ci) = cols.iter().position(|c| c == "chinese") else {
+    let ci = cols
+        .iter()
+        .position(|c| c == col_name)
+        .or_else(|| cols.iter().position(|c| c == "english"))
+        .or_else(|| cols.iter().position(|c| c == "chinese"));
+    let Some(ci) = ci else {
         return;
     };
+    let fallback_en = cols.iter().position(|c| c == "english");
     for line in lines {
         let parts: Vec<&str> = line.split(';').collect();
-        if parts.len() > ki.max(ci) {
+        if parts.len() > ki {
             let k = parts[ki].trim();
-            let v = parts[ci].trim();
-            if !k.is_empty() && !v.is_empty() {
+            if k.is_empty() {
+                continue;
+            }
+            let mut v = parts.get(ci).copied().unwrap_or("").trim();
+            if v.is_empty() {
+                if let Some(ei) = fallback_en {
+                    v = parts.get(ei).copied().unwrap_or("").trim();
+                }
+            }
+            if !v.is_empty() {
                 target.entry(k.to_string()).or_insert_with(|| v.to_string());
             }
         }

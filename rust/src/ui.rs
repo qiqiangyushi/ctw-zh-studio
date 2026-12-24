@@ -18,6 +18,9 @@ use crate::tweaker::{
     save_quest_award, save_skills, save_starting_items, save_worker, save_world, DIFF_LABELS,
     EXP_ITEMS, FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
+use std::sync::mpsc::Receiver;
+use crate::i18n::{strings, Lang};
+use crate::updater::{build_exe_url, check_latest_async, open_url, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
 use crate::{apply_palette, resolve_palette, save_config, AppConfig, Palette, ThemeMode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,6 +98,11 @@ pub struct CtwApp {
     // Dwarves viewer
     dwarves: Vec<DwarfRecord>,
     selected_dwarf: usize,
+
+    // Updater state
+    update_rx: Option<Receiver<UpdateResult>>,
+    update_status: Option<UpdateResult>,
+    update_checking: bool,
 }
 
 impl CtwApp {
@@ -145,9 +153,15 @@ impl CtwApp {
             sav_qty: "0".to_string(),
             dwarves: Vec::new(),
             selected_dwarf: 0,
+            update_rx: None,
+            update_status: None,
+            update_checking: false,
         };
         app.rescan_games(false);
         app.refresh_saves();
+        if app.cfg.auto_check_update {
+            app.trigger_update_check();
+        }
         app
     }
 
@@ -176,7 +190,7 @@ impl CtwApp {
         self.game_dir = Some(path.clone());
         self.textures.clear();
         if path.join("data").is_dir() {
-            let dicts = LocaleDicts::load(&path.join("lang"));
+            let dicts = LocaleDicts::load_with_col(&path.join("lang"), self.cfg.lang.csv_column());
             self.catalog = load_item_catalog(&path, &dicts);
             self.catalog_map.clear();
             for (i, it) in self.catalog.iter().enumerate() {
@@ -261,6 +275,40 @@ impl CtwApp {
         self.pal = resolve_palette(mode);
         apply_palette(ctx, self.pal);
         save_config(&self.cfg);
+    }
+
+    fn set_lang(&mut self, lang: Lang) {
+        if self.cfg.lang == lang {
+            return;
+        }
+        self.cfg.lang = lang;
+        save_config(&self.cfg);
+        // Reload local item catalog names in the selected language!
+        if let Some(ref path) = self.game_dir.clone() {
+            if path.join("data").is_dir() {
+                let dicts = LocaleDicts::load_with_col(&path.join("lang"), lang.csv_column());
+                self.catalog = load_item_catalog(path, &dicts);
+                self.catalog_map.clear();
+                for (i, it) in self.catalog.iter().enumerate() {
+                    self.catalog_map.insert(it.item_id.clone(), i);
+                }
+            }
+        }
+    }
+
+    fn trigger_update_check(&mut self) {
+        self.update_checking = true;
+        self.update_rx = Some(check_latest_async());
+    }
+
+    fn poll_update(&mut self) {
+        if let Some(ref rx) = self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_status = Some(res);
+                self.update_checking = false;
+                self.update_rx = None;
+            }
+        }
     }
 
     /// Crisp vector-drawn icon button (no emoji tofu!) for Light / Dark / System.
@@ -360,6 +408,9 @@ impl CtwApp {
 
 impl eframe::App for CtwApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_update();
+        let tr = strings(self.cfg.lang);
+        let has_new_ver = matches!(self.update_status, Some(UpdateResult::Available { .. }));
         // Left Sidebar
         egui::SidePanel::left("sidebar")
             .exact_width(196.0)
@@ -382,31 +433,36 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.0.1").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.1.0").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
-                    egui::RichText::new("纯原生 Rust · 零 WebView")
+                    egui::RichText::new(tr.subtitle)
                         .size(11.0)
                         .color(self.pal.muted),
                 );
                 ui.add_space(16.0);
 
                 let nav_items = [
-                    (Page::Overview, "总览与注释"),
-                    (Page::ExpLevels, "经验与等级"),
-                    (Page::WorkerSkills, "矮人与技能"),
-                    (Page::Multipliers, "采集 / 掉落 / 合成"),
-                    (Page::BackpackRewards, "背包与奖励 / 世界"),
-                    (Page::SaveEditor, "存档背包直改"),
-                    (Page::Dwarves, "矮人装备面板"),
-                    (Page::Settings, "设置"),
+                    (Page::Overview, tr.nav_overview),
+                    (Page::ExpLevels, tr.nav_exp),
+                    (Page::WorkerSkills, tr.nav_worker),
+                    (Page::Multipliers, tr.nav_mul),
+                    (Page::BackpackRewards, tr.nav_bp),
+                    (Page::SaveEditor, tr.nav_save),
+                    (Page::Dwarves, tr.nav_dwarves),
+                    (Page::Settings, tr.nav_settings),
                 ];
                 for (p, label) in nav_items {
                     let active = self.page == p;
                     let fill = if active { self.pal.amber_soft } else { egui::Color32::TRANSPARENT };
                     let fg = if active { self.pal.amber_text } else { self.pal.pill_fg };
-                    let btn = egui::Button::new(egui::RichText::new(label).size(13.5).color(fg).strong())
+                    let display = if p == Page::Settings && has_new_ver {
+                        format!("{label}  [{}]", tr.update_badge)
+                    } else {
+                        label.to_string()
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(display).size(13.5).color(fg).strong())
                         .fill(fill)
                         .stroke(egui::Stroke::NONE)
                         .rounding(egui::Rounding::same(10.0))
@@ -441,7 +497,7 @@ impl eframe::App for CtwApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("游戏目录").strong());
+                    ui.label(egui::RichText::new(tr.game_dir).strong());
                     let cur_label = self
                         .installs
                         .get(self.selected_install)
@@ -469,10 +525,10 @@ impl eframe::App for CtwApp {
                         self.select_game(p);
                     }
 
-                    if ui.add(self.pill_btn("深度扫描", false)).clicked() {
+                    if ui.add(self.pill_btn(tr.deep_scan, false)).clicked() {
                         self.rescan_games(true);
                     }
-                    if ui.add(self.pill_btn("手动选择", false)).clicked() {
+                    if ui.add(self.pill_btn(tr.browse, false)).clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             if let Some(inst) = inspect_install(&folder, "手动") {
                                 self.installs.insert(0, inst);
@@ -483,15 +539,15 @@ impl eframe::App for CtwApp {
                             }
                         }
                     }
-                    if ui.add(self.pill_btn("打开目录", false)).clicked() {
+                    if ui.add(self.pill_btn(tr.open_dir, false)).clicked() {
                         if let Some(ref p) = self.game_dir {
                             Self::open_in_explorer(p);
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.theme_icon_btn(ui, ctx, ThemeMode::System, 28.0, "跟随系统");
-                        self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 28.0, "黑夜模式");
-                        self.theme_icon_btn(ui, ctx, ThemeMode::Light, 28.0, "白天模式");
+                        self.theme_icon_btn(ui, ctx, ThemeMode::System, 28.0, tr.tip_system);
+                        self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 28.0, tr.tip_dark);
+                        self.theme_icon_btn(ui, ctx, ThemeMode::Light, 28.0, tr.tip_light);
                     });
                 });
             });
@@ -537,7 +593,7 @@ impl eframe::App for CtwApp {
 
 impl CtwApp {
     fn draw_overview(&mut self, ui: &mut egui::Ui) {
-        ui.heading("总览与中文注释");
+        ui.heading(strings(self.cfg.lang).overview_title);
         ui.add_space(6.0);
 
         self.card_frame().show(ui, |ui| {
@@ -559,7 +615,7 @@ impl CtwApp {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.add(self.primary_btn("① 一键添加中文注释 + 汉化俄文")).clicked() {
+                if ui.add(self.primary_btn(strings(self.cfg.lang).btn_annotate)).clicked() {
                     if let Some(p) = self.game_dir.clone() {
                         let mut l = Vec::new();
                         match run_annotation_pipeline(&p, &mut l) {
@@ -571,7 +627,7 @@ impl CtwApp {
                         }
                     }
                 }
-                if ui.add(self.pill_btn("解包 main.pak", false)).clicked() {
+                if ui.add(self.pill_btn(strings(self.cfg.lang).btn_unpack, false)).clicked() {
                     if let Some(p) = self.game_dir.clone() {
                         let mut l = Vec::new();
                         match unpack_main_pak(&p, &mut l) {
@@ -583,14 +639,14 @@ impl CtwApp {
                         }
                     }
                 }
-                if ui.add(self.pill_btn("写入 MD 说明", false)).clicked() {
+                if ui.add(self.pill_btn(strings(self.cfg.lang).btn_docs, false)).clicked() {
                     if let Some(p) = self.game_dir.clone() {
                         let mut l = Vec::new();
                         copy_docs_to_game(&p, &mut l);
                         for m in l { self.log(m); }
                     }
                 }
-                if ui.add(self.pill_btn("一键还原原版", false)).clicked() {
+                if ui.add(self.pill_btn(strings(self.cfg.lang).btn_restore, false)).clicked() {
                     if let Some(p) = self.game_dir.clone() {
                         let mut l = Vec::new();
                         match restore_all_backups(&p, &mut l) {
@@ -607,7 +663,7 @@ impl CtwApp {
 
         ui.add_space(10.0);
         self.card_frame().show(ui, |ui| {
-            ui.label(egui::RichText::new("执行日志").strong());
+            ui.label(egui::RichText::new(strings(self.cfg.lang).log_title).strong());
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .max_height(ui.available_height() - 10.0)
@@ -621,7 +677,7 @@ impl CtwApp {
     }
 
     fn draw_exp_levels(&mut self, ui: &mut egui::Ui) {
-        ui.heading("经验与等级");
+        ui.heading(strings(self.cfg.lang).exp_title);
         ui.add_space(6.0);
         ui.columns(2, |cols| {
             self.card_frame().show(&mut cols[0], |ui| {
@@ -706,7 +762,7 @@ impl CtwApp {
     }
 
     fn draw_worker_skills(&mut self, ui: &mut egui::Ui) {
-        ui.heading("矮人属性与技能倍率");
+        ui.heading(strings(self.cfg.lang).worker_title);
         ui.add_space(6.0);
         ui.columns(2, |cols| {
             self.card_frame().show(&mut cols[0], |ui| {
@@ -763,7 +819,7 @@ impl CtwApp {
     }
 
     fn draw_multipliers(&mut self, ui: &mut egui::Ui) {
-        ui.heading("全局采集 / 掉落 / 合成 / 难度");
+        ui.heading(strings(self.cfg.lang).mul_title);
         ui.add_space(6.0);
 
         self.card_frame().show(ui, |ui| {
@@ -838,7 +894,7 @@ impl CtwApp {
     }
 
     fn draw_backpack_rewards(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("背包与奖励 / 世界参数");
+        ui.heading(strings(self.cfg.lang).bp_title);
         ui.add_space(4.0);
         ui.columns(2, |cols| {
             // Left: starting items, quest award, world params
@@ -1037,11 +1093,11 @@ impl CtwApp {
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.add(self.pill_btn("◀ 上一页", false)).clicked() && self.bp_page > 0 {
+                    if ui.add(self.pill_btn(strings(self.cfg.lang).prev_page, false)).clicked() && self.bp_page > 0 {
                         self.bp_page -= 1;
                     }
                     ui.label(format!("第 {}/{} 页（共 {} 件）", self.bp_page + 1, total_pages, filtered.len()));
-                    if ui.add(self.pill_btn("下一页 ▶", false)).clicked() && self.bp_page + 1 < total_pages {
+                    if ui.add(self.pill_btn(strings(self.cfg.lang).next_page, false)).clicked() && self.bp_page + 1 < total_pages {
                         self.bp_page += 1;
                     }
                 });
@@ -1122,7 +1178,7 @@ impl CtwApp {
     }
 
     fn draw_save_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("存档背包直改");
+        ui.heading(strings(self.cfg.lang).save_title);
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
@@ -1147,7 +1203,7 @@ impl CtwApp {
                 let p = self.saves[i].path.clone();
                 self.load_save(p);
             }
-            if ui.add(self.pill_btn("刷新", false)).clicked() { self.refresh_saves(); }
+            if ui.add(self.pill_btn(strings(self.cfg.lang).refresh_lbl, false)).clicked() { self.refresh_saves(); }
             if ui.add(self.pill_btn("打开存档目录", false)).clicked() {
                 Self::open_in_explorer(&default_saves_root());
             }
@@ -1166,7 +1222,7 @@ impl CtwApp {
         });
 
         ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut self.sav_only_owned, "仅显示有库存 (>0)").changed() {
+            if ui.checkbox(&mut self.sav_only_owned, strings(self.cfg.lang).only_owned).changed() {
                 self.sav_page = 0;
             }
             ui.label("搜索：");
@@ -1280,9 +1336,9 @@ impl CtwApp {
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.add(self.pill_btn("◀ 上一页", false)).clicked() && self.sav_page > 0 { self.sav_page -= 1; }
+            if ui.add(self.pill_btn(strings(self.cfg.lang).prev_page, false)).clicked() && self.sav_page > 0 { self.sav_page -= 1; }
             ui.label(format!("第 {}/{} 页（共 {} 项）", self.sav_page + 1, total_pages, filtered.len()));
-            if ui.add(self.pill_btn("下一页 ▶", false)).clicked() && self.sav_page + 1 < total_pages { self.sav_page += 1; }
+            if ui.add(self.pill_btn(strings(self.cfg.lang).next_page, false)).clicked() && self.sav_page + 1 < total_pages { self.sav_page += 1; }
         });
 
         self.card_frame().show(ui, |ui| {
@@ -1304,7 +1360,7 @@ impl CtwApp {
                     self.stage_sav_qty();
                 }
                 ui.label(egui::RichText::new(format!("待保存: {}", self.sav_pending.len())).color(self.pal.amber_text));
-                if ui.add(self.primary_btn("保存修改到存档")).clicked() {
+                if ui.add(self.primary_btn(strings(self.cfg.lang).save_btn)).clicked() {
                     if let Some(p) = self.sav_path.clone() {
                         match save_inventory_changes(&p, &self.sav_pending) {
                             Ok(n) => {
@@ -1341,7 +1397,7 @@ impl CtwApp {
     }
 
     fn draw_dwarves(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("矮人装备面板（纯只读检视 · 零存档风险）");
+        ui.heading(strings(self.cfg.lang).dwarf_title);
         ui.add_space(4.0);
         let male = self.dwarves.iter().filter(|d| d.creature_type == "worker").count();
         let female = self.dwarves.len().saturating_sub(male);
@@ -1585,59 +1641,214 @@ impl CtwApp {
     }
 
     fn draw_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("设置");
-        ui.add_space(8.0);
+        let tr = strings(self.cfg.lang);
+        ui.heading(tr.settings_title);
+        ui.add_space(6.0);
 
-        self.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("外观主题").size(15.0).strong());
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("点击图标立即切换并自动保存（也可在顶部右上角随时一键切换）")
-                    .color(self.pal.muted),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                self.theme_icon_btn(ui, ctx, ThemeMode::Light, 56.0, "白天模式");
+        egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
+            // 1. Theme switcher
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(tr.theme_section).size(15.0).strong());
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(tr.theme_hint).color(self.pal.muted));
                 ui.add_space(10.0);
-                self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 56.0, "黑夜模式");
-                ui.add_space(10.0);
-                self.theme_icon_btn(ui, ctx, ThemeMode::System, 56.0, "跟随系统");
-                ui.add_space(18.0);
-                let cur = match self.cfg.theme_mode {
-                    ThemeMode::Light => "当前：白天模式",
-                    ThemeMode::Dark => "当前：黑夜模式",
-                    ThemeMode::System => "当前：跟随系统",
-                };
-                ui.label(egui::RichText::new(cur).strong().color(self.pal.amber_text));
+                ui.horizontal(|ui| {
+                    self.theme_icon_btn(ui, ctx, ThemeMode::Light, 50.0, tr.tip_light);
+                    ui.add_space(8.0);
+                    self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 50.0, tr.tip_dark);
+                    ui.add_space(8.0);
+                    self.theme_icon_btn(ui, ctx, ThemeMode::System, 50.0, tr.tip_system);
+                    ui.add_space(16.0);
+                    let cur = match self.cfg.theme_mode {
+                        ThemeMode::Light => tr.theme_light_cur,
+                        ThemeMode::Dark => tr.theme_dark_cur,
+                        ThemeMode::System => tr.theme_sys_cur,
+                    };
+                    ui.label(egui::RichText::new(cur).strong().color(self.pal.amber_text));
+                });
             });
-        });
 
-        ui.add_space(10.0);
-        self.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("快捷路径").size(15.0).strong());
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.add(self.pill_btn("打开游戏目录", false)).clicked() {
-                    if let Some(ref p) = self.game_dir {
-                        Self::open_in_explorer(p);
+
+            // 2. Language switcher (4 languages)
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(tr.lang_section).size(15.0).strong());
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(tr.lang_hint).color(self.pal.muted));
+                ui.add_space(10.0);
+                let mut picked_lang = None;
+                ui.horizontal_wrapped(|ui| {
+                    for &lang in Lang::ALL {
+                        if ui.add(self.pill_btn(lang.label(), self.cfg.lang == lang)).clicked() {
+                            picked_lang = Some(lang);
+                        }
+                    }
+                });
+                if let Some(l) = picked_lang {
+                    self.set_lang(l);
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // 3. Check for Updates
+            let target_tag = match &self.update_status {
+                Some(UpdateResult::Available { tag, .. }) => tag.clone(),
+                _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+            };
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr.update_section).size(15.0).strong());
+                    egui::Frame::none()
+                        .fill(self.pal.amber_soft)
+                        .rounding(egui::Rounding::same(99.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0).color(self.pal.amber_text).strong());
+                        });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut self.cfg.auto_check_update, tr.auto_update_lbl).changed() {
+                        save_config(&self.cfg);
+                    }
+                    ui.add_space(12.0);
+                    if ui.add(self.primary_btn(tr.btn_check_update)).clicked() && !self.update_checking {
+                        self.trigger_update_check();
+                    }
+                    if ui.add(self.pill_btn(tr.btn_open_github, false)).clicked() {
+                        open_url(RELEASES_URL);
+                    }
+                });
+                ui.add_space(6.0);
+                if self.update_checking {
+                    ui.label(egui::RichText::new(tr.update_checking).color(self.pal.muted));
+                } else if let Some(ref st) = self.update_status {
+                    match st {
+                        UpdateResult::UpToDate(tag) => {
+                            ui.label(egui::RichText::new(format!("{} ({tag})", tr.update_latest)).color(egui::Color32::from_rgb(0x16, 0xA3, 0x4A)).strong());
+                        }
+                        UpdateResult::Available { tag, page_url } => {
+                            let url = page_url.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("{}{tag}", tr.update_new_prefix)).color(self.pal.amber).strong());
+                                if ui.add(self.pill_btn("GitHub Release", true)).clicked() {
+                                    open_url(&url);
+                                }
+                            });
+                        }
+                        UpdateResult::Error(err) => {
+                            ui.label(egui::RichText::new(format!("{}{err}", tr.update_fail_prefix)).color(egui::Color32::from_rgb(0xDC, 0x26, 0x26)));
+                        }
                     }
                 }
-                if ui.add(self.pill_btn("打开存档目录", false)).clicked() {
-                    Self::open_in_explorer(&default_saves_root());
+            });
+
+            ui.add_space(8.0);
+
+            // 4. GitHub Mirror Accelerated Download cards (gh-proxy.org style!)
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(tr.mirror_section).size(15.0).strong());
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(tr.mirror_hint).color(self.pal.muted));
+                ui.add_space(8.0);
+
+                for (idx, node) in MIRRORS.iter().enumerate() {
+                    let url = build_exe_url(&target_tag, idx);
+                    let is_active = self.cfg.mirror_idx == idx;
+                    egui::Frame::none()
+                        .fill(self.pal.slot_panel)
+                        .stroke(egui::Stroke::new(
+                            if is_active { 1.5_f32 } else { 1.0_f32 },
+                            if is_active { self.pal.amber } else { self.pal.slot_border },
+                        ))
+                        .rounding(egui::Rounding::same(10.0))
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgb(0x13, 0x4E, 0x4A))
+                                    .rounding(egui::Rounding::same(99.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new(node.label).size(11.0).color(egui::Color32::from_rgb(0x5E, 0xEA, 0xD4)).strong());
+                                    });
+                                if node.recommended {
+                                    egui::Frame::none()
+                                        .fill(egui::Color32::from_rgb(0x78, 0x35, 0x0F))
+                                        .rounding(egui::Rounding::same(99.0))
+                                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.label(egui::RichText::new(node.badge).size(11.0).color(egui::Color32::from_rgb(0xFD, 0xBA, 0x74)).strong());
+                                        });
+                                } else {
+                                    ui.label(egui::RichText::new(node.badge).size(11.0).color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(node.desc).size(11.0).color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                });
+                            });
+                            ui.add_space(6.0);
+                            egui::Frame::none()
+                                .fill(egui::Color32::from_rgb(0x18, 0x1A, 0x20))
+                                .rounding(egui::Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(egui::RichText::new(&url).monospace().size(11.0).color(egui::Color32::from_rgb(0xE5, 0xE7, 0xEB)));
+                                });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(self.pill_btn(tr.btn_copy_link, false)).clicked() {
+                                    ui.output_mut(|o| o.copied_text = url.clone());
+                                    self.cfg.mirror_idx = idx;
+                                    save_config(&self.cfg);
+                                    self.log(tr.copied_toast);
+                                }
+                                if ui.add(self.primary_btn(tr.btn_open_download)).clicked() {
+                                    self.cfg.mirror_idx = idx;
+                                    save_config(&self.cfg);
+                                    open_url(&url);
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
                 }
             });
-        });
 
-        ui.add_space(10.0);
-        self.card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("关于 CTW-ZHRust").size(15.0).strong());
-            ui.add_space(6.0);
-            ui.label("版本：v2.0.1（纯原生 Rust + egui，零 WebView，直读系统自带中文字体）");
-            ui.label("协议：MIT + NO CLAUDE License (MITNC-1.0)");
-            ui.label("仓库：https://github.com/qiqiangyushi/ctw-zh-studio");
+            ui.add_space(8.0);
+
+            // 5. Quick paths & About
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(tr.shortcuts_section).size(15.0).strong());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(self.pill_btn(tr.open_dir, false)).clicked() {
+                        if let Some(ref p) = self.game_dir {
+                            Self::open_in_explorer(p);
+                        }
+                    }
+                    if ui.add(self.pill_btn(tr.btn_open_saves, false)).clicked() {
+                        Self::open_in_explorer(&default_saves_root());
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(tr.about_section).size(15.0).strong());
+                ui.add_space(4.0);
+                ui.label(format!("CTW-ZHRust v{}", env!("CARGO_PKG_VERSION")));
+                ui.label("License: MIT + NO CLAUDE License (MITNC-1.0)");
+                ui.hyperlink(REPO_URL);
+            });
         });
     }
 }
