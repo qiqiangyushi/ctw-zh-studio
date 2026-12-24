@@ -320,26 +320,30 @@ impl CtwApp {
                 self.update_rx = None;
             }
         }
-        let mut clear_dl = false;
+        let mut dl_msgs = Vec::new();
         if let Some(ref rx) = self.dl_rx {
             while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    DownloadMsg::Progress { downloaded, total } => {
-                        self.dl_progress = Some((downloaded, total));
-                    }
-                    DownloadMsg::Done { path } => {
-                        self.dl_ready_path = Some(path);
-                        self.dl_progress = None;
-                        self.dl_error = None;
-                        self.log("新版本静默下载完成！点击「立即重启并安装」即可自动更新。");
-                        clear_dl = true;
-                    }
-                    DownloadMsg::Failed(err) => {
-                        self.dl_error = Some(err.clone());
-                        self.dl_progress = None;
-                        self.log(format!("[下载失败] {err}"));
-                        clear_dl = true;
-                    }
+                dl_msgs.push(msg);
+            }
+        }
+        let mut clear_dl = false;
+        for msg in dl_msgs {
+            match msg {
+                DownloadMsg::Progress { downloaded, total } => {
+                    self.dl_progress = Some((downloaded, total));
+                }
+                DownloadMsg::Done { path } => {
+                    self.dl_ready_path = Some(path);
+                    self.dl_progress = None;
+                    self.dl_error = None;
+                    self.log("新版本静默下载完成！点击「立即重启并安装」即可自动更新。");
+                    clear_dl = true;
+                }
+                DownloadMsg::Failed(err) => {
+                    self.dl_error = Some(err.clone());
+                    self.dl_progress = None;
+                    self.log(format!("[下载失败] {err}"));
+                    clear_dl = true;
                 }
             }
         }

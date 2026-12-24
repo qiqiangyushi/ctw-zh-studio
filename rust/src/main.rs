@@ -266,7 +266,6 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
     };
     visuals.faint_bg_color = p.card;
     visuals.override_text_color = Some(p.ink);
-    visuals.weak_text_alpha = 0.85;
     visuals.selection.bg_fill = p.amber_soft;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.amber);
 
