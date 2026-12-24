@@ -11,6 +11,154 @@ use std::fs;
 use std::path::PathBuf;
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub is_dark: bool,
+    pub bg: egui::Color32,
+    pub sidebar: egui::Color32,
+    pub card: egui::Color32,
+    pub border: egui::Color32,
+    pub ink: egui::Color32,
+    pub muted: egui::Color32,
+    pub amber: egui::Color32,
+    pub amber_soft: egui::Color32,
+    pub amber_text: egui::Color32,
+    pub pill_bg: egui::Color32,
+    pub pill_fg: egui::Color32,
+    pub slot_panel: egui::Color32,
+    pub slot_bg: egui::Color32,
+    pub slot_border: egui::Color32,
+    pub slot_sel: egui::Color32,
+    pub slot_mod: egui::Color32,
+    pub center_card: egui::Color32,
+}
+
+impl Palette {
+    pub fn light() -> Self {
+        Self {
+            is_dark: false,
+            bg: egui::Color32::from_rgb(0xFF, 0xF7, 0xF0),
+            sidebar: egui::Color32::WHITE,
+            card: egui::Color32::WHITE,
+            border: egui::Color32::from_rgb(0xF0, 0xE0, 0xD0),
+            ink: egui::Color32::from_rgb(0x3D, 0x2C, 0x1E),
+            muted: egui::Color32::from_rgb(0x9C, 0x86, 0x73),
+            amber: egui::Color32::from_rgb(0xF9, 0x73, 0x16),
+            amber_soft: egui::Color32::from_rgb(0xFF, 0xED, 0xD5),
+            amber_text: egui::Color32::from_rgb(0x9A, 0x34, 0x12),
+            pill_bg: egui::Color32::from_rgb(0xF5, 0xEE, 0xE6),
+            pill_fg: egui::Color32::from_rgb(0x4B, 0x3C, 0x30),
+            slot_panel: egui::Color32::from_rgb(0x23, 0x27, 0x2F),
+            slot_bg: egui::Color32::from_rgb(0x2F, 0x35, 0x40),
+            slot_border: egui::Color32::from_rgb(0x4B, 0x52, 0x60),
+            slot_sel: egui::Color32::from_rgb(0x3B, 0x4E, 0x6B),
+            slot_mod: egui::Color32::from_rgb(0x52, 0x3D, 0x26),
+            center_card: egui::Color32::from_rgb(0x2B, 0x31, 0x3B),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            is_dark: true,
+            bg: egui::Color32::from_rgb(0x18, 0x18, 0x1B),
+            sidebar: egui::Color32::from_rgb(0x20, 0x20, 0x25),
+            card: egui::Color32::from_rgb(0x24, 0x24, 0x2A),
+            border: egui::Color32::from_rgb(0x35, 0x35, 0x40),
+            ink: egui::Color32::from_rgb(0xF3, 0xF0, 0xEC),
+            muted: egui::Color32::from_rgb(0x9A, 0x94, 0x8E),
+            amber: egui::Color32::from_rgb(0xF9, 0x73, 0x16),
+            amber_soft: egui::Color32::from_rgb(0x43, 0x2A, 0x18),
+            amber_text: egui::Color32::from_rgb(0xFD, 0xBA, 0x74),
+            pill_bg: egui::Color32::from_rgb(0x2F, 0x2F, 0x37),
+            pill_fg: egui::Color32::from_rgb(0xE5, 0xE1, 0xDC),
+            slot_panel: egui::Color32::from_rgb(0x14, 0x16, 0x1B),
+            slot_bg: egui::Color32::from_rgb(0x25, 0x29, 0x32),
+            slot_border: egui::Color32::from_rgb(0x3D, 0x44, 0x52),
+            slot_sel: egui::Color32::from_rgb(0x33, 0x47, 0x66),
+            slot_mod: egui::Color32::from_rgb(0x4A, 0x35, 0x1E),
+            center_card: egui::Color32::from_rgb(0x1E, 0x22, 0x2A),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn system_prefers_dark() -> bool {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(path) {
+        if let Ok(v) = key.get_value::<u32, _>("AppsUseLightTheme") {
+            return v == 0;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn system_prefers_dark() -> bool {
+    false
+}
+
+pub fn resolve_palette(mode: ThemeMode) -> Palette {
+    match mode {
+        ThemeMode::Light => Palette::light(),
+        ThemeMode::Dark => Palette::dark(),
+        ThemeMode::System => {
+            if system_prefers_dark() {
+                Palette::dark()
+            } else {
+                Palette::light()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub theme_mode: ThemeMode,
+}
+
+fn config_path() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    Some(PathBuf::from(appdata).join("CTW-ZHRust").join("config.json"))
+}
+
+pub fn load_config() -> AppConfig {
+    if let Some(p) = config_path() {
+        if let Ok(txt) = fs::read_to_string(&p) {
+            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&txt) {
+                return cfg;
+            }
+        }
+    }
+    AppConfig::default()
+}
+
+pub fn save_config(cfg: &AppConfig) {
+    if let Some(p) = config_path() {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(cfg) {
+            let _ = fs::write(&p, json);
+        }
+    }
+}
 
 /// Dynamically load the user's own system-installed Chinese font (zero bundled font bloat!).
 fn setup_system_cjk_font(ctx: &egui::Context) {
@@ -76,37 +224,39 @@ fn setup_system_cjk_font(ctx: &egui::Context) {
     ctx.set_fonts(font_defs);
 }
 
-/// Apply our original warm-cream + amber-pill modern desktop palette.
-fn setup_warm_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
-    let cream_bg = egui::Color32::from_rgb(0xFF, 0xF7, 0xF0);
-    let card_bg = egui::Color32::from_rgb(0xFF, 0xFF, 0xFF);
-    let border = egui::Color32::from_rgb(0xF0, 0xE0, 0xD0);
-    let amber_soft = egui::Color32::from_rgb(0xFF, 0xED, 0xD5);
+pub fn apply_palette(ctx: &egui::Context, p: Palette) {
+    let mut visuals = if p.is_dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     let amber_mid = egui::Color32::from_rgb(0xFB, 0x92, 0x3C);
-    let amber_deep = egui::Color32::from_rgb(0xEA, 0x58, 0x0C);
-    let ink = egui::Color32::from_rgb(0x3D, 0x2C, 0x1E);
 
-    visuals.panel_fill = cream_bg;
-    visuals.window_fill = card_bg;
-    visuals.override_text_color = Some(ink);
-    visuals.selection.bg_fill = amber_soft;
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, amber_deep);
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.card;
+    visuals.extreme_bg_color = if p.is_dark {
+        egui::Color32::from_rgb(0x18, 0x18, 0x1D)
+    } else {
+        egui::Color32::from_rgb(0xFF, 0xFC, 0xF8)
+    };
+    visuals.override_text_color = Some(p.ink);
+    visuals.selection.bg_fill = p.amber_soft;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.amber);
 
-    visuals.widgets.noninteractive.bg_fill = card_bg;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    visuals.widgets.noninteractive.bg_fill = p.card;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
 
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(0xFF, 0xFC, 0xF8);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    visuals.widgets.inactive.bg_fill = p.pill_bg;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
 
-    visuals.widgets.hovered.bg_fill = amber_soft;
+    visuals.widgets.hovered.bg_fill = p.amber_soft;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, amber_mid);
     visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
 
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0xFD, 0xBA, 0x74);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, amber_deep);
+    visuals.widgets.active.bg_fill = p.amber_soft;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.amber);
     visuals.widgets.active.rounding = egui::Rounding::same(8.0);
 
     let mut style = (*ctx.style()).clone();
@@ -119,8 +269,8 @@ fn setup_warm_theme(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("CTW-ZHRust · 《打造世界》中文注释与可视化修改器 v2.0.0")
-            .with_inner_size([1180.0, 760.0])
+            .with_title("CTW-ZHRust · 《打造世界》中文注释与可视化修改器 v2.0.1")
+            .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
@@ -129,9 +279,10 @@ fn main() -> eframe::Result<()> {
         "CTW-ZHRust",
         options,
         Box::new(|cc| {
+            let cfg = load_config();
             setup_system_cjk_font(&cc.egui_ctx);
-            setup_warm_theme(&cc.egui_ctx);
-            Ok(Box::new(ui::CtwApp::new()))
+            apply_palette(&cc.egui_ctx, resolve_palette(cfg.theme_mode));
+            Ok(Box::new(ui::CtwApp::new(cfg)))
         }),
     )
 }
