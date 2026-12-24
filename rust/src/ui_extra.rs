@@ -10,13 +10,52 @@ use crate::extras::{
 use crate::ui::CtwApp;
 
 impl CtwApp {
-    /// Bottom card on the Exp & Levels page: real Tech Tree parameters + CSV node browser.
+    /// Compact Tech Tree acceleration card sized cleanly for the left column of Exp & Levels.
     pub(crate) fn draw_tech_tree_card(&mut self, ui: &mut egui::Ui) {
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("科技树加速（真实机制）").strong().size(14.0));
+            ui.label(
+                egui::RichText::new("无单节点 XP 字段；由门槛比例、科技书倍率及等级门控决定。")
+                    .size(11.0)
+                    .color(self.pal.muted),
+            );
+            ui.add_space(6.0);
+
+            egui::Grid::new("tech_params_grid")
+                .num_columns(2)
+                .spacing([8.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("完成门槛 (默认0.7)").size(12.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.tech_params.v2_base_procent).desired_width(72.0));
+                    ui.end_row();
+                    ui.label(egui::RichText::new("钻石1%系数 (默认0.1)").size(12.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.tech_params.diamond_tech_cost).desired_width(72.0));
+                    ui.end_row();
+                });
+
+            if !self.tech_params.book_ratios.is_empty() {
+                ui.add_space(5.0);
+                ui.label(egui::RichText::new("科技学习书倍率 (tech_ratio=xN, 默认3)").size(11.5).color(self.pal.muted));
+                ui.add_space(3.0);
+                egui::Grid::new("tech_books_grid")
+                    .num_columns(6)
+                    .spacing([6.0, 4.0])
+                    .show(ui, |ui| {
+                        for (idx, (_, book_id, ratio)) in self.tech_params.book_ratios.iter_mut().enumerate() {
+                            let short = book_id.replace("technology_learning_books_", "书#");
+                            ui.label(egui::RichText::new(short).size(11.5));
+                            ui.add(egui::TextEdit::singleline(ratio).desired_width(40.0));
+                            if (idx + 1) % 3 == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            }
+
+            ui.add_space(7.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("科技树加速与节点参数（真实游戏机制）").strong().size(15.0));
-                if ui.add(self.pill_btn("一键极速科技预设", false)).clicked() {
+                if ui.add(self.pill_btn("极速预设", false)).clicked() {
                     self.tech_params.v2_base_procent = "0.1".to_string();
                     self.tech_params.diamond_tech_cost = "0.01".to_string();
                     for (_, _, ratio) in self.tech_params.book_ratios.iter_mut() {
@@ -24,7 +63,7 @@ impl CtwApp {
                     }
                     self.log("已填入极速科技预设（门槛0.1 / 钻石0.01 / 科技书x20），点击保存生效。");
                 }
-                if ui.add(self.pill_btn("恢复默认数值", false)).clicked() {
+                if ui.add(self.pill_btn("默认", false)).clicked() {
                     self.tech_params.v2_base_procent = "0.7".to_string();
                     self.tech_params.diamond_tech_cost = "0.1".to_string();
                     for (_, _, ratio) in self.tech_params.book_ratios.iter_mut() {
@@ -40,101 +79,78 @@ impl CtwApp {
                     }
                 }
             });
-            ui.label(
-                egui::RichText::new("说明：《打造世界》数据里没有“单节点经验值”字段；科技进度由下方进度门槛比例、科技书倍率及玩家等级门控共同决定。")
-                    .size(11.5)
-                    .color(self.pal.muted),
-            );
-            ui.add_space(6.0);
+        });
+    }
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label("科技树完成门槛 (world.xml → TechTreeV2BaseProcent, 默认0.7):");
-                ui.add(egui::TextEdit::singleline(&mut self.tech_params.v2_base_procent).desired_width(64.0));
-                ui.add_space(16.0);
-                ui.label("钻石填充1%系数 (freetoplay.xml → tech_cost, 默认0.1):");
-                ui.add(egui::TextEdit::singleline(&mut self.tech_params.diamond_tech_cost).desired_width(64.0));
-            });
-
-            if !self.tech_params.book_ratios.is_empty() {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("科技学习书加速倍率 (tech_ratio=xN, 默认3):");
-                    for (_, book_id, ratio) in self.tech_params.book_ratios.iter_mut() {
-                        let short = book_id.replace("technology_learning_books_", "书#");
-                        ui.label(short);
-                        ui.add(egui::TextEdit::singleline(ratio).desired_width(48.0));
-                    }
-                });
-            }
-
-            if !self.tech_trees.is_empty() {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-                let sel = self.tech_tree_idx.min(self.tech_trees.len() - 1);
-                let tree_names: Vec<String> = self
-                    .tech_trees
-                    .iter()
-                    .map(|t| format!("{} ({} 节点)", t.file_name, t.nodes.len()))
-                    .collect();
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("科技树节点浏览器:").strong());
-                    egui::ComboBox::from_id_salt("techtree_sel")
-                        .width(280.0)
-                        .selected_text(&tree_names[sel])
-                        .show_ui(ui, |ui| {
-                            for (i, nm) in tree_names.iter().enumerate() {
-                                ui.selectable_value(&mut self.tech_tree_idx, i, nm);
-                            }
-                        });
-                    ui.label(
-                        egui::RichText::new("（仅展示等级门控 level:N 与节点配方归属，CSV 内无单节点 XP 数值）")
-                            .size(11.0)
-                            .color(self.pal.muted),
-                    );
-                });
-                ui.add_space(4.0);
-                let nodes = self.tech_trees[sel].nodes.clone();
-                egui::ScrollArea::vertical()
-                    .id_salt("techtree_nodes_scroll")
-                    .max_height(190.0)
-                    .show(ui, |ui| {
-                        for n in &nodes {
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(lv) = n.level_gate {
-                                    egui::Frame::none()
-                                        .fill(self.pal.amber_soft)
-                                        .rounding(egui::Rounding::same(6.0))
-                                        .inner_margin(egui::Margin::symmetric(5.0, 1.0))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!("LV {lv}"))
-                                                    .size(11.0)
-                                                    .color(self.pal.amber_text),
-                                            );
-                                        });
-                                }
-                                ui.label(egui::RichText::new(&n.id).strong().size(12.0));
-                                let preview: Vec<String> = n
-                                    .items
-                                    .iter()
-                                    .take(8)
-                                    .map(|id| self.item_cn(id).to_string())
-                                    .collect();
-                                let extra = if n.items.len() > 8 {
-                                    format!(" …共{}项", n.items.len())
-                                } else {
-                                    String::new()
-                                };
-                                ui.label(
-                                    egui::RichText::new(format!("→ {}{extra}", preview.join("、")))
-                                        .size(11.5)
-                                        .color(self.pal.muted),
-                                );
-                            });
+    /// Compact Tech Tree node browser card placed in the bottom of the left column.
+    pub(crate) fn draw_tech_browser_card(&mut self, ui: &mut egui::Ui) {
+        if self.tech_trees.is_empty() {
+            return;
+        }
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let sel = self.tech_tree_idx.min(self.tech_trees.len() - 1);
+            let tree_names: Vec<String> = self
+                .tech_trees
+                .iter()
+                .map(|t| format!("{} ({})", t.file_name, t.nodes.len()))
+                .collect();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("科技节点").strong().size(13.5));
+                egui::ComboBox::from_id_salt("techtree_sel")
+                    .width((ui.available_width() - 4.0).max(160.0))
+                    .selected_text(&tree_names[sel])
+                    .show_ui(ui, |ui| {
+                        for (i, nm) in tree_names.iter().enumerate() {
+                            ui.selectable_value(&mut self.tech_tree_idx, i, nm);
                         }
                     });
-            }
+            });
+            ui.add_space(4.0);
+            let nodes = self.tech_trees[sel].nodes.clone();
+            let scroll_h = (ui.available_height() - 8.0).clamp(110.0, 260.0);
+            egui::ScrollArea::vertical()
+                .id_salt("techtree_nodes_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for n in &nodes {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if let Some(lv) = n.level_gate {
+                                egui::Frame::none()
+                                    .fill(self.pal.amber_soft)
+                                    .rounding(egui::Rounding::same(5.0))
+                                    .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("L{lv}"))
+                                                .size(10.5)
+                                                .color(self.pal.amber_text),
+                                        );
+                                    });
+                            }
+                            ui.label(egui::RichText::new(&n.id).strong().size(11.5));
+                        });
+                        let preview: Vec<String> = n
+                            .items
+                            .iter()
+                            .take(6)
+                            .map(|id| self.item_cn(id).to_string())
+                            .collect();
+                        let extra = if n.items.len() > 6 {
+                            format!(" …共{}项", n.items.len())
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("  → {}{extra}", preview.join("、")))
+                                .size(11.0)
+                                .color(self.pal.muted),
+                        );
+                        ui.add_space(2.0);
+                    }
+                });
         });
     }
 

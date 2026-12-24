@@ -18,10 +18,12 @@ use crate::scanner::{
     inspect_install, restore_all_backups, scan_game_installs, unpack_main_pak, GameInstall,
 };
 use crate::tweaker::{
-    apply_multipliers, read_difficulty, read_exp, read_levels, read_quest_award, read_skills,
-    read_starting_items, read_worker, read_world, save_difficulty, save_exp, save_levels,
-    save_quest_award, save_skills, save_starting_items, save_worker, save_world, DIFF_LABELS,
-    EXP_ITEMS, FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
+    append_levels_strict, apply_comfort_preset_all, apply_multipliers, fix_levels_strict,
+    generate_increasing_curve, read_difficulty, read_exp, read_levels, read_levels_backup,
+    read_quest_award, read_skills, read_starting_items, read_worker, read_world, save_difficulty,
+    save_exp, save_levels, save_quest_award, save_skills, save_starting_items, save_worker,
+    save_world, scale_levels_strict, validate_levels_strict, DIFF_LABELS, EXP_ITEMS,
+    FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
 use std::sync::mpsc::Receiver;
 use crate::i18n::{strings, Lang};
@@ -70,7 +72,12 @@ pub struct CtwApp {
     exp_vals: HashMap<String, (String, String)>,
     levels: Vec<(u32, String, String)>,
     lv_batch_scope: usize, // 0: 2..=15, 1: 16..=50, 2: all >=2
-    lv_batch_val: String,
+    lv_curve_mode: usize,  // 0: linear (+step), 1: geometric (*ratio), 2: smooth power
+    lv_curve_start: String,
+    lv_step_val: String,
+    lv_ratio_val: String,
+    lv_smooth_val: String,
+    lv_cascade_after: bool,
     lv_batch_mul: String,
     lv_add_count: String,
     lv_add_coef: String,
@@ -163,7 +170,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.0（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.1（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -171,8 +178,13 @@ impl CtwApp {
             exp_vals: HashMap::new(),
             levels: Vec::new(),
             lv_batch_scope: 2,
-            lv_batch_val: "100".to_string(),
-            lv_batch_mul: "0.1".to_string(),
+            lv_curve_mode: 1,
+            lv_curve_start: "10".to_string(),
+            lv_step_val: "100".to_string(),
+            lv_ratio_val: "1.25".to_string(),
+            lv_smooth_val: "40".to_string(),
+            lv_cascade_after: true,
+            lv_batch_mul: "0.5".to_string(),
             lv_add_count: "10".to_string(),
             lv_add_coef: "2".to_string(),
             tech_params: TechParams::default(),
@@ -655,7 +667,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.0").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.1").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -950,188 +962,523 @@ impl CtwApp {
     fn draw_exp_levels(&mut self, ui: &mut egui::Ui) {
         ui.heading(strings(self.cfg.lang).exp_title);
         ui.add_space(6.0);
-        egui::ScrollArea::vertical().id_salt("exp_levels_page_scroll").show(ui, |ui| {
-            ui.columns(2, |cols| {
-                self.card_frame().show(&mut cols[0], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new("行为经验 (data/exp.xml)").strong());
-                    ui.add_space(6.0);
-                    egui::Grid::new("exp_grid").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
-                        ui.label("行为");
-                        ui.label("首次经验");
-                        ui.label("重复经验");
-                        ui.end_row();
-                        for (cmd, lbl) in EXP_ITEMS {
-                            let entry = self
-                                .exp_vals
-                                .entry(cmd.to_string())
-                                .or_insert_with(|| ("0".to_string(), "0".to_string()));
-                            ui.label(*lbl);
-                            ui.add(egui::TextEdit::singleline(&mut entry.0).desired_width(80.0));
-                            ui.add(egui::TextEdit::singleline(&mut entry.1).desired_width(80.0));
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("一键乘倍：");
-                        for m in [2.0f32, 5.0, 10.0] {
-                            if ui.add(self.pill_btn(&format!("×{}", m as u32), false)).clicked() {
-                                for (_, (f, v)) in self.exp_vals.iter_mut() {
-                                    if let Ok(n) = f.parse::<f32>() { *f = ((n * m).round() as u64).to_string(); }
-                                    if let Ok(n) = v.parse::<f32>() { *v = ((n * m).round() as u64).to_string(); }
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(self.primary_btn("保存 exp.xml")).clicked() {
-                            if let Some(ref p) = self.game_dir.clone() {
-                                match save_exp(p, &self.exp_vals) {
-                                    Ok(()) => self.log("已保存 data/exp.xml。"),
-                                    Err(e) => self.log(format!("[错误] {e}")),
-                                }
-                            }
-                        }
-                    });
-                });
 
-                self.card_frame().show(&mut cols[1], |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(format!("升级经验曲线 (char_levels.txt · 共{}级)", self.levels.len())).strong());
-                        if ui.add(self.pill_btn("2~15级平缓预设", false)).clicked() {
-                            for row in self.levels.iter_mut() {
-                                if let Some((_, v)) = FAST_LEVELS_2_15.iter().find(|(lv, _)| *lv == row.0) {
-                                    row.1 = (*v).to_string();
-                                }
-                            }
-                            self.log("已填充 2~15 级平缓预设，点击保存生效。");
-                        }
-                        if ui.add(self.primary_btn("保存曲线")).clicked() {
-                            if let Some(ref p) = self.game_dir.clone() {
-                                match save_levels(p, &self.levels) {
-                                    Ok(()) => self.log(format!("已保存 data/char_levels.txt（共 {} 级）。", self.levels.len())),
-                                    Err(e) => self.log(format!("[错误] {e}")),
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                    // One-click batch XP modifier toolbar
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("批量范围:");
-                        for (idx, lbl) in [(0usize, "2~15级"), (1, "16~50级"), (2, "全部≥2级")] {
-                            if ui.add(self.pill_btn(lbl, self.lv_batch_scope == idx)).clicked() {
-                                self.lv_batch_scope = idx;
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("固定值:");
-                        ui.add(egui::TextEdit::singleline(&mut self.lv_batch_val).desired_width(72.0));
-                        if ui.add(self.pill_btn("一键应用", false)).clicked() {
-                            let val = self.lv_batch_val.trim().to_string();
-                            if !val.is_empty() {
-                                let scope = self.lv_batch_scope;
-                                for row in self.levels.iter_mut() {
-                                    let hit = match scope {
-                                        0 => (2..=15).contains(&row.0),
-                                        1 => (16..=50).contains(&row.0),
-                                        _ => row.0 >= 2,
-                                    };
-                                    if hit {
-                                        row.1 = val.clone();
+        let total_w = ui.available_width();
+        let total_h = ui.available_height();
+        let left_w = 342.0_f32.min((total_w * 0.36).max(300.0));
+        let gap = 12.0_f32;
+        let right_w = (total_w - left_w - gap).max(400.0);
+
+        let (ok_bg, ok_fg, err_bg, err_fg, sub_bg) = if self.pal.is_dark {
+            (
+                egui::Color32::from_rgb(0x14, 0x33, 0x26),
+                egui::Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                egui::Color32::from_rgb(0x3B, 0x1A, 0x1D),
+                egui::Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                egui::Color32::from_rgb(0x1C, 0x1C, 0x22),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(0xEC, 0xFD, 0xF5),
+                egui::Color32::from_rgb(0x06, 0x5F, 0x46),
+                egui::Color32::from_rgb(0xFE, 0xF2, 0xF2),
+                egui::Color32::from_rgb(0x99, 0x1B, 0x1B),
+                egui::Color32::from_rgb(0xFA, 0xF4, 0xEC),
+            )
+        };
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            // ========== LEFT COLUMN: Tightly fitted exp.xml + Tech Tree + Node Browser ==========
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("exp_left_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // 1) Action XP (exp.xml)
+                            self.card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new("行为经验 (data/exp.xml)").strong().size(14.0));
+                                ui.add_space(5.0);
+                                egui::Grid::new("exp_grid")
+                                    .num_columns(3)
+                                    .spacing([8.0, 5.0])
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new("行为").size(12.0).color(self.pal.muted));
+                                        ui.label(egui::RichText::new("首次经验").size(12.0).color(self.pal.muted));
+                                        ui.label(egui::RichText::new("重复经验").size(12.0).color(self.pal.muted));
+                                        ui.end_row();
+                                        for (cmd, lbl) in EXP_ITEMS {
+                                            let entry = self
+                                                .exp_vals
+                                                .entry(cmd.to_string())
+                                                .or_insert_with(|| ("0".to_string(), "0".to_string()));
+                                            ui.label(egui::RichText::new(*lbl).size(12.5));
+                                            ui.add(egui::TextEdit::singleline(&mut entry.0).desired_width(68.0));
+                                            ui.add(egui::TextEdit::singleline(&mut entry.1).desired_width(68.0));
+                                            ui.end_row();
+                                        }
+                                    });
+                                ui.add_space(7.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("乘倍:").size(12.0));
+                                    for m in [2.0f32, 5.0, 10.0] {
+                                        if ui.add(self.pill_btn(&format!("×{}", m as u32), false)).clicked() {
+                                            for (_, (f, v)) in self.exp_vals.iter_mut() {
+                                                if let Ok(n) = f.parse::<f32>() {
+                                                    *f = ((n * m).round() as u64).to_string();
+                                                }
+                                                if let Ok(n) = v.parse::<f32>() {
+                                                    *v = ((n * m).round() as u64).to_string();
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                                self.log(format!("已将选定范围经验一键设为 {val}（点击保存曲线生效）。"));
-                            }
-                        }
-                        ui.label("倍率:");
-                        ui.add(egui::TextEdit::singleline(&mut self.lv_batch_mul).desired_width(50.0));
-                        if ui.add(self.pill_btn("一键缩放", false)).clicked() {
-                            if let Ok(m) = self.lv_batch_mul.trim().parse::<f64>() {
-                                let scope = self.lv_batch_scope;
-                                for row in self.levels.iter_mut() {
-                                    let hit = match scope {
-                                        0 => (2..=15).contains(&row.0),
-                                        1 => (16..=50).contains(&row.0),
-                                        _ => row.0 >= 2,
-                                    };
-                                    if hit {
-                                        if let Ok(n) = row.1.trim().parse::<f64>() {
-                                            row.1 = ((n * m).round().max(1.0) as u64).to_string();
+                                    if ui.add(self.primary_btn("保存 exp.xml")).clicked() {
+                                        if let Some(ref p) = self.game_dir.clone() {
+                                            match save_exp(p, &self.exp_vals) {
+                                                Ok(()) => self.log("已保存 data/exp.xml。"),
+                                                Err(e) => self.log(format!("[错误] {e}")),
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+
+                            ui.add_space(8.0);
+                            // 2) Tech Tree acceleration (compact)
+                            self.draw_tech_tree_card(ui);
+
+                            ui.add_space(8.0);
+                            // 3) Tech Tree node browser (fills remaining left column)
+                            self.draw_tech_browser_card(ui);
+                        });
+                },
+            );
+
+            // ========== RIGHT COLUMN: Spacious full-height Strictly Increasing XP Curve Editor ==========
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(right_w);
+                    let issues = validate_levels_strict(&self.levels);
+                    let issue_map: HashMap<usize, String> = issues
+                        .iter()
+                        .map(|(idx, _, reason)| (*idx, reason.clone()))
+                        .collect();
+
+                    self.card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height((total_h - 14.0).max(380.0));
+
+                        // Header bar
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "升级经验曲线 (char_levels.txt · 共 {} 级)",
+                                    self.levels.len()
+                                ))
+                                .strong()
+                                .size(14.5),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(self.primary_btn("保存曲线")).clicked() {
+                                    let cur_issues = validate_levels_strict(&self.levels);
+                                    if !cur_issues.is_empty() {
+                                        let (_, bad_lv, ref reason) = cur_issues[0];
+                                        self.log(format!(
+                                            "[拦截] 发现 {} 处非递增/异常等级（如 LV {} {reason}），请先点击「一键修正为递增」再保存。",
+                                            cur_issues.len(),
+                                            bad_lv
+                                        ));
+                                    } else if let Some(ref p) = self.game_dir.clone() {
+                                        match save_levels(p, &self.levels) {
+                                            Ok(()) => self.log(format!(
+                                                "已保存 data/char_levels.txt（共 {} 级，严格递增校验通过）。",
+                                                self.levels.len()
+                                            )),
+                                            Err(e) => self.log(format!("[错误] {e}")),
                                         }
                                     }
                                 }
-                                self.log(format!("已将选定范围经验按 ×{m} 缩放（点击保存曲线生效）。"));
-                            }
-                        }
-                    });
-                    // Level extension (>50 levels for extra dwarves!)
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("突破50级加人:");
-                        ui.label("新增级数");
-                        ui.add(egui::TextEdit::singleline(&mut self.lv_add_count).desired_width(42.0));
-                        ui.label("系数");
-                        ui.add(egui::TextEdit::singleline(&mut self.lv_add_coef).desired_width(38.0));
-                        if ui.add(self.pill_btn("+ 添加1级", false)).clicked() {
-                            let next_lv = self.levels.last().map(|r| r.0 + 1).unwrap_or(51);
-                            let exp_seed = if !self.lv_batch_val.trim().is_empty() {
-                                self.lv_batch_val.trim().to_string()
-                            } else {
-                                self.levels.last().map(|r| r.1.clone()).unwrap_or_else(|| "1000".to_string())
-                            };
-                            let coef = if self.lv_add_coef.trim().is_empty() { "2" } else { self.lv_add_coef.trim() }.to_string();
-                            self.levels.push((next_lv, exp_seed, coef));
-                            self.log(format!("已追加第 {next_lv} 级（点击保存曲线生效）。"));
-                        }
-                        if ui.add(self.pill_btn("+ 批量添加", false)).clicked() {
-                            let cnt = self.lv_add_count.trim().parse::<u32>().unwrap_or(10).clamp(1, 200);
-                            let exp_seed = if !self.lv_batch_val.trim().is_empty() {
-                                self.lv_batch_val.trim().to_string()
-                            } else {
-                                self.levels.last().map(|r| r.1.clone()).unwrap_or_else(|| "1000".to_string())
-                            };
-                            let coef = if self.lv_add_coef.trim().is_empty() { "2" } else { self.lv_add_coef.trim() }.to_string();
-                            for _ in 0..cnt {
-                                let next_lv = self.levels.last().map(|r| r.0 + 1).unwrap_or(51);
-                                self.levels.push((next_lv, exp_seed.clone(), coef.clone()));
-                            }
-                            self.log(format!("已批量追加 {cnt} 级（当前共 {} 级，点击保存曲线生效）。", self.levels.len()));
-                        }
-                        if ui.add(self.pill_btn("删末级", false)).clicked() && self.levels.len() > 2 {
-                            if let Some((lv, _, _)) = self.levels.pop() {
-                                self.log(format!("已移除第 {lv} 级（点击保存曲线生效）。"));
-                            }
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("注：原版50级经验共11位数字（26653747051），已加宽显示；追加51+级后实际是否突破50矮人上限取决于游戏主程序读取逻辑。")
-                            .size(11.0)
-                            .color(self.pal.muted),
-                    );
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical().id_salt("lv_grid_scroll").max_height(300.0).show(ui, |ui| {
-                        egui::Grid::new("lv_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
-                            ui.label(egui::RichText::new("等级").strong());
-                            ui.label(egui::RichText::new("所需经验").strong());
-                            ui.label(egui::RichText::new("奖励系数").strong());
-                            ui.end_row();
-                            for (lv, exp, coef) in self.levels.iter_mut() {
-                                ui.label(format!("{lv}"));
-                                ui.add(egui::TextEdit::singleline(exp).desired_width(148.0));
-                                ui.add(egui::TextEdit::singleline(coef).desired_width(52.0));
-                                ui.end_row();
-                            }
+                                if ui.add(self.pill_btn("全50级舒适", false)).clicked() {
+                                    apply_comfort_preset_all(&mut self.levels);
+                                    self.log("已应用全等级舒适递增预设（2~15级平缓 + 16级起×1.18温和递增），点击保存曲线生效。");
+                                }
+                                if ui.add(self.pill_btn("2~15级预设", false)).clicked() {
+                                    for row in self.levels.iter_mut() {
+                                        if let Some((_, v)) =
+                                            FAST_LEVELS_2_15.iter().find(|(lv, _)| *lv == row.0)
+                                        {
+                                            row.1 = (*v).to_string();
+                                        }
+                                    }
+                                    self.log("已填充 2~15 级平缓预设（16级以上未改动），点击保存曲线生效。");
+                                }
+                                if ui.add(self.pill_btn("原版恢复", false)).clicked() {
+                                    if let Some(ref p) = self.game_dir.clone() {
+                                        match read_levels_backup(p) {
+                                            Ok(orig) => {
+                                                self.levels = orig;
+                                                self.log("已从 data_backup_orig/char_levels.txt 载入原版曲线（点击保存曲线写入游戏）。");
+                                            }
+                                            Err(e) => self.log(format!("[错误] {e}")),
+                                        }
+                                    }
+                                }
+                            });
                         });
-                    });
-                });
-            });
 
-            ui.add_space(10.0);
-            self.draw_tech_tree_card(ui);
+                        ui.add_space(6.0);
+
+                        // Curve Generator Sub-panel (no flat fixed-value overwrite!)
+                        egui::Frame::none()
+                            .fill(sub_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
+                            .rounding(egui::Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("作用范围:").size(12.0).color(self.pal.muted));
+                                    for (idx, lbl) in [(0usize, "2~15级"), (1, "16~50级"), (2, "全部≥2级")] {
+                                        if ui.add(self.pill_btn(lbl, self.lv_batch_scope == idx)).clicked() {
+                                            self.lv_batch_scope = idx;
+                                        }
+                                    }
+                                    ui.add_space(10.0);
+                                    ui.label(egui::RichText::new("递增算法:").size(12.0).color(self.pal.muted));
+                                    for (idx, lbl) in [
+                                        (0usize, "线性 (+步长)"),
+                                        (1, "倍增 (×倍率)"),
+                                        (2, "平滑幂次"),
+                                    ] {
+                                        if ui.add(self.pill_btn(lbl, self.lv_curve_mode == idx)).clicked() {
+                                            self.lv_curve_mode = idx;
+                                        }
+                                    }
+                                });
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("起始值").size(12.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.lv_curve_start).desired_width(68.0));
+                                    match self.lv_curve_mode {
+                                        0 => {
+                                            ui.label(egui::RichText::new("每级+步长").size(12.0));
+                                            ui.add(egui::TextEdit::singleline(&mut self.lv_step_val).desired_width(62.0));
+                                        }
+                                        1 => {
+                                            ui.label(egui::RichText::new("每级×倍率").size(12.0));
+                                            ui.add(egui::TextEdit::singleline(&mut self.lv_ratio_val).desired_width(54.0));
+                                        }
+                                        _ => {
+                                            ui.label(egui::RichText::new("递增系数").size(12.0));
+                                            ui.add(egui::TextEdit::singleline(&mut self.lv_smooth_val).desired_width(54.0));
+                                        }
+                                    }
+                                    if ui.add(self.pill_btn("生成递增曲线", true)).clicked() {
+                                        let start = self.lv_curve_start.trim().parse::<u64>().unwrap_or(10).max(1);
+                                        let param = match self.lv_curve_mode {
+                                            0 => self.lv_step_val.trim().parse::<f64>().unwrap_or(100.0).max(1.0),
+                                            1 => self.lv_ratio_val.trim().parse::<f64>().unwrap_or(1.25).max(1.01),
+                                            _ => self.lv_smooth_val.trim().parse::<f64>().unwrap_or(40.0).max(1.0),
+                                        };
+                                        let (upd, casc) = generate_increasing_curve(
+                                            &mut self.levels,
+                                            self.lv_batch_scope,
+                                            self.lv_curve_mode,
+                                            start,
+                                            param,
+                                            self.lv_cascade_after,
+                                        );
+                                        let mode_nm = match self.lv_curve_mode {
+                                            0 => "线性",
+                                            1 => "倍增",
+                                            _ => "平滑幂次",
+                                        };
+                                        self.log(format!(
+                                            "已按「{mode_nm}」生成严格递增曲线：更新 {upd} 级，联动顺延 {casc} 级（点击保存曲线生效）。"
+                                        ));
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new("缩放倍率").size(12.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.lv_batch_mul).desired_width(48.0));
+                                    if ui.add(self.pill_btn("安全缩放", false)).clicked() {
+                                        if let Ok(m) = self.lv_batch_mul.trim().parse::<f64>() {
+                                            if m > 0.0 {
+                                                let (upd, lifted) = scale_levels_strict(
+                                                    &mut self.levels,
+                                                    self.lv_batch_scope,
+                                                    m,
+                                                    self.lv_cascade_after,
+                                                );
+                                                self.log(format!(
+                                                    "已按 ×{m} 安全缩放 {upd} 级（自动抬升 {lifted} 级以保持严格递增，点击保存曲线生效）。"
+                                                ));
+                                            }
+                                        } else {
+                                            self.lv_batch_mul = "0.5".to_string();
+                                            self.log("缩放倍率输入无效，已重置为 0.5。");
+                                        }
+                                    }
+                                    ui.checkbox(&mut self.lv_cascade_after, "联动后级");
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("突破50级加人:").size(12.0).color(self.pal.muted));
+                                    ui.label(egui::RichText::new("新增").size(12.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.lv_add_count).desired_width(40.0));
+                                    ui.label(egui::RichText::new("系数").size(12.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.lv_add_coef).desired_width(36.0));
+                                    let active_param = match self.lv_curve_mode {
+                                        0 => self.lv_step_val.trim().parse::<f64>().unwrap_or(100.0).max(1.0),
+                                        1 => self.lv_ratio_val.trim().parse::<f64>().unwrap_or(1.25).max(1.01),
+                                        _ => self.lv_smooth_val.trim().parse::<f64>().unwrap_or(40.0).max(1.0),
+                                    };
+                                    if ui.add(self.pill_btn("+ 添加1级", false)).clicked() {
+                                        let coef = self.lv_add_coef.clone();
+                                        append_levels_strict(&mut self.levels, 1, &coef, self.lv_curve_mode, active_param);
+                                        if let Some((lv, exp, _)) = self.levels.last() {
+                                            self.log(format!("已递增追加 LV {lv}（经验 {exp}，点击保存曲线生效）。"));
+                                        }
+                                    }
+                                    if ui.add(self.pill_btn("+ 批量添加", false)).clicked() {
+                                        let cnt = self.lv_add_count.trim().parse::<u32>().unwrap_or(10).clamp(1, 200);
+                                        let coef = self.lv_add_coef.clone();
+                                        append_levels_strict(&mut self.levels, cnt, &coef, self.lv_curve_mode, active_param);
+                                        self.log(format!("已按当前算法递增追加 {cnt} 级（当前共 {} 级，点击保存曲线生效）。", self.levels.len()));
+                                    }
+                                    if ui.add(self.pill_btn("删末级", false)).clicked() && self.levels.len() > 2 {
+                                        if let Some((lv, _, _)) = self.levels.pop() {
+                                            self.log(format!("已移除 LV {lv}（点击保存曲线生效）。"));
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(6.0);
+
+                        // Live monotonic validation banner
+                        if issues.is_empty() {
+                            let max_exp = self.levels.last().map(|r| r.1.as_str()).unwrap_or("0");
+                            let max_lv = self.levels.last().map(|r| r.0).unwrap_or(0);
+                            egui::Frame::none()
+                                .fill(ok_bg)
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "✓ 严格递增校验通过：共 {} 级，每级均大于上一级（最高 LV {max_lv} = {max_exp}）",
+                                                self.levels.len()
+                                            ))
+                                            .size(12.0)
+                                            .color(ok_fg),
+                                        );
+                                    });
+                                });
+                        } else {
+                            let sample: Vec<String> = issues
+                                .iter()
+                                .take(3)
+                                .map(|(_, lv, r)| format!("LV {lv}({r})"))
+                                .collect();
+                            let more = if issues.len() > 3 {
+                                format!(" 等 {} 处", issues.len())
+                            } else {
+                                String::new()
+                            };
+                            egui::Frame::none()
+                                .fill(err_bg)
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "⚠ 曲线非递增：{}{more} — 下一级必须大于上一级",
+                                                sample.join("、")
+                                            ))
+                                            .size(12.0)
+                                            .color(err_fg)
+                                            .strong(),
+                                        );
+                                        if ui.add(self.pill_btn("一键修正为递增", true)).clicked() {
+                                            let fixed = fix_levels_strict(&mut self.levels);
+                                            self.log(format!("已自动修正 {fixed} 处非递增/异常等级（每级至少比上级高12%且+1），点击保存曲线生效。"));
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Log-scaled mini curve preview bar chart
+                        if self.levels.len() >= 2 {
+                            let chart_w = ui.available_width();
+                            let chart_h = 52.0_f32;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(chart_w, chart_h),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, egui::Rounding::same(6.0), sub_bg);
+                            painter.rect_stroke(rect, egui::Rounding::same(6.0), egui::Stroke::new(1.0_f32, self.pal.border));
+
+                            let parsed: Vec<Option<u64>> = self
+                                .levels
+                                .iter()
+                                .map(|r| r.1.trim().parse::<u64>().ok())
+                                .collect();
+                            let max_log = parsed
+                                .iter()
+                                .filter_map(|v| *v)
+                                .map(|v| ((v as f64) + 1.0).ln())
+                                .fold(1.0_f64, f64::max);
+                            let n = parsed.len();
+                            let pad_x = 6.0_f32;
+                            let pad_y = 6.0_f32;
+                            let inner_w = (rect.width() - pad_x * 2.0).max(10.0);
+                            let inner_h = (rect.height() - pad_y * 2.0).max(10.0);
+                            let slot_w = inner_w / (n as f32);
+                            let bar_w = (slot_w - 1.5).max(1.5);
+
+                            let hover_pos = resp.hover_pos();
+                            let mut hovered_tip: Option<String> = None;
+
+                            for (i, val_opt) in parsed.iter().enumerate() {
+                                let x0 = rect.left() + pad_x + i as f32 * slot_w;
+                                let is_bad = issue_map.contains_key(&i);
+                                let frac = match val_opt {
+                                    Some(v) => ((((v + 1) as f64).ln() / max_log) as f32).clamp(0.06, 1.0),
+                                    None => 0.15,
+                                };
+                                let bh = inner_h * frac;
+                                let bar_rect = egui::Rect::from_min_max(
+                                    egui::pos2(x0, rect.bottom() - pad_y - bh),
+                                    egui::pos2(x0 + bar_w, rect.bottom() - pad_y),
+                                );
+                                let color = if is_bad {
+                                    egui::Color32::from_rgb(0xEF, 0x44, 0x44)
+                                } else {
+                                    self.pal.amber
+                                };
+                                painter.rect_filled(bar_rect, egui::Rounding::same(1.5), color);
+
+                                if let Some(hp) = hover_pos {
+                                    if hp.x >= x0 && hp.x < x0 + slot_w {
+                                        let lv = self.levels[i].0;
+                                        let exp_str = &self.levels[i].1;
+                                        let diff_str = if i > 0 {
+                                            match (val_opt, parsed[i - 1]) {
+                                                (Some(cur), Some(prev)) if cur > prev => format!(" (+{})", cur - prev),
+                                                (Some(cur), Some(prev)) => format!(" (异常: {}≤{})", cur, prev),
+                                                _ => String::new(),
+                                            }
+                                        } else {
+                                            String::new()
+                                        };
+                                        hovered_tip = Some(format!("LV {lv}: {exp_str}{diff_str}"));
+                                    }
+                                }
+                            }
+                            if let Some(tip) = hovered_tip {
+                                egui::show_tooltip_text(ui.ctx(), ui.layer_id(), egui::Id::new("lv_chart_tip"), tip);
+                            }
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Compute per-row deltas before mutable iteration
+                        let parsed_exps: Vec<Option<u64>> = self
+                            .levels
+                            .iter()
+                            .map(|r| r.1.trim().parse::<u64>().ok())
+                            .collect();
+
+                        // Spacious full-height level table
+                        let table_h = (ui.available_height() - 6.0).max(180.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("lv_grid_scroll")
+                            .max_height(table_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Grid::new("lv_grid")
+                                    .num_columns(5)
+                                    .striped(true)
+                                    .spacing([12.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new("等级").strong().size(12.5));
+                                        ui.label(egui::RichText::new("所需经验").strong().size(12.5));
+                                        ui.label(egui::RichText::new("较上级差值 (+Δ)").strong().size(12.5));
+                                        ui.label(egui::RichText::new("奖励系数").strong().size(12.5));
+                                        ui.label(egui::RichText::new("状态").strong().size(12.5));
+                                        ui.end_row();
+
+                                        for (i, (lv, exp, coef)) in self.levels.iter_mut().enumerate() {
+                                            ui.label(format!("LV {lv}"));
+                                            ui.add(egui::TextEdit::singleline(exp).desired_width(152.0));
+
+                                            if i == 0 {
+                                                ui.label(egui::RichText::new("初始级").size(11.5).color(self.pal.muted));
+                                            } else {
+                                                match (parsed_exps[i], parsed_exps[i - 1]) {
+                                                    (Some(cur), Some(prev)) if cur > prev => {
+                                                        ui.label(
+                                                            egui::RichText::new(format!("+{}", cur - prev))
+                                                                .size(12.0)
+                                                                .color(ok_fg),
+                                                        );
+                                                    }
+                                                    (Some(cur), Some(prev)) => {
+                                                        let diff = cur as i128 - prev as i128;
+                                                        ui.label(
+                                                            egui::RichText::new(format!("{diff}"))
+                                                                .size(12.0)
+                                                                .color(err_fg)
+                                                                .strong(),
+                                                        );
+                                                    }
+                                                    _ => {
+                                                        ui.label(
+                                                            egui::RichText::new("无效")
+                                                                .size(12.0)
+                                                                .color(err_fg),
+                                                        );
+                                                    }
+                                                }
+                                            }
+
+                                            ui.add(egui::TextEdit::singleline(coef).desired_width(56.0));
+
+                                            if let Some(reason) = issue_map.get(&i) {
+                                                ui.label(
+                                                    egui::RichText::new(format!("⚠ {reason}"))
+                                                        .size(11.5)
+                                                        .color(err_fg)
+                                                        .strong(),
+                                                );
+                                            } else {
+                                                ui.label(egui::RichText::new("✓").size(12.0).color(ok_fg));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    });
+                },
+            );
         });
     }
 

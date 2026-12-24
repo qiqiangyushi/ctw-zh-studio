@@ -169,6 +169,293 @@ pub fn save_levels(game_dir: &Path, rows: &[(u32, String, String)]) -> Result<()
     .map_err(|e| e.to_string())
 }
 
+pub fn read_levels_backup(game_dir: &Path) -> Result<Vec<(u32, String, String)>, String> {
+    let p = game_dir.join("data_backup_orig").join("char_levels.txt");
+    let txt = read_utf8(&p).map_err(|_| "未找到 data_backup_orig/char_levels.txt 备份文件".to_string())?;
+    let mut out = Vec::new();
+    for line in txt.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 {
+            if let Ok(lv) = parts[0].parse::<u32>() {
+                out.push((lv, parts[1].to_string(), parts[2].to_string()));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("备份文件 char_levels.txt 内容为空".to_string());
+    }
+    Ok(out)
+}
+
+fn scope_contains(scope: usize, lv: u32) -> bool {
+    match scope {
+        0 => (2..=15).contains(&lv),
+        1 => (16..=50).contains(&lv),
+        _ => lv >= 2,
+    }
+}
+
+/// Validates strict monotonic increase: exp[i] > exp[i-1] for all levels after row 0.
+/// Returns (row_index, level, reason).
+pub fn validate_levels_strict(rows: &[(u32, String, String)]) -> Vec<(usize, u32, String)> {
+    let mut issues = Vec::new();
+    let mut prev: Option<u64> = None;
+    for (i, (lv, exp_s, _)) in rows.iter().enumerate() {
+        match exp_s.trim().parse::<u64>() {
+            Ok(cur) => {
+                if let Some(p) = prev {
+                    if cur <= p {
+                        issues.push((i, *lv, format!("需>{p}")));
+                    }
+                }
+                prev = Some(cur);
+            }
+            Err(_) => {
+                issues.push((i, *lv, "非正整数".to_string()));
+            }
+        }
+    }
+    issues
+}
+
+/// Generates a strictly increasing XP curve over the chosen range.
+/// mode: 0 = linear (+step), 1 = geometric (×ratio), 2 = smooth power (start + step * k^1.5).
+/// Returns (updated_in_scope, cascaded_after).
+pub fn generate_increasing_curve(
+    rows: &mut [(u32, String, String)],
+    scope: usize,
+    mode: usize,
+    start_val: u64,
+    param: f64,
+    cascade_after: bool,
+) -> (usize, usize) {
+    let mut updated = 0usize;
+    let mut cascaded = 0usize;
+    let mut prev_exp: u64 = 0;
+    let mut last_step: u64 = 1;
+    let mut k: usize = 0;
+    let mut base_start: u64 = start_val.max(1);
+    let mut entered_scope = false;
+
+    for (i, (lv, exp_s, _)) in rows.iter_mut().enumerate() {
+        if i == 0 {
+            prev_exp = exp_s.trim().parse::<u64>().unwrap_or(0);
+            continue;
+        }
+        if scope_contains(scope, *lv) {
+            entered_scope = true;
+            let next = if k == 0 {
+                let v = start_val.max(prev_exp.saturating_add(1));
+                base_start = v;
+                v
+            } else {
+                match mode {
+                    0 => {
+                        let step = param.round().max(1.0) as u64;
+                        prev_exp.saturating_add(step)
+                    }
+                    1 => {
+                        let ratio = param.max(1.01);
+                        let raw = (prev_exp as f64) * ratio;
+                        let r = raw.round();
+                        if r.is_finite() && r > prev_exp as f64 && r < 9.0e15 {
+                            r as u64
+                        } else {
+                            prev_exp.saturating_add(1)
+                        }
+                    }
+                    _ => {
+                        let step = param.max(1.0);
+                        let delta = (step * (k as f64).powf(1.5)).round();
+                        let cand = if delta.is_finite() && delta > 0.0 && delta < 9.0e15 {
+                            base_start.saturating_add(delta as u64)
+                        } else {
+                            prev_exp.saturating_add(1)
+                        };
+                        cand.max(prev_exp.saturating_add(1))
+                    }
+                }
+            };
+            last_step = next.saturating_sub(prev_exp).max(1);
+            *exp_s = next.to_string();
+            prev_exp = next;
+            k += 1;
+            updated += 1;
+        } else {
+            let cur_opt = exp_s.trim().parse::<u64>().ok();
+            if entered_scope && cascade_after {
+                if cur_opt.map(|c| c <= prev_exp).unwrap_or(true) {
+                    let next = prev_exp.saturating_add(last_step.max(1));
+                    *exp_s = next.to_string();
+                    prev_exp = next;
+                    cascaded += 1;
+                    continue;
+                }
+            }
+            if let Some(c) = cur_opt {
+                if c > prev_exp {
+                    last_step = c.saturating_sub(prev_exp).max(1);
+                }
+                prev_exp = c;
+            }
+        }
+    }
+    (updated, cascaded)
+}
+
+/// Scales selected levels by `mult` while strictly preserving exp[i] > exp[i-1].
+/// Returns (updated_in_scope, lifted_to_stay_monotonic).
+pub fn scale_levels_strict(
+    rows: &mut [(u32, String, String)],
+    scope: usize,
+    mult: f64,
+    cascade_after: bool,
+) -> (usize, usize) {
+    let m = mult.max(0.0001);
+    let mut updated = 0usize;
+    let mut lifted = 0usize;
+    let mut prev_exp: u64 = 0;
+    let mut entered_scope = false;
+
+    for (i, (lv, exp_s, _)) in rows.iter_mut().enumerate() {
+        if i == 0 {
+            prev_exp = exp_s.trim().parse::<u64>().unwrap_or(0);
+            continue;
+        }
+        let cur_opt = exp_s.trim().parse::<u64>().ok();
+        if scope_contains(scope, *lv) {
+            entered_scope = true;
+            let base = cur_opt.unwrap_or(prev_exp.saturating_add(1));
+            let raw = ((base as f64) * m).round();
+            let scaled = if raw.is_finite() && raw >= 1.0 && raw < 9.0e15 {
+                raw as u64
+            } else if raw >= 9.0e15 {
+                prev_exp.saturating_add(1)
+            } else {
+                1
+            };
+            let next = scaled.max(prev_exp.saturating_add(1));
+            if next > scaled {
+                lifted += 1;
+            }
+            *exp_s = next.to_string();
+            prev_exp = next;
+            updated += 1;
+        } else if entered_scope && cascade_after && cur_opt.map(|c| c <= prev_exp).unwrap_or(true) {
+            let next = prev_exp.saturating_add(1);
+            *exp_s = next.to_string();
+            prev_exp = next;
+            lifted += 1;
+        } else if let Some(c) = cur_opt {
+            prev_exp = c;
+        }
+    }
+    (updated, lifted)
+}
+
+/// Repairs any invalid or non-increasing entries so exp[i] > exp[i-1] everywhere.
+pub fn fix_levels_strict(rows: &mut [(u32, String, String)]) -> usize {
+    let mut fixed = 0usize;
+    let mut prev_exp: u64 = 0;
+    for (i, (_, exp_s, _)) in rows.iter_mut().enumerate() {
+        if i == 0 {
+            match exp_s.trim().parse::<u64>() {
+                Ok(v) => prev_exp = v,
+                Err(_) => {
+                    *exp_s = "0".to_string();
+                    prev_exp = 0;
+                    fixed += 1;
+                }
+            }
+            continue;
+        }
+        let valid = exp_s.trim().parse::<u64>().ok().filter(|&v| v > prev_exp);
+        if let Some(v) = valid {
+            prev_exp = v;
+        } else {
+            let next = if prev_exp == 0 {
+                10
+            } else {
+                let bump = ((prev_exp as f64) * 0.12).round().max(1.0) as u64;
+                prev_exp.saturating_add(bump)
+            };
+            *exp_s = next.to_string();
+            prev_exp = next;
+            fixed += 1;
+        }
+    }
+    fixed
+}
+
+/// Applies a playable strictly-increasing curve for all levels (lv 2..15 fast, lv 16+ gentle ×1.18).
+pub fn apply_comfort_preset_all(rows: &mut [(u32, String, String)]) {
+    let mut prev_exp: u64 = 0;
+    for (i, (lv, exp_s, _)) in rows.iter_mut().enumerate() {
+        if i == 0 {
+            *exp_s = "0".to_string();
+            prev_exp = 0;
+            continue;
+        }
+        let next = if let Some((_, v)) = FAST_LEVELS_2_15.iter().find(|(l, _)| l == lv) {
+            v.parse::<u64>().unwrap_or(prev_exp + 10)
+        } else {
+            let raw = ((prev_exp as f64) * 1.18).round();
+            let cand = if raw.is_finite() && raw < 9.0e15 {
+                raw as u64
+            } else {
+                prev_exp.saturating_add(100)
+            };
+            cand.max(prev_exp.saturating_add(100))
+        };
+        *exp_s = next.to_string();
+        prev_exp = next;
+    }
+}
+
+/// Appends `count` new levels continuing strictly upward using the selected curve mode.
+pub fn append_levels_strict(
+    rows: &mut Vec<(u32, String, String)>,
+    count: u32,
+    coef: &str,
+    mode: usize,
+    param: f64,
+) {
+    let coef_clean = if coef.trim().is_empty() { "2" } else { coef.trim() }.to_string();
+    let mut prev_exp = rows
+        .last()
+        .and_then(|r| r.1.trim().parse::<u64>().ok())
+        .unwrap_or(1000);
+    let mut last_step = if rows.len() >= 2 {
+        let p2 = rows[rows.len() - 2].1.trim().parse::<u64>().unwrap_or(0);
+        prev_exp.saturating_sub(p2).max(1)
+    } else {
+        param.round().max(1.0) as u64
+    };
+    for _ in 0..count {
+        let next_lv = rows.last().map(|r| r.0 + 1).unwrap_or(51);
+        let next = match mode {
+            0 => prev_exp.saturating_add(param.round().max(1.0) as u64),
+            1 => {
+                let ratio = param.max(1.01);
+                let raw = ((prev_exp as f64) * ratio).round();
+                if raw.is_finite() && raw > prev_exp as f64 && raw < 9.0e15 {
+                    raw as u64
+                } else {
+                    prev_exp.saturating_add(1)
+                }
+            }
+            _ => {
+                let step = last_step.max(param.round().max(1.0) as u64);
+                let bump = ((step as f64) * 1.08).round().max(1.0) as u64;
+                last_step = bump;
+                prev_exp.saturating_add(bump)
+            }
+        };
+        prev_exp = next;
+        rows.push((next_lv, next.to_string(), coef_clean.clone()));
+    }
+}
+
 // ---------- creatures.xml -> worker ----------
 fn worker_span(txt: &str) -> Result<(usize, usize), String> {
     let re = Regex::new(r#"<creature\s+name="worker"\s*>"#).unwrap();
