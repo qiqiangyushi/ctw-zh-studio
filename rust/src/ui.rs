@@ -519,15 +519,24 @@ impl CtwApp {
         }
         self.cfg.lang = lang;
         save_config(&self.cfg);
-        // Reload local item catalog names in the selected language!
+        // Reload local item catalog names in the selected language (uses cached disk index!).
         if let Some(ref path) = self.game_dir.clone() {
             if path.join("data").is_dir() {
-                let dicts = LocaleDicts::load_with_col(&path.join("lang"), lang.csv_column());
-                self.catalog = load_item_catalog(path, &dicts);
+                let (catalog, comps, luas, from_cache, ms) =
+                    load_or_build_core_index(path, lang.csv_column(), false);
+                self.catalog = catalog;
                 self.catalog_map.clear();
                 for (i, it) in self.catalog.iter().enumerate() {
                     self.catalog_map.insert(it.item_id.clone(), i);
                 }
+                self.comp_files = comps;
+                self.lua_files = luas;
+                self.drop_targets.clear();
+                let src = if from_cache { "命中索引" } else { "新建索引" };
+                self.log(format!(
+                    "已切换语言并加载 {} 件物品（{src}，{ms} ms）。",
+                    self.catalog.len()
+                ));
             }
         }
     }
