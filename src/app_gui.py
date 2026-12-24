@@ -20,6 +20,12 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from core_annotator import copy_docs_to_game, run_annotation_pipeline
+from core_catalog import (
+    CATEGORY_LABELS,
+    IconCache,
+    ItemEntry,
+    load_item_catalog,
+)
 from core_scanner import (
     GameInstall,
     inspect_install,
@@ -35,12 +41,14 @@ from core_tweaker import (
     WORKER_PARAMS,
     WORLD_QUICK_PARAMS,
     apply_batch_multipliers,
+    format_resource_list,
+    parse_resource_list,
     read_difficulty,
     read_exp,
     read_first_quest_award,
     read_levels,
     read_skills,
-    read_starting_money,
+    read_starting_items,
     read_worker,
     read_world_quick,
     save_difficulty,
@@ -48,12 +56,12 @@ from core_tweaker import (
     save_first_quest_award,
     save_levels,
     save_skills,
-    save_starting_money,
+    save_starting_items,
     save_worker,
     save_world_quick,
 )
 
-APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.0.1"
+APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.1.0"
 
 
 class ScrollableFrame(ttk.Frame):
@@ -80,17 +88,65 @@ class ScrollableFrame(ttk.Frame):
         canvas.bind("<Leave>", lambda _: canvas.unbind_all("<MouseWheel>"))
 
 
+class _ToolTip:
+    def __init__(self, widget, text: str):
+        self.widget = widget
+        self.text = text
+        self.tip: Optional[tk.Toplevel] = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+
+    def _show(self, _e=None):
+        if self.tip or not self.text:
+            return
+        x = self.widget.winfo_rootx() + 24
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x}+{y}")
+        lbl = tk.Label(
+            self.tip, text=self.text, justify="left", wraplength=280,
+            background="#1f2937", foreground="#f9fafb",
+            relief="solid", borderwidth=1, padx=8, pady=5,
+            font=("Microsoft YaHei UI", 8),
+        )
+        lbl.pack()
+
+    def _hide(self, _e=None):
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
 class CTWStudioApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("980x700")
-        self.minsize(880, 620)
+        self.geometry("1160x760")
+        self.minsize(980, 660)
 
         self.installs: List[GameInstall] = []
         self.current_dir: Optional[Path] = None
         self.status_var = tk.StringVar(value="正在扫描本机《打造世界》安装目录…")
         self.install_var = tk.StringVar()
+
+        # Visual item backpack state
+        self.catalog: List[ItemEntry] = []
+        self.catalog_map: Dict[str, ItemEntry] = {}
+        self.filtered_catalog: List[ItemEntry] = []
+        self.icon_cache_grid = IconCache(size=36)
+        self.icon_cache_small = IconCache(size=24)
+        self.bp_cat_var = tk.StringVar(value="all")
+        self.bp_search_var = tk.StringVar(value="")
+        self.bp_target_var = tk.StringVar(value="quest")  # quest | start
+        self.bp_qty_var = tk.StringVar(value="1")
+        self.bp_page = 0
+        self.bp_page_size = 32  # 4 cols x 8 rows
+        self.bp_selected_id: Optional[str] = None
+        self.start_items_state: List[tuple[str, int]] = []
+        self.quest_items_state: List[tuple[str, int]] = []
+        self._grid_img_refs: list = []
+        self._list_img_refs_map: Dict[str, list] = {"quest": [], "start": []}
 
         self._setup_style()
         self._build_top_bar()
@@ -350,51 +406,128 @@ class CTWStudioApp(tk.Tk):
         )
 
     # ------------------------------------------------------------------
-    # Tab 5: Starting Equipment / Quest Award / World Params
+    # Tab 5: Visual Backpack + Starting Items / Quest Award / World Params
     # ------------------------------------------------------------------
 
     def _build_tab_world_rewards(self):
-        sf = ScrollableFrame(self.nb)
-        self.nb.add(sf, text="  开局/任务/世界参数  ")
-        body = ttk.Frame(sf.inner, padding=10)
+        tab = ttk.Frame(self.nb, padding=8)
+        self.nb.add(tab, text="  背包与奖励/世界参数  ")
+
+        paned = ttk.Panedwindow(tab, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        # ---- Left pane: Starting Items + Quest Award + World Params ----
+        left_sf = ScrollableFrame(paned)
+        paned.add(left_sf, weight=5)
+        body = ttk.Frame(left_sf.inner, padding=(4, 4, 8, 8))
         body.pack(fill="both", expand=True)
 
-        # Starting money
-        m_box = ttk.LabelFrame(body, text="开局自带金币 (data/initial_equipment.xml，仅对新开档生效)", style="Section.TLabelframe", padding=10)
+        # 1. Starting equipment (new game)
+        m_box = ttk.LabelFrame(
+            body,
+            text="开局自带道具（仅对新开档生效）— 点右侧背包可直接添加",
+            style="Section.TLabelframe",
+            padding=8,
+        )
         m_box.pack(fill="x", pady=(0, 8))
-        self.money_enabled = tk.BooleanVar(value=False)
-        self.money_count = tk.StringVar(value="9999")
-        ttk.Checkbutton(m_box, text="启用开局自带金币 (money)", variable=self.money_enabled).pack(side="left", padx=(0, 12))
-        ttk.Label(m_box, text="数量：").pack(side="left")
-        ttk.Entry(m_box, textvariable=self.money_count, width=10).pack(side="left", padx=(0, 12))
-        ttk.Button(m_box, text="保存开局金币", command=self._save_money).pack(side="left")
+        m_top = ttk.Frame(m_box)
+        m_top.pack(fill="x", pady=(0, 4))
+        ttk.Button(m_top, text="+ 快速添加9999金币", command=self._quick_add_gold).pack(side="left")
+        ttk.Button(m_top, text="清空列表", command=lambda: self._clear_item_list("start")).pack(side="left", padx=6)
+        ttk.Button(m_top, text="保存开局道具", style="Accent.TButton", command=self._save_starting_items).pack(side="right")
+        self.start_list_frame = ttk.Frame(m_box)
+        self.start_list_frame.pack(fill="x")
 
-        # First quest award
-        q_box = ttk.LabelFrame(body, text="首个任务奖励（砍一棵树，old存档也能生效，data/quests.xml）", style="Section.TLabelframe", padding=10)
+        # 2. First quest award (works on old saves too!)
+        q_box = ttk.LabelFrame(
+            body,
+            text="首个任务奖励（砍一棵树，旧存档也能生效）— 点右侧背包可直接添加",
+            style="Section.TLabelframe",
+            padding=8,
+        )
         q_box.pack(fill="x", pady=(0, 8))
+        q_top = ttk.Frame(q_box)
+        q_top.pack(fill="x", pady=(0, 6))
         self.qa_enabled = tk.BooleanVar(value=False)
         self.qa_exp = tk.StringVar(value="99999")
-        self.qa_res = tk.StringVar(value="chopper_iron-2,pick_iron-3")
-        ttk.Checkbutton(q_box, text="启用完成砍树任务发放额外奖励", variable=self.qa_enabled).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
-        ttk.Label(q_box, text="奖励经验 (exp)：").grid(row=1, column=0, sticky="w", padx=4)
-        ttk.Entry(q_box, textvariable=self.qa_exp, width=14).grid(row=1, column=1, sticky="w", padx=4)
-        ttk.Label(q_box, text="奖励物品 (格式: 英文ID-数量,逗号分隔)：").grid(row=2, column=0, sticky="w", padx=4, pady=(6, 0))
-        ttk.Entry(q_box, textvariable=self.qa_res, width=42).grid(row=2, column=1, sticky="w", padx=4, pady=(6, 0))
-        ttk.Button(q_box, text="保存任务奖励", command=self._save_quest_award).grid(row=1, column=2, rowspan=2, padx=12)
+        ttk.Checkbutton(q_top, text="启用砍树任务奖励", variable=self.qa_enabled).pack(side="left")
+        ttk.Label(q_top, text="  奖励经验：").pack(side="left")
+        ttk.Entry(q_top, textvariable=self.qa_exp, width=10).pack(side="left")
+        ttk.Button(q_top, text="清空物品", command=lambda: self._clear_item_list("quest")).pack(side="left", padx=8)
+        ttk.Button(q_top, text="保存任务奖励", style="Accent.TButton", command=self._save_quest_award).pack(side="right")
+        self.quest_list_frame = ttk.Frame(q_box)
+        self.quest_list_frame.pack(fill="x")
 
-        # World quick params
-        w_box = ttk.LabelFrame(body, text="常用世界参数 (data/world.xml)", style="Section.TLabelframe", padding=10)
+        # 3. World quick params
+        w_box = ttk.LabelFrame(body, text="常用世界参数 (data/world.xml)", style="Section.TLabelframe", padding=8)
         w_box.pack(fill="x")
         self.world_vars: Dict[str, tk.StringVar] = {}
         for idx, (key, label) in enumerate(WORLD_QUICK_PARAMS):
             r, c = divmod(idx, 2)
-            ttk.Label(w_box, text=f"{label}").grid(row=r, column=c * 2, sticky="w", padx=6, pady=5)
+            ttk.Label(w_box, text=label).grid(row=r, column=c * 2, sticky="w", padx=4, pady=4)
             v = tk.StringVar()
-            ttk.Entry(w_box, textvariable=v, width=12).grid(row=r, column=c * 2 + 1, padx=(2, 18), pady=5)
+            ttk.Entry(w_box, textvariable=v, width=10).grid(row=r, column=c * 2 + 1, padx=(2, 14), pady=4)
             self.world_vars[key] = v
         ttk.Button(w_box, text="保存世界参数", style="Accent.TButton", command=self._save_world).grid(
-            row=(len(WORLD_QUICK_PARAMS) + 1) // 2, column=0, columnspan=4, sticky="ew", pady=(10, 0)
+            row=(len(WORLD_QUICK_PARAMS) + 1) // 2, column=0, columnspan=4, sticky="ew", pady=(8, 0)
         )
+
+        # ---- Right pane: Game-like Visual Backpack Grid ----
+        bp_box = ttk.LabelFrame(
+            paned,
+            text="游戏物品背包（双击图标直接添加，无需记英文ID）",
+            style="Section.TLabelframe",
+            padding=8,
+        )
+        paned.add(bp_box, weight=4)
+
+        # Target selector
+        tgt_row = ttk.Frame(bp_box)
+        tgt_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(tgt_row, text="添加到：", font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        ttk.Radiobutton(tgt_row, text="砍树任务奖励", variable=self.bp_target_var, value="quest").pack(side="left", padx=4)
+        ttk.Radiobutton(tgt_row, text="开局自带道具", variable=self.bp_target_var, value="start").pack(side="left", padx=4)
+
+        # Search row
+        s_row = ttk.Frame(bp_box)
+        s_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(s_row, text="搜索：").pack(side="left")
+        s_entry = ttk.Entry(s_row, textvariable=self.bp_search_var)
+        s_entry.pack(side="left", fill="x", expand=True, padx=(2, 6))
+        self.bp_search_var.trace_add("write", lambda *_: self._filter_catalog(reset_page=True))
+        ttk.Button(s_row, text="清空", width=5, command=lambda: self.bp_search_var.set("")).pack(side="left")
+
+        # Category tabs row
+        c_row = ttk.Frame(bp_box)
+        c_row.pack(fill="x", pady=(0, 6))
+        self._cat_btns: Dict[str, ttk.Button] = {}
+        for cid, clbl in CATEGORY_LABELS:
+            btn = ttk.Button(c_row, text=clbl, command=lambda c=cid: self._set_bp_category(c))
+            btn.pack(side="left", padx=1, expand=True, fill="x")
+            self._cat_btns[cid] = btn
+
+        # Icon Grid container (dark game-backpack aesthetic)
+        self.bp_grid_wrap = tk.Frame(bp_box, bg="#262930", bd=1, relief="sunken", padx=6, pady=6)
+        self.bp_grid_wrap.pack(fill="both", expand=True)
+
+        # Pagination bar
+        p_row = ttk.Frame(bp_box)
+        p_row.pack(fill="x", pady=(6, 4))
+        ttk.Button(p_row, text="◀ 上一页", width=9, command=lambda: self._turn_bp_page(-1)).pack(side="left")
+        self.bp_page_lbl = ttk.Label(p_row, text="0 / 0")
+        self.bp_page_lbl.pack(side="left", expand=True)
+        ttk.Button(p_row, text="下一页 ▶", width=9, command=lambda: self._turn_bp_page(1)).pack(side="right")
+
+        # Selected item preview & quick-add bar
+        sel_row = ttk.Frame(bp_box)
+        sel_row.pack(fill="x", pady=(4, 0))
+        self.bp_sel_lbl = ttk.Label(sel_row, text="点击任意图标选中，双击直接加入", foreground="#444444")
+        self.bp_sel_lbl.pack(side="left", fill="x", expand=True)
+        ttk.Label(sel_row, text="数量:").pack(side="left", padx=(4, 2))
+        ttk.Entry(sel_row, textvariable=self.bp_qty_var, width=6).pack(side="left", padx=(0, 4))
+        for q in (1, 10, 99):
+            ttk.Button(sel_row, text=str(q), width=3, command=lambda n=q: self.bp_qty_var.set(str(n))).pack(side="left", padx=1)
+        ttk.Button(sel_row, text="添加", style="Accent.TButton", command=self._add_selected_bp_item).pack(side="left", padx=(6, 0))
 
     # ------------------------------------------------------------------
     # Logging & threading helpers
@@ -512,14 +645,21 @@ class CTWStudioApp(tk.Tk):
                     dv.set(diff[i][0])
                     hv.set(diff[i][1])
 
-            me, mc = read_starting_money(d)
-            self.money_enabled.set(me)
-            self.money_count.set(mc)
+            # Load local visual item catalog & icons from player's gfx/
+            self.icon_cache_grid.clear()
+            self.icon_cache_small.clear()
+            self.catalog = load_item_catalog(d)
+            self.catalog_map = {it.item_id: it for it in self.catalog}
+            self._filter_catalog(reset_page=True)
+
+            self.start_items_state = read_starting_items(d)
+            self._render_selected_items("start")
 
             qe, qx, qr = read_first_quest_award(d)
             self.qa_enabled.set(qe)
             self.qa_exp.set(qx)
-            self.qa_res.set(qr)
+            self.quest_items_state = parse_resource_list(qr)
+            self._render_selected_items("quest")
 
             wq = read_world_quick(d)
             for k, v in self.world_vars.items():
@@ -677,21 +817,209 @@ class CTWStudioApp(tk.Tk):
         self.log("已保存 data/difficulty.csv 难度倍率表。")
         messagebox.showinfo("已保存", "difficulty.csv 已保存！")
 
-    def _save_money(self):
+    # ------------------------------------------------------------------
+    # Visual Backpack Picker logic
+    # ------------------------------------------------------------------
+
+    def _set_bp_category(self, cid: str):
+        self.bp_cat_var.set(cid)
+        self._filter_catalog(reset_page=True)
+
+    def _filter_catalog(self, reset_page: bool = False):
+        cat = self.bp_cat_var.get()
+        kw = self.bp_search_var.get().strip().lower()
+        res = []
+        for it in self.catalog:
+            if cat != "all" and it.category != cat:
+                continue
+            if kw and (kw not in it.cn_name.lower() and kw not in it.item_id.lower()):
+                continue
+            res.append(it)
+        self.filtered_catalog = res
+        if reset_page:
+            self.bp_page = 0
+        self._render_bp_grid()
+
+    def _turn_bp_page(self, delta: int):
+        total_pages = max(1, (len(self.filtered_catalog) + self.bp_page_size - 1) // self.bp_page_size)
+        self.bp_page = max(0, min(total_pages - 1, self.bp_page + delta))
+        self._render_bp_grid()
+
+    def _render_bp_grid(self):
+        for w in self.bp_grid_wrap.winfo_children():
+            w.destroy()
+        self._grid_img_refs.clear()
+
+        total = len(self.filtered_catalog)
+        total_pages = max(1, (total + self.bp_page_size - 1) // self.bp_page_size)
+        if self.bp_page >= total_pages:
+            self.bp_page = total_pages - 1
+        start = self.bp_page * self.bp_page_size
+        page_items = self.filtered_catalog[start : start + self.bp_page_size]
+        self.bp_page_lbl.config(text=f"第 {self.bp_page + 1}/{total_pages} 页（共 {total} 件）")
+
+        if not page_items:
+            tk.Label(self.bp_grid_wrap, text="没有找到匹配的物品", bg="#262930", fg="#9ca3af").pack(pady=40)
+            return
+
+        cols = 4
+        for c in range(cols):
+            self.bp_grid_wrap.grid_columnconfigure(c, weight=1, uniform="slot")
+
+        for i, it in enumerate(page_items):
+            r, c = divmod(i, cols)
+            is_sel = (it.item_id == self.bp_selected_id)
+            bg = "#3b4e6b" if is_sel else "#343942"
+            border = "#60a5fa" if is_sel else "#4b5260"
+            slot = tk.Frame(self.bp_grid_wrap, bg=bg, highlightbackground=border, highlightthickness=1, padx=3, pady=4, cursor="hand2")
+            slot.grid(row=r, column=c, sticky="nsew", padx=2, pady=2)
+
+            img = self.icon_cache_grid.get(it.icon_path)
+            if img is not None:
+                self._grid_img_refs.append(img)
+                icon_lbl = tk.Label(slot, image=img, bg=bg, cursor="hand2")
+            else:
+                icon_lbl = tk.Label(slot, text="?", bg=bg, fg="#9ca3af", width=4, height=2, cursor="hand2")
+            icon_lbl.pack()
+
+            short = it.cn_name if len(it.cn_name) <= 6 else it.cn_name[:6] + "…"
+            name_lbl = tk.Label(slot, text=short, bg=bg, fg="#f3f4f6", font=("Microsoft YaHei UI", 8), cursor="hand2")
+            name_lbl.pack()
+
+            tip_txt = f"{it.cn_name} ({it.item_id})"
+            if it.desc:
+                tip_txt += f"\n{it.desc}"
+            for wg in (slot, icon_lbl, name_lbl):
+                wg.bind("<Button-1>", lambda _e, item_id=it.item_id: self._select_bp_item(item_id))
+                wg.bind("<Double-Button-1>", lambda _e, item_id=it.item_id: self._add_item_to_target(item_id))
+                _ToolTip(wg, tip_txt)
+
+    def _select_bp_item(self, item_id: str):
+        self.bp_selected_id = item_id
+        it = self.catalog_map.get(item_id)
+        if it:
+            self.bp_sel_lbl.config(text=f"已选：{it.cn_name} ({it.item_id})")
+        self._render_bp_grid()
+
+    def _add_selected_bp_item(self):
+        if not self.bp_selected_id:
+            messagebox.showinfo("提示", "请先在右侧背包中点击一个物品图标。")
+            return
+        self._add_item_to_target(self.bp_selected_id)
+
+    def _get_quick_qty(self) -> int:
+        try:
+            return max(1, int(float(self.bp_qty_var.get().strip())))
+        except ValueError:
+            return 1
+
+    def _add_item_to_target(self, item_id: str, qty: Optional[int] = None):
+        add_q = qty if qty is not None else self._get_quick_qty()
+        tgt = self.bp_target_var.get()
+        lst = self.quest_items_state if tgt == "quest" else self.start_items_state
+        for idx, (nid, nq) in enumerate(lst):
+            if nid == item_id:
+                lst[idx] = (nid, nq + add_q)
+                break
+        else:
+            lst.append((item_id, add_q))
+        self._render_selected_items(tgt)
+        it = self.catalog_map.get(item_id)
+        cn = it.cn_name if it else item_id
+        self.status_var.set(f"已添加 {cn} ×{add_q} 到{'砍树任务奖励' if tgt == 'quest' else '开局自带道具'}（别忘了点保存）")
+
+    def _quick_add_gold(self):
+        for idx, (nid, _) in enumerate(self.start_items_state):
+            if nid == "money":
+                self.start_items_state[idx] = ("money", 9999)
+                break
+        else:
+            self.start_items_state.insert(0, ("money", 9999))
+        self._render_selected_items("start")
+
+    def _clear_item_list(self, tgt: str):
+        if tgt == "quest":
+            self.quest_items_state = []
+        else:
+            self.start_items_state = []
+        self._render_selected_items(tgt)
+
+    def _adjust_item_qty(self, tgt: str, item_id: str, delta: int):
+        lst = self.quest_items_state if tgt == "quest" else self.start_items_state
+        for idx, (nid, nq) in enumerate(lst):
+            if nid == item_id:
+                new_q = nq + delta
+                if new_q <= 0:
+                    lst.pop(idx)
+                else:
+                    lst[idx] = (nid, new_q)
+                break
+        self._render_selected_items(tgt)
+
+    def _set_item_qty(self, tgt: str, item_id: str, var: tk.StringVar):
+        lst = self.quest_items_state if tgt == "quest" else self.start_items_state
+        txt = var.get().strip()
+        if not txt.isdigit() or int(txt) <= 0:
+            return
+        for idx, (nid, _) in enumerate(lst):
+            if nid == item_id:
+                lst[idx] = (nid, int(txt))
+                break
+
+    def _remove_item(self, tgt: str, item_id: str):
+        if tgt == "quest":
+            self.quest_items_state = [(n, q) for n, q in self.quest_items_state if n != item_id]
+        else:
+            self.start_items_state = [(n, q) for n, q in self.start_items_state if n != item_id]
+        self._render_selected_items(tgt)
+
+    def _render_selected_items(self, tgt: str):
+        container = self.quest_list_frame if tgt == "quest" else self.start_list_frame
+        lst = self.quest_items_state if tgt == "quest" else self.start_items_state
+        for w in container.winfo_children():
+            w.destroy()
+        self._list_img_refs_map[tgt] = []
+
+        if not lst:
+            ttk.Label(container, text="（当前为空——在右侧背包双击图标即可加入）", foreground="#777777").pack(anchor="w", pady=4)
+            return
+
+        for item_id, qty in lst:
+            row = ttk.Frame(container, padding=(2, 2))
+            row.pack(fill="x")
+            it = self.catalog_map.get(item_id)
+            img = self.icon_cache_small.get(it.icon_path) if it else None
+            if img is not None:
+                self._list_img_refs_map[tgt].append(img)
+                ttk.Label(row, image=img).pack(side="left", padx=(0, 6))
+            cn = it.cn_name if it else item_id
+            ttk.Label(row, text=f"{cn}", width=16, anchor="w").pack(side="left")
+            ttk.Button(row, text="-", width=2, command=lambda n=item_id, t=tgt: self._adjust_item_qty(t, n, -1)).pack(side="left")
+            qv = tk.StringVar(value=str(qty))
+            qe = ttk.Entry(row, textvariable=qv, width=7, justify="center")
+            qe.pack(side="left", padx=2)
+            qe.bind("<FocusOut>", lambda _e, n=item_id, t=tgt, v=qv: self._set_item_qty(t, n, v))
+            qv.trace_add("write", lambda *_a, n=item_id, t=tgt, v=qv: self._set_item_qty(t, n, v))
+            ttk.Button(row, text="+", width=2, command=lambda n=item_id, t=tgt: self._adjust_item_qty(t, n, 1)).pack(side="left")
+            ttk.Button(row, text="+10", width=4, command=lambda n=item_id, t=tgt: self._adjust_item_qty(t, n, 10)).pack(side="left", padx=2)
+            ttk.Button(row, text="删除", width=5, command=lambda n=item_id, t=tgt: self._remove_item(t, n)).pack(side="right")
+
+    def _save_starting_items(self):
         d = self._need_dir()
         if not d:
             return
-        save_starting_money(d, self.money_enabled.get(), self.money_count.get())
-        self.log("已更新开局金币配置 (initial_equipment.xml)。")
-        messagebox.showinfo("已保存", "开局金币配置已保存！")
+        save_starting_items(d, self.start_items_state)
+        self.log(f"已保存开局自带道具（共 {len(self.start_items_state)} 项，initial_equipment.xml）。")
+        messagebox.showinfo("已保存", "开局自带道具已保存并通过 XML 校验！（对新开档生效）")
 
     def _save_quest_award(self):
         d = self._need_dir()
         if not d:
             return
-        save_first_quest_award(d, self.qa_enabled.get(), self.qa_exp.get(), self.qa_res.get())
-        self.log("已更新首个任务(砍树)奖励配置 (quests.xml)。")
-        messagebox.showinfo("已保存", "首个任务奖励已保存！")
+        res_str = format_resource_list(self.quest_items_state)
+        save_first_quest_award(d, self.qa_enabled.get(), self.qa_exp.get(), res_str)
+        self.log(f"已更新首个任务(砍树)奖励：exp={self.qa_exp.get()}，物品={len(self.quest_items_state)} 种。")
+        messagebox.showinfo("已保存", "首个任务奖励已保存并通过 XML 校验！")
 
     def _save_world(self):
         d = self._need_dir()

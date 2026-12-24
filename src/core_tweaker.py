@@ -301,21 +301,73 @@ def read_starting_money(game_dir: Path) -> Tuple[bool, str]:
     return False, "9999"
 
 
-def save_starting_money(game_dir: Path, enabled: bool, count: str) -> None:
+def read_starting_items(game_dir: Path) -> List[Tuple[str, int]]:
+    """Read custom starting items (including money) added via CTW-ZH-Studio or money entry."""
+    p = game_dir / "data" / "initial_equipment.xml"
+    if not p.is_file():
+        return []
+    text, _ = _read_text(p)
+    items: List[Tuple[str, int]] = []
+    # Match money entry + any entry tagged with CTW-ZH-START
+    for m in re.finditer(r'(?m)^[ \t]*<equip\s+name="([^"]+)"[^>]*?count="(\d+)"[^>]*/>(.*)$', text):
+        name, cnt, tail = m.group(1), int(m.group(2)), m.group(3)
+        if name == "money" or "CTW-ZH-START" in tail:
+            items.append((name, cnt))
+    return items
+
+
+def save_starting_items(game_dir: Path, items: List[Tuple[str, int]]) -> None:
+    """Replace custom starting items (money + CTW-ZH-START tagged) safely, preserving official lines."""
     ensure_backups(game_dir, log_cb=lambda *_: None)
     p = game_dir / "data" / "initial_equipment.xml"
     text, bom = _read_text(p)
-    # Remove any existing money entry + its auto comment
-    text = re.sub(r'(?m)^[ \t]*<equip\s+name="money"[^>]*/>\s*(?:\r?\n[ \t]*<!--[^>]*金币[^>]*-->)?\r?\n?', "", text)
-    if enabled:
-        nl = "\r\n" if "\r\n" in text else "\n"
-        qty = str(max(0, int(float(count))))
-        line = (
-            f'    <equip name="money" levels="1" include="all" exclude="" slot="-1" count="{qty}" enable_recipe="false" />{nl}'
-            f'    <!-- 开局物品：金币(money) | count=数量(当前{qty}) levels=生效关卡 -->{nl}'
+    # Remove previous money entries and CTW-ZH-START entries (plus their auto comments)
+    text = re.sub(
+        r'(?m)^[ \t]*<equip\s+name="money"[^>]*/>[^\r\n]*(?:\r?\n[ \t]*<!--[^>]*金币[^>]*-->)?\r?\n?',
+        "",
+        text,
+    )
+    text = re.sub(
+        r'(?m)^[ \t]*<equip\s+[^>]*/>\s*<!--\s*CTW-ZH-START\s*-->\r?\n?',
+        "",
+        text,
+    )
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = []
+    for name, qty in items:
+        clean_name = name.strip()
+        clean_qty = max(1, int(qty))
+        if not clean_name:
+            continue
+        lines.append(
+            f'    <equip name="{clean_name}" levels="1" include="all" exclude="" slot="-1" count="{clean_qty}" enable_recipe="false" /> <!-- CTW-ZH-START -->{nl}'
         )
-        text = text.replace("</root>", line + "</root>", 1)
+    if lines:
+        text = text.replace("</root>", "".join(lines) + "</root>", 1)
     _validate_and_write(p, text, bom)
+
+
+def save_starting_money(game_dir: Path, enabled: bool, count: str) -> None:
+    cur = [(n, q) for n, q in read_starting_items(game_dir) if n != "money"]
+    if enabled:
+        cur.insert(0, ("money", max(1, int(float(count)))))
+    save_starting_items(game_dir, cur)
+
+
+def parse_resource_list(res_str: str) -> List[Tuple[str, int]]:
+    out: List[Tuple[str, int]] = []
+    for tok in (res_str or "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        name, sep, q = tok.partition("-")
+        qty = int(q) if (sep and q.isdigit()) else 1
+        out.append((name.strip(), max(1, qty)))
+    return out
+
+
+def format_resource_list(items: List[Tuple[str, int]]) -> str:
+    return ",".join(f"{n}-{max(1, int(q))}" for n, q in items if n.strip())
 
 
 # ---------------------------------------------------------------------------
