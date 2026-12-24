@@ -38,6 +38,7 @@ use crate::{
 enum Page {
     Overview,
     ExpLevels,
+    TechTree,
     WorkerSkills,
     Multipliers,
     DropsEditor,
@@ -85,6 +86,8 @@ pub struct CtwApp {
     pub(crate) tech_params: TechParams,
     pub(crate) tech_trees: Vec<TechTreeFile>,
     pub(crate) tech_tree_idx: usize,
+    pub(crate) tech_search: String,
+    pub(crate) tech_lv_filter: usize,
 
     // Visual drop editor
     pub(crate) drop_kind: DropKind,
@@ -171,7 +174,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.2（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.3（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -191,6 +194,8 @@ impl CtwApp {
             tech_params: TechParams::default(),
             tech_trees: Vec::new(),
             tech_tree_idx: 0,
+            tech_search: String::new(),
+            tech_lv_filter: 0,
             drop_kind: DropKind::Block,
             drop_targets: Vec::new(),
             drop_search: String::new(),
@@ -469,7 +474,7 @@ impl CtwApp {
 
     pub(crate) fn get_path_icon(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureId> {
         let pb = path.to_path_buf();
-        if !self.textures.contains_key(&pb) && self.textures.len() > 96 {
+        if !self.textures.contains_key(&pb) && self.textures.len() > 320 {
             self.textures.clear();
         }
         let entry = self
@@ -482,7 +487,7 @@ impl CtwApp {
     pub(crate) fn get_icon(&mut self, ctx: &egui::Context, item_id: &str) -> Option<egui::TextureId> {
         let idx = *self.catalog_map.get(item_id)?;
         let path = self.catalog[idx].icon_path.clone()?;
-        if !self.textures.contains_key(&path) && self.textures.len() > 96 {
+        if !self.textures.contains_key(&path) && self.textures.len() > 320 {
             self.textures.clear();
         }
         let entry = self
@@ -721,7 +726,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.2").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.3").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -734,6 +739,7 @@ impl eframe::App for CtwApp {
                 let nav_items = [
                     (Page::Overview, tr.nav_overview),
                     (Page::ExpLevels, tr.nav_exp),
+                    (Page::TechTree, tr.nav_tech),
                     (Page::WorkerSkills, tr.nav_worker),
                     (Page::Multipliers, tr.nav_mul),
                     (Page::DropsEditor, tr.nav_drops),
@@ -881,6 +887,7 @@ impl eframe::App for CtwApp {
             .show(ctx, |ui| match self.page {
                 Page::Overview => self.draw_overview(ui),
                 Page::ExpLevels => self.draw_exp_levels(ui),
+                Page::TechTree => self.draw_tech_tree_page(ui, ctx),
                 Page::WorkerSkills => self.draw_worker_skills(ui),
                 Page::Multipliers => self.draw_multipliers(ui),
                 Page::DropsEditor => {
@@ -1108,12 +1115,23 @@ impl CtwApp {
                             });
 
                             ui.add_space(8.0);
-                            // 2) Tech Tree acceleration (compact)
-                            self.draw_tech_tree_card(ui);
-
-                            ui.add_space(8.0);
-                            // 3) Tech Tree node browser (fills remaining left column)
-                            self.draw_tech_browser_card(ui);
+                            // 2) Concise guide & shortcut to dedicated Tech Tree page
+                            self.card_frame().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(egui::RichText::new("科技树已独立为专页").strong().size(13.5));
+                                ui.add_space(3.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "《打造世界》没有单节点经验字段。科技书倍率、完成门槛、钻石系数及 7 套 DLC 科技树（带图标）已移至左侧独立「科技树」页面集中展示。",
+                                    )
+                                    .size(11.5)
+                                    .color(self.pal.muted),
+                                );
+                                ui.add_space(6.0);
+                                if ui.add(self.pill_btn("打开科技树专页 →", true)).clicked() {
+                                    self.page = Page::TechTree;
+                                }
+                            });
                         });
                 },
             );
@@ -1336,7 +1354,7 @@ impl CtwApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "✓ 严格递增校验通过：共 {} 级，每级均大于上一级（最高 LV {max_lv} = {max_exp}）",
+                                                "[OK] 严格递增校验通过：共 {} 级，每级均大于上一级（最高 LV {max_lv} = {max_exp}）",
                                                 self.levels.len()
                                             ))
                                             .size(12.0)
@@ -1364,7 +1382,7 @@ impl CtwApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "⚠ 曲线非递增：{}{more} — 下一级必须大于上一级",
+                                                "[!] 曲线非递增：{}{more} — 下一级必须大于上一级",
                                                 sample.join("、")
                                             ))
                                             .size(12.0)
@@ -1485,7 +1503,7 @@ impl CtwApp {
 
                                         for (i, (lv, exp, coef)) in self.levels.iter_mut().enumerate() {
                                             ui.label(format!("LV {lv}"));
-                                            ui.add(egui::TextEdit::singleline(exp).desired_width(152.0));
+                                            ui.add_sized([156.0, 22.0], egui::TextEdit::singleline(exp));
 
                                             if i == 0 {
                                                 ui.label(egui::RichText::new("初始级").size(11.5).color(self.pal.muted));
@@ -1517,17 +1535,17 @@ impl CtwApp {
                                                 }
                                             }
 
-                                            ui.add(egui::TextEdit::singleline(coef).desired_width(56.0));
+                                            ui.add_sized([58.0, 22.0], egui::TextEdit::singleline(coef));
 
                                             if let Some(reason) = issue_map.get(&i) {
                                                 ui.label(
-                                                    egui::RichText::new(format!("⚠ {reason}"))
+                                                    egui::RichText::new(format!("[!] {reason}"))
                                                         .size(11.5)
                                                         .color(err_fg)
                                                         .strong(),
                                                 );
                                             } else {
-                                                ui.label(egui::RichText::new("✓").size(12.0).color(ok_fg));
+                                                ui.label(egui::RichText::new("OK").size(11.5).color(ok_fg).strong());
                                             }
                                             ui.end_row();
                                         }
