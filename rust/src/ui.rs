@@ -5,6 +5,11 @@ use eframe::egui;
 
 use crate::annotator::{copy_docs_to_game, run_annotation_pipeline, skill_cn};
 use crate::catalog::{load_item_catalog, load_texture_from_png, ItemEntry, LocaleDicts, CATEGORIES};
+use crate::drops::{scan_drop_targets, DropKind, DropTarget};
+use crate::extras::{
+    list_component_files, list_lua_scripts, load_tech_trees, read_tech_params, CompField,
+    TechParams, TechTreeFile,
+};
 use crate::save_ed::{
     default_saves_root, parse_save_dwarves, parse_save_inventory, restore_save_backup,
     save_inventory_changes, scan_save_files, DwarfRecord, SaveFileInfo, SaveItemRecord,
@@ -32,7 +37,9 @@ enum Page {
     ExpLevels,
     WorkerSkills,
     Multipliers,
+    DropsEditor,
     BackpackRewards,
+    Extras,
     SaveEditor,
     Dwarves,
     Settings,
@@ -45,23 +52,55 @@ enum BpTarget {
 }
 
 pub struct CtwApp {
-    cfg: AppConfig,
-    pal: Palette,
+    pub(crate) cfg: AppConfig,
+    pub(crate) pal: Palette,
     page: Page,
     installs: Vec<GameInstall>,
     selected_install: usize,
-    game_dir: Option<PathBuf>,
+    pub(crate) game_dir: Option<PathBuf>,
     logs: Vec<String>,
     toast: String,
 
     // Catalog & textures (lazy GPU upload!)
-    catalog: Vec<ItemEntry>,
+    pub(crate) catalog: Vec<ItemEntry>,
     catalog_map: HashMap<String, usize>,
     textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
 
     // Tweaker states
     exp_vals: HashMap<String, (String, String)>,
     levels: Vec<(u32, String, String)>,
+    lv_batch_scope: usize, // 0: 2..=15, 1: 16..=50, 2: all >=2
+    lv_batch_val: String,
+    lv_batch_mul: String,
+    lv_add_count: String,
+    lv_add_coef: String,
+    pub(crate) tech_params: TechParams,
+    pub(crate) tech_trees: Vec<TechTreeFile>,
+    pub(crate) tech_tree_idx: usize,
+
+    // Visual drop editor
+    pub(crate) drop_kind: DropKind,
+    pub(crate) drop_targets: Vec<DropTarget>,
+    pub(crate) drop_search: String,
+    pub(crate) drop_selected: usize,
+    pub(crate) drop_bp_cat: &'static str,
+    pub(crate) drop_bp_search: String,
+    pub(crate) drop_bp_page: usize,
+    pub(crate) drop_bp_selected: Option<String>,
+    pub(crate) drop_add_qty: String,
+    pub(crate) drop_add_prob: String,
+
+    // Components & Lua scripts editor
+    pub(crate) extra_tab: usize,
+    pub(crate) comp_files: Vec<String>,
+    pub(crate) comp_search: String,
+    pub(crate) comp_selected: usize,
+    pub(crate) comp_raw: String,
+    pub(crate) comp_fields: Vec<CompField>,
+    pub(crate) comp_raw_mode: bool,
+    pub(crate) lua_files: Vec<String>,
+    pub(crate) lua_selected: usize,
+    pub(crate) lua_content: String,
     worker_vals: HashMap<String, String>,
     skill_vals: HashMap<String, String>,
     diff_rows: Vec<(String, String)>,
@@ -123,13 +162,41 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.3.0（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.4.0（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
             textures: HashMap::new(),
             exp_vals: HashMap::new(),
             levels: Vec::new(),
+            lv_batch_scope: 2,
+            lv_batch_val: "100".to_string(),
+            lv_batch_mul: "0.1".to_string(),
+            lv_add_count: "10".to_string(),
+            lv_add_coef: "2".to_string(),
+            tech_params: TechParams::default(),
+            tech_trees: Vec::new(),
+            tech_tree_idx: 0,
+            drop_kind: DropKind::Block,
+            drop_targets: Vec::new(),
+            drop_search: String::new(),
+            drop_selected: 0,
+            drop_bp_cat: "all",
+            drop_bp_search: String::new(),
+            drop_bp_page: 0,
+            drop_bp_selected: None,
+            drop_add_qty: "1".to_string(),
+            drop_add_prob: "100".to_string(),
+            extra_tab: 0,
+            comp_files: Vec::new(),
+            comp_search: String::new(),
+            comp_selected: 0,
+            comp_raw: String::new(),
+            comp_fields: Vec::new(),
+            comp_raw_mode: false,
+            lua_files: Vec::new(),
+            lua_selected: 0,
+            lua_content: String::new(),
             worker_vals: HashMap::new(),
             skill_vals: HashMap::new(),
             diff_rows: Vec::new(),
@@ -178,7 +245,7 @@ impl CtwApp {
         app
     }
 
-    fn log(&mut self, msg: impl Into<String>) {
+    pub(crate) fn log(&mut self, msg: impl Into<String>) {
         let s = msg.into();
         self.toast = s.clone();
         self.logs.push(s);
@@ -219,6 +286,12 @@ impl CtwApp {
         };
         self.exp_vals = read_exp(d);
         self.levels = read_levels(d);
+        self.tech_params = read_tech_params(d);
+        self.tech_trees = load_tech_trees(d);
+        self.tech_tree_idx = 0;
+        self.drop_targets.clear();
+        self.comp_files.clear();
+        self.lua_files.clear();
         self.worker_vals = read_worker(d);
         self.skill_vals = read_skills(d);
         self.diff_rows = read_difficulty(d);
@@ -259,7 +332,38 @@ impl CtwApp {
         }
     }
 
-    fn get_icon(&mut self, ctx: &egui::Context, item_id: &str) -> Option<egui::TextureId> {
+    pub(crate) fn reload_drops(&mut self) {
+        let Some(ref d) = self.game_dir.clone() else {
+            return;
+        };
+        let dicts = LocaleDicts::load_with_col(&d.join("lang"), self.cfg.lang.csv_column());
+        self.drop_targets = scan_drop_targets(d, self.drop_kind, &dicts);
+        self.drop_selected = 0;
+        let kind_cn = match self.drop_kind {
+            DropKind::Block => "方块",
+            DropKind::Creature => "怪物/动物",
+        };
+        self.log(format!("已扫描 {kind_cn}掉落目标 {} 项。", self.drop_targets.len()));
+    }
+
+    pub(crate) fn reload_extras(&mut self) {
+        let Some(ref d) = self.game_dir.clone() else {
+            return;
+        };
+        self.comp_files = list_component_files(d);
+        self.comp_selected = 0;
+        self.lua_files = list_lua_scripts(d);
+        self.lua_selected = 0;
+        self.load_selected_component();
+        self.load_selected_lua();
+        self.log(format!(
+            "已加载 Components XML {} 个，Lua 脚本 {} 个。",
+            self.comp_files.len(),
+            self.lua_files.len()
+        ));
+    }
+
+    pub(crate) fn get_icon(&mut self, ctx: &egui::Context, item_id: &str) -> Option<egui::TextureId> {
         let idx = *self.catalog_map.get(item_id)?;
         let path = self.catalog[idx].icon_path.clone()?;
         if !self.textures.contains_key(&path) && self.textures.len() > 180 {
@@ -272,7 +376,7 @@ impl CtwApp {
         entry.as_ref().map(|t| t.id())
     }
 
-    fn item_cn<'a>(&'a self, item_id: &'a str) -> &'a str {
+    pub(crate) fn item_cn<'a>(&'a self, item_id: &'a str) -> &'a str {
         self.catalog_map
             .get(item_id)
             .map(|&i| self.catalog[i].cn_name.as_str())
@@ -423,7 +527,7 @@ impl CtwApp {
         }
     }
 
-    fn card_frame(&self) -> egui::Frame {
+    pub(crate) fn card_frame(&self) -> egui::Frame {
         egui::Frame::none()
             .fill(self.pal.card)
             .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
@@ -431,13 +535,13 @@ impl CtwApp {
             .inner_margin(egui::Margin::same(14.0))
     }
 
-    fn primary_btn<'a>(&self, text: &'a str) -> egui::Button<'a> {
+    pub(crate) fn primary_btn<'a>(&self, text: &'a str) -> egui::Button<'a> {
         egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).strong())
             .fill(self.pal.amber)
             .rounding(egui::Rounding::same(99.0))
     }
 
-    fn pill_btn<'a>(&self, text: &'a str, active: bool) -> egui::Button<'a> {
+    pub(crate) fn pill_btn<'a>(&self, text: &'a str, active: bool) -> egui::Button<'a> {
         let (bg, fg) = if active {
             (self.pal.amber_soft, self.pal.amber_text)
         } else {
@@ -492,7 +596,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.3.0").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.4.0").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -507,7 +611,9 @@ impl eframe::App for CtwApp {
                     (Page::ExpLevels, tr.nav_exp),
                     (Page::WorkerSkills, tr.nav_worker),
                     (Page::Multipliers, tr.nav_mul),
+                    (Page::DropsEditor, tr.nav_drops),
                     (Page::BackpackRewards, tr.nav_bp),
+                    (Page::Extras, tr.nav_extras),
                     (Page::SaveEditor, tr.nav_save),
                     (Page::Dwarves, tr.nav_dwarves),
                     (Page::Settings, tr.nav_settings),
@@ -642,7 +748,19 @@ impl eframe::App for CtwApp {
                 Page::ExpLevels => self.draw_exp_levels(ui),
                 Page::WorkerSkills => self.draw_worker_skills(ui),
                 Page::Multipliers => self.draw_multipliers(ui),
+                Page::DropsEditor => {
+                    if self.drop_targets.is_empty() && self.game_dir.is_some() {
+                        self.reload_drops();
+                    }
+                    self.draw_drops_editor(ui, ctx);
+                }
                 Page::BackpackRewards => self.draw_backpack_rewards(ui, ctx),
+                Page::Extras => {
+                    if self.comp_files.is_empty() && self.lua_files.is_empty() && self.game_dir.is_some() {
+                        self.reload_extras();
+                    }
+                    self.draw_extras_page(ui);
+                }
                 Page::SaveEditor => self.draw_save_editor(ui, ctx),
                 Page::Dwarves => self.draw_dwarves(ui, ctx),
                 Page::Settings => self.draw_settings(ui, ctx),
@@ -766,88 +884,188 @@ impl CtwApp {
     fn draw_exp_levels(&mut self, ui: &mut egui::Ui) {
         ui.heading(strings(self.cfg.lang).exp_title);
         ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            self.card_frame().show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("行为经验 (data/exp.xml)").strong());
-                ui.add_space(6.0);
-                egui::Grid::new("exp_grid").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
-                    ui.label("行为");
-                    ui.label("首次经验");
-                    ui.label("重复经验");
-                    ui.end_row();
-                    for (cmd, lbl) in EXP_ITEMS {
-                        let entry = self
-                            .exp_vals
-                            .entry(cmd.to_string())
-                            .or_insert_with(|| ("0".to_string(), "0".to_string()));
-                        ui.label(*lbl);
-                        ui.add(egui::TextEdit::singleline(&mut entry.0).desired_width(80.0));
-                        ui.add(egui::TextEdit::singleline(&mut entry.1).desired_width(80.0));
+        egui::ScrollArea::vertical().id_salt("exp_levels_page_scroll").show(ui, |ui| {
+            ui.columns(2, |cols| {
+                self.card_frame().show(&mut cols[0], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new("行为经验 (data/exp.xml)").strong());
+                    ui.add_space(6.0);
+                    egui::Grid::new("exp_grid").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
+                        ui.label("行为");
+                        ui.label("首次经验");
+                        ui.label("重复经验");
                         ui.end_row();
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("一键乘倍：");
-                    for m in [2.0f32, 5.0, 10.0] {
-                        if ui.add(self.pill_btn(&format!("×{}", m as u32), false)).clicked() {
-                            for (_, (f, v)) in self.exp_vals.iter_mut() {
-                                if let Ok(n) = f.parse::<f32>() { *f = ((n * m).round() as u64).to_string(); }
-                                if let Ok(n) = v.parse::<f32>() { *v = ((n * m).round() as u64).to_string(); }
-                            }
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                if ui.add(self.primary_btn("保存 exp.xml")).clicked() {
-                    if let Some(ref p) = self.game_dir.clone() {
-                        match save_exp(p, &self.exp_vals) {
-                            Ok(()) => self.log("已保存 data/exp.xml。"),
-                            Err(e) => self.log(format!("[错误] {e}")),
-                        }
-                    }
-                }
-                });
-            });
-
-            self.card_frame().show(&mut cols[1], |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("升级经验曲线 (char_levels.txt)").strong());
-                    if ui.add(self.pill_btn("2~15级平缓预设", false)).clicked() {
-                        for row in self.levels.iter_mut() {
-                            if let Some((_, v)) = FAST_LEVELS_2_15.iter().find(|(lv, _)| *lv == row.0) {
-                                row.1 = (*v).to_string();
-                            }
-                        }
-                        self.log("已填充 2~15 级平缓预设，点击保存生效。");
-                    }
-                    if ui.add(self.primary_btn("保存曲线")).clicked() {
-                        if let Some(ref p) = self.game_dir.clone() {
-                            match save_levels(p, &self.levels) {
-                                Ok(()) => self.log("已保存 data/char_levels.txt。"),
-                                Err(e) => self.log(format!("[错误] {e}")),
-                            }
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-                    egui::Grid::new("lv_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
-                        ui.label(egui::RichText::new("等级").strong());
-                        ui.label(egui::RichText::new("所需经验").strong());
-                        ui.label(egui::RichText::new("系数").strong());
-                        ui.end_row();
-                        for (lv, exp, coef) in self.levels.iter_mut() {
-                            ui.label(format!("{lv}"));
-                            ui.add(egui::TextEdit::singleline(exp).desired_width(140.0));
-                            ui.label(coef.as_str());
+                        for (cmd, lbl) in EXP_ITEMS {
+                            let entry = self
+                                .exp_vals
+                                .entry(cmd.to_string())
+                                .or_insert_with(|| ("0".to_string(), "0".to_string()));
+                            ui.label(*lbl);
+                            ui.add(egui::TextEdit::singleline(&mut entry.0).desired_width(80.0));
+                            ui.add(egui::TextEdit::singleline(&mut entry.1).desired_width(80.0));
                             ui.end_row();
                         }
                     });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("一键乘倍：");
+                        for m in [2.0f32, 5.0, 10.0] {
+                            if ui.add(self.pill_btn(&format!("×{}", m as u32), false)).clicked() {
+                                for (_, (f, v)) in self.exp_vals.iter_mut() {
+                                    if let Ok(n) = f.parse::<f32>() { *f = ((n * m).round() as u64).to_string(); }
+                                    if let Ok(n) = v.parse::<f32>() { *v = ((n * m).round() as u64).to_string(); }
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(self.primary_btn("保存 exp.xml")).clicked() {
+                            if let Some(ref p) = self.game_dir.clone() {
+                                match save_exp(p, &self.exp_vals) {
+                                    Ok(()) => self.log("已保存 data/exp.xml。"),
+                                    Err(e) => self.log(format!("[错误] {e}")),
+                                }
+                            }
+                        }
+                    });
+                });
+
+                self.card_frame().show(&mut cols[1], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("升级经验曲线 (char_levels.txt · 共{}级)", self.levels.len())).strong());
+                        if ui.add(self.pill_btn("2~15级平缓预设", false)).clicked() {
+                            for row in self.levels.iter_mut() {
+                                if let Some((_, v)) = FAST_LEVELS_2_15.iter().find(|(lv, _)| *lv == row.0) {
+                                    row.1 = (*v).to_string();
+                                }
+                            }
+                            self.log("已填充 2~15 级平缓预设，点击保存生效。");
+                        }
+                        if ui.add(self.primary_btn("保存曲线")).clicked() {
+                            if let Some(ref p) = self.game_dir.clone() {
+                                match save_levels(p, &self.levels) {
+                                    Ok(()) => self.log(format!("已保存 data/char_levels.txt（共 {} 级）。", self.levels.len())),
+                                    Err(e) => self.log(format!("[错误] {e}")),
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    // One-click batch XP modifier toolbar
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("批量范围:");
+                        for (idx, lbl) in [(0usize, "2~15级"), (1, "16~50级"), (2, "全部≥2级")] {
+                            if ui.add(self.pill_btn(lbl, self.lv_batch_scope == idx)).clicked() {
+                                self.lv_batch_scope = idx;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("固定值:");
+                        ui.add(egui::TextEdit::singleline(&mut self.lv_batch_val).desired_width(72.0));
+                        if ui.add(self.pill_btn("一键应用", false)).clicked() {
+                            let val = self.lv_batch_val.trim().to_string();
+                            if !val.is_empty() {
+                                let scope = self.lv_batch_scope;
+                                for row in self.levels.iter_mut() {
+                                    let hit = match scope {
+                                        0 => (2..=15).contains(&row.0),
+                                        1 => (16..=50).contains(&row.0),
+                                        _ => row.0 >= 2,
+                                    };
+                                    if hit {
+                                        row.1 = val.clone();
+                                    }
+                                }
+                                self.log(format!("已将选定范围经验一键设为 {val}（点击保存曲线生效）。"));
+                            }
+                        }
+                        ui.label("倍率:");
+                        ui.add(egui::TextEdit::singleline(&mut self.lv_batch_mul).desired_width(50.0));
+                        if ui.add(self.pill_btn("一键缩放", false)).clicked() {
+                            if let Ok(m) = self.lv_batch_mul.trim().parse::<f64>() {
+                                let scope = self.lv_batch_scope;
+                                for row in self.levels.iter_mut() {
+                                    let hit = match scope {
+                                        0 => (2..=15).contains(&row.0),
+                                        1 => (16..=50).contains(&row.0),
+                                        _ => row.0 >= 2,
+                                    };
+                                    if hit {
+                                        if let Ok(n) = row.1.trim().parse::<f64>() {
+                                            row.1 = ((n * m).round().max(1.0) as u64).to_string();
+                                        }
+                                    }
+                                }
+                                self.log(format!("已将选定范围经验按 ×{m} 缩放（点击保存曲线生效）。"));
+                            }
+                        }
+                    });
+                    // Level extension (>50 levels for extra dwarves!)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("突破50级加人:");
+                        ui.label("新增级数");
+                        ui.add(egui::TextEdit::singleline(&mut self.lv_add_count).desired_width(42.0));
+                        ui.label("系数");
+                        ui.add(egui::TextEdit::singleline(&mut self.lv_add_coef).desired_width(38.0));
+                        if ui.add(self.pill_btn("+ 添加1级", false)).clicked() {
+                            let next_lv = self.levels.last().map(|r| r.0 + 1).unwrap_or(51);
+                            let exp_seed = if !self.lv_batch_val.trim().is_empty() {
+                                self.lv_batch_val.trim().to_string()
+                            } else {
+                                self.levels.last().map(|r| r.1.clone()).unwrap_or_else(|| "1000".to_string())
+                            };
+                            let coef = if self.lv_add_coef.trim().is_empty() { "2" } else { self.lv_add_coef.trim() }.to_string();
+                            self.levels.push((next_lv, exp_seed, coef));
+                            self.log(format!("已追加第 {next_lv} 级（点击保存曲线生效）。"));
+                        }
+                        if ui.add(self.pill_btn("+ 批量添加", false)).clicked() {
+                            let cnt = self.lv_add_count.trim().parse::<u32>().unwrap_or(10).clamp(1, 200);
+                            let exp_seed = if !self.lv_batch_val.trim().is_empty() {
+                                self.lv_batch_val.trim().to_string()
+                            } else {
+                                self.levels.last().map(|r| r.1.clone()).unwrap_or_else(|| "1000".to_string())
+                            };
+                            let coef = if self.lv_add_coef.trim().is_empty() { "2" } else { self.lv_add_coef.trim() }.to_string();
+                            for _ in 0..cnt {
+                                let next_lv = self.levels.last().map(|r| r.0 + 1).unwrap_or(51);
+                                self.levels.push((next_lv, exp_seed.clone(), coef.clone()));
+                            }
+                            self.log(format!("已批量追加 {cnt} 级（当前共 {} 级，点击保存曲线生效）。", self.levels.len()));
+                        }
+                        if ui.add(self.pill_btn("删末级", false)).clicked() && self.levels.len() > 2 {
+                            if let Some((lv, _, _)) = self.levels.pop() {
+                                self.log(format!("已移除第 {lv} 级（点击保存曲线生效）。"));
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("注：原版50级经验共11位数字（26653747051），已加宽显示；追加51+级后实际是否突破50矮人上限取决于游戏主程序读取逻辑。")
+                            .size(11.0)
+                            .color(self.pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().id_salt("lv_grid_scroll").max_height(300.0).show(ui, |ui| {
+                        egui::Grid::new("lv_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+                            ui.label(egui::RichText::new("等级").strong());
+                            ui.label(egui::RichText::new("所需经验").strong());
+                            ui.label(egui::RichText::new("奖励系数").strong());
+                            ui.end_row();
+                            for (lv, exp, coef) in self.levels.iter_mut() {
+                                ui.label(format!("{lv}"));
+                                ui.add(egui::TextEdit::singleline(exp).desired_width(148.0));
+                                ui.add(egui::TextEdit::singleline(coef).desired_width(52.0));
+                                ui.end_row();
+                            }
+                        });
+                    });
                 });
             });
+
+            ui.add_space(10.0);
+            self.draw_tech_tree_card(ui);
         });
     }
 
