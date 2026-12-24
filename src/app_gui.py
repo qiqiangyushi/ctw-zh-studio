@@ -61,31 +61,37 @@ from core_tweaker import (
     save_world_quick,
 )
 
-APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.1.0"
+APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.1.1"
 
 
 class ScrollableFrame(ttk.Frame):
-    def __init__(self, parent, **kwargs):
+    def __init__(self, parent, bg: Optional[str] = None, **kwargs):
         super().__init__(parent, **kwargs)
-        canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
-        vbar = ttk.Scrollbar(self, orient="vertical", command=canvas.yview)
-        self.inner = ttk.Frame(canvas)
+        canvas_kw = {"highlightthickness": 0, "borderwidth": 0}
+        if bg:
+            canvas_kw["bg"] = bg
+        self.canvas = tk.Canvas(self, **canvas_kw)
+        vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        if bg:
+            self.inner = tk.Frame(self.canvas, bg=bg)
+        else:
+            self.inner = ttk.Frame(self.canvas)
         self.inner.bind(
-            "<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+            "<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         )
-        canvas_window = canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        canvas.bind(
-            "<Configure>", lambda e: canvas.itemconfigure(canvas_window, width=e.width)
+        canvas_window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind(
+            "<Configure>", lambda e: self.canvas.itemconfigure(canvas_window, width=e.width)
         )
-        canvas.configure(yscrollcommand=vbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.configure(yscrollcommand=vbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
         vbar.pack(side="right", fill="y")
 
-        def _on_wheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+    def scroll_units(self, units: int):
+        self.canvas.yview_scroll(units, "units")
 
-        canvas.bind("<Enter>", lambda _: canvas.bind_all("<MouseWheel>", _on_wheel))
-        canvas.bind("<Leave>", lambda _: canvas.unbind_all("<MouseWheel>"))
+    def scroll_to_top(self):
+        self.canvas.yview_moveto(0.0)
 
 
 class _ToolTip:
@@ -153,8 +159,24 @@ class CTWStudioApp(tk.Tk):
         self._build_tabs()
         self._build_status_bar()
 
+        # Smart global mouse-wheel routing: scroll whichever ScrollableFrame is under cursor
+        self.bind_all("<MouseWheel>", self._on_global_mousewheel, add="+")
+
         # Run initial auto-scan shortly after UI renders
         self.after(150, lambda: self.rescan(deep=False))
+
+    def _on_global_mousewheel(self, event):
+        w = self.winfo_containing(event.x_root, event.y_root)
+        while w is not None:
+            if isinstance(w, ScrollableFrame):
+                delta = int(-1 * (event.delta / 120))
+                if delta == 0:
+                    delta = -1 if event.delta > 0 else 1
+                w.scroll_units(delta)
+                return "break"
+            if isinstance(w, (ttk.Treeview, tk.Text, scrolledtext.ScrolledText)):
+                return
+            w = getattr(w, "master", None)
 
     def _setup_style(self):
         style = ttk.Style(self)
@@ -446,15 +468,17 @@ class CTWStudioApp(tk.Tk):
             padding=8,
         )
         q_box.pack(fill="x", pady=(0, 8))
-        q_top = ttk.Frame(q_box)
-        q_top.pack(fill="x", pady=(0, 6))
+        q_row1 = ttk.Frame(q_box)
+        q_row1.pack(fill="x", pady=(0, 4))
         self.qa_enabled = tk.BooleanVar(value=False)
         self.qa_exp = tk.StringVar(value="99999")
-        ttk.Checkbutton(q_top, text="启用砍树任务奖励", variable=self.qa_enabled).pack(side="left")
-        ttk.Label(q_top, text="  奖励经验：").pack(side="left")
-        ttk.Entry(q_top, textvariable=self.qa_exp, width=10).pack(side="left")
-        ttk.Button(q_top, text="清空物品", command=lambda: self._clear_item_list("quest")).pack(side="left", padx=8)
-        ttk.Button(q_top, text="保存任务奖励", style="Accent.TButton", command=self._save_quest_award).pack(side="right")
+        ttk.Checkbutton(q_row1, text="启用砍树任务奖励", variable=self.qa_enabled).pack(side="left")
+        ttk.Button(q_row1, text="保存任务奖励", style="Accent.TButton", command=self._save_quest_award).pack(side="right")
+        q_row2 = ttk.Frame(q_box)
+        q_row2.pack(fill="x", pady=(0, 6))
+        ttk.Label(q_row2, text="奖励经验：").pack(side="left")
+        ttk.Entry(q_row2, textvariable=self.qa_exp, width=12).pack(side="left", padx=(0, 8))
+        ttk.Button(q_row2, text="清空物品", command=lambda: self._clear_item_list("quest")).pack(side="left")
         self.quest_list_frame = ttk.Frame(q_box)
         self.quest_list_frame.pack(fill="x")
 
@@ -506,28 +530,29 @@ class CTWStudioApp(tk.Tk):
             btn.pack(side="left", padx=1, expand=True, fill="x")
             self._cat_btns[cid] = btn
 
-        # Icon Grid container (dark game-backpack aesthetic)
-        self.bp_grid_wrap = tk.Frame(bp_box, bg="#262930", bd=1, relief="sunken", padx=6, pady=6)
-        self.bp_grid_wrap.pack(fill="both", expand=True)
+        # Pack bottom controls FIRST so they stay pinned and never get pushed off-screen
+        sel_row = ttk.Frame(bp_box)
+        sel_row.pack(side="bottom", fill="x", pady=(4, 0))
+        self.bp_sel_lbl = ttk.Label(sel_row, text="点击选中，双击添加", foreground="#444444")
+        self.bp_sel_lbl.pack(side="left", fill="x", expand=True)
+        ttk.Label(sel_row, text="数量:").pack(side="left", padx=(4, 2))
+        ttk.Entry(sel_row, textvariable=self.bp_qty_var, width=5).pack(side="left", padx=(0, 4))
+        for q in (1, 10, 99):
+            ttk.Button(sel_row, text=str(q), width=3, command=lambda n=q: self.bp_qty_var.set(str(n))).pack(side="left", padx=1)
+        ttk.Button(sel_row, text="添加", style="Accent.TButton", command=self._add_selected_bp_item).pack(side="left", padx=(6, 0))
 
-        # Pagination bar
         p_row = ttk.Frame(bp_box)
-        p_row.pack(fill="x", pady=(6, 4))
+        p_row.pack(side="bottom", fill="x", pady=(6, 2))
         ttk.Button(p_row, text="◀ 上一页", width=9, command=lambda: self._turn_bp_page(-1)).pack(side="left")
         self.bp_page_lbl = ttk.Label(p_row, text="0 / 0")
         self.bp_page_lbl.pack(side="left", expand=True)
         ttk.Button(p_row, text="下一页 ▶", width=9, command=lambda: self._turn_bp_page(1)).pack(side="right")
 
-        # Selected item preview & quick-add bar
-        sel_row = ttk.Frame(bp_box)
-        sel_row.pack(fill="x", pady=(4, 0))
-        self.bp_sel_lbl = ttk.Label(sel_row, text="点击任意图标选中，双击直接加入", foreground="#444444")
-        self.bp_sel_lbl.pack(side="left", fill="x", expand=True)
-        ttk.Label(sel_row, text="数量:").pack(side="left", padx=(4, 2))
-        ttk.Entry(sel_row, textvariable=self.bp_qty_var, width=6).pack(side="left", padx=(0, 4))
-        for q in (1, 10, 99):
-            ttk.Button(sel_row, text=str(q), width=3, command=lambda n=q: self.bp_qty_var.set(str(n))).pack(side="left", padx=1)
-        ttk.Button(sel_row, text="添加", style="Accent.TButton", command=self._add_selected_bp_item).pack(side="left", padx=(6, 0))
+        # Scrollable Icon Grid container (dark game-backpack aesthetic)
+        self.bp_grid_sf = ScrollableFrame(bp_box, bg="#262930")
+        self.bp_grid_sf.pack(fill="both", expand=True)
+        self.bp_grid_wrap = tk.Frame(self.bp_grid_sf.inner, bg="#262930", padx=4, pady=4)
+        self.bp_grid_wrap.pack(fill="both", expand=True)
 
     # ------------------------------------------------------------------
     # Logging & threading helpers
@@ -844,6 +869,8 @@ class CTWStudioApp(tk.Tk):
         total_pages = max(1, (len(self.filtered_catalog) + self.bp_page_size - 1) // self.bp_page_size)
         self.bp_page = max(0, min(total_pages - 1, self.bp_page + delta))
         self._render_bp_grid()
+        if hasattr(self, "bp_grid_sf"):
+            self.bp_grid_sf.scroll_to_top()
 
     def _render_bp_grid(self):
         for w in self.bp_grid_wrap.winfo_children():
