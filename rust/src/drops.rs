@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -221,6 +222,41 @@ fn attr_val(re: &Regex, text: &str) -> String {
         .unwrap_or_default()
 }
 
+fn load_beastiary_icons(game_dir: &Path) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    let p = game_dir.join("data").join("beastiary.xml");
+    let Ok(txt) = read_utf8(&p) else {
+        return map;
+    };
+    let cmts = comment_ranges(&txt);
+    let re_tag = Regex::new(r#"(?s)<beast\s+[^>]*?/>"#).unwrap();
+    let re_c = Regex::new(r#"creature="([^"]+)""#).unwrap();
+    let re_a = Regex::new(r#"aliases="([^"]+)""#).unwrap();
+    let re_f = Regex::new(r#"file="([^"]+)""#).unwrap();
+    for m in re_tag.find_iter(&txt) {
+        if in_comment(m.start(), &cmts) {
+            continue;
+        }
+        let s = m.as_str();
+        let file = attr_val(&re_f, s);
+        let Some(icon) = resolve_gfx_icon(game_dir, &file) else {
+            continue;
+        };
+        let cname = attr_val(&re_c, s);
+        if !cname.is_empty() {
+            map.insert(cname.to_lowercase(), icon.clone());
+        }
+        let aliases = attr_val(&re_a, s);
+        for a in aliases.split(',') {
+            let k = a.trim().to_lowercase();
+            if !k.is_empty() {
+                map.entry(k).or_insert_with(|| icon.clone());
+            }
+        }
+    }
+    map
+}
+
 pub fn scan_drop_targets(
     game_dir: &Path,
     kind: DropKind,
@@ -231,6 +267,11 @@ pub fn scan_drop_targets(
         DropKind::Creature => "creatures",
     };
     let files = list_target_xmls(game_dir, prefix);
+    let beast_icons = if kind == DropKind::Creature {
+        load_beastiary_icons(game_dir)
+    } else {
+        HashMap::new()
+    };
     let mut out = Vec::new();
 
     let re_block = Regex::new(r"(?s)<block\s+[^>]*?/>").unwrap();
@@ -267,7 +308,23 @@ pub fn scan_drop_targets(
                         continue;
                     }
                     let title_attr = attr_val(&re_title, tag);
-                    let display_name = dicts.lookup_name(&name, &title_attr);
+                    let mut display_name = dicts.lookup_name(&name, &title_attr);
+                    let items = parse_drop_list(&res_str);
+                    if display_name.trim().is_empty() || display_name == name {
+                        if let Some(first) = items.first() {
+                            let dn = dicts.lookup_name(&first.item, "");
+                            if !dn.trim().is_empty() && dn != first.item {
+                                display_name = if name.contains("spawn") {
+                                    format!("{dn}矿点")
+                                } else {
+                                    dn
+                                };
+                            }
+                        }
+                    }
+                    if display_name.trim().is_empty() {
+                        display_name = name.clone();
+                    }
                     let icon_raw = attr_val(&re_file, tag);
                     out.push(DropTarget {
                         file_name: fname.clone(),
@@ -276,7 +333,7 @@ pub fn scan_drop_targets(
                         display_name,
                         icon_path: resolve_gfx_icon(game_dir, &icon_raw),
                         extract: ext_str,
-                        items: parse_drop_list(&res_str),
+                        items,
                     });
                 }
             }
@@ -300,18 +357,25 @@ pub fn scan_drop_targets(
                     }
                     let title_val = attr_val(&re_ctitle, body);
                     let mut display_name = dicts.lookup_name(&name, &title_val);
-                    if display_name == name {
+                    if display_name.trim().is_empty() || display_name == name {
                         let key = name.to_lowercase();
                         if let Some(bn) = dicts.beast.get(&key) {
                             display_name = bn.clone();
                         }
                     }
+                    if display_name.trim().is_empty() {
+                        display_name = name.clone();
+                    }
+                    let icon_path = beast_icons.get(&name.to_lowercase()).cloned().or_else(|| {
+                        let base = name.split('_').next().unwrap_or("").to_lowercase();
+                        beast_icons.get(&base).cloned()
+                    });
                     out.push(DropTarget {
                         file_name: fname.clone(),
                         kind,
                         name,
                         display_name,
-                        icon_path: None,
+                        icon_path,
                         extract: String::new(),
                         items: parse_drop_list(&res_val),
                     });

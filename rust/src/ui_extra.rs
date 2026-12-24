@@ -3,9 +3,9 @@ use eframe::egui;
 use crate::catalog::CATEGORIES;
 use crate::drops::{save_drop_target, DropItem, DropKind};
 use crate::extras::{
-    lua_script_hint, parse_component_fields, read_component_raw, read_lua_script,
-    restore_lua_script, save_component_fields, save_component_raw, save_lua_script,
-    save_tech_params,
+    component_param_cn, lua_script_hint, parse_component_fields, read_component_raw,
+    read_lua_script, restore_lua_script, save_component_fields, save_component_raw,
+    save_lua_script, save_tech_params,
 };
 use crate::ui::CtwApp;
 
@@ -138,17 +138,22 @@ impl CtwApp {
         });
     }
 
-    /// Dedicated Visual Drop Editor for blocks*.xml and creatures*.xml.
+    /// Redesigned Visual Drop Editor:
+    /// TOP full-width bar = active target settings & drop list + Save
+    /// LEFT icon grid = Blocks / Creatures (with real block & beastiary icons!)
+    /// RIGHT icon grid = Item backpack picker (click or double-click to add)
     pub(crate) fn draw_drops_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            ui.heading("可视化掉落编辑器（方块挖掘 / 怪物掉落）");
-            ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("可视化掉落编辑器");
+            ui.add_space(10.0);
             if ui.add(self.pill_btn("方块 / 矿石 / 树木 (blocks*.xml)", self.drop_kind == DropKind::Block)).clicked() {
                 self.drop_kind = DropKind::Block;
+                self.drop_tgt_page = 0;
                 self.reload_drops();
             }
             if ui.add(self.pill_btn("怪物 / 动物 (creatures*.xml)", self.drop_kind == DropKind::Creature)).clicked() {
                 self.drop_kind = DropKind::Creature;
+                self.drop_tgt_page = 0;
                 self.reload_drops();
             }
             if ui.add(self.pill_btn("重新读取", false)).clicked() {
@@ -157,182 +162,230 @@ impl CtwApp {
         });
         ui.add_space(6.0);
 
-        ui.columns(2, |cols| {
-            // LEFT: Target selector + current drops visual editor
-            cols[0].vertical(|ui| {
-                self.card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label("筛选目标:");
-                        ui.add(egui::TextEdit::singleline(&mut self.drop_search).desired_width(180.0));
-                        if ui.add(self.pill_btn("清空", false)).clicked() {
-                            self.drop_search.clear();
+        // ---------- TOP: Current Target Drop Settings & Save Bar ----------
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if self.drop_targets.is_empty() {
+                ui.label("未读取到任何掉落目标，请先在顶部确认游戏目录。");
+                return;
+            }
+            let idx = self.drop_selected.min(self.drop_targets.len() - 1);
+            let kind = self.drop_targets[idx].kind;
+            let disp = self.drop_targets[idx].display_name.clone();
+            let tname = self.drop_targets[idx].name.clone();
+            let fname = self.drop_targets[idx].file_name.clone();
+            let tgt_icon_path = self.drop_targets[idx].icon_path.clone();
+            let tgt_tid = tgt_icon_path.as_deref().and_then(|p| self.get_path_icon(ctx, p));
+
+            ui.horizontal_wrapped(|ui| {
+                if let Some(tid) = tgt_tid {
+                    ui.image((tid, egui::vec2(32.0, 32.0)));
+                }
+                ui.label(egui::RichText::new(format!("{disp} ({tname})")).strong().size(15.0));
+                ui.label(egui::RichText::new(format!("· data/{fname}")).size(12.0).color(self.pal.muted));
+                if kind == DropKind::Block {
+                    ui.add_space(10.0);
+                    ui.label("挖掘耗时 (extract，改 1 秒挖):");
+                    ui.add(egui::TextEdit::singleline(&mut self.drop_targets[idx].extract).desired_width(64.0));
+                }
+                ui.add_space(12.0);
+                if ui.add(self.primary_btn("保存当前掉落到 XML")).clicked() {
+                    if let Some(ref gdir) = self.game_dir.clone() {
+                        let tgt = self.drop_targets[idx].clone();
+                        match save_drop_target(gdir, &tgt) {
+                            Ok(()) => self.log(format!(
+                                "已保存 {} ({}) 到 data/{}！",
+                                tgt.display_name, tgt.name, tgt.file_name
+                            )),
+                            Err(e) => self.log(format!("[错误] {e}")),
                         }
-                    });
-                    ui.add_space(4.0);
-                    let q = self.drop_search.trim().to_lowercase();
-                    let matches: Vec<(usize, String)> = self
-                        .drop_targets
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| {
-                            q.is_empty()
-                                || t.name.to_lowercase().contains(&q)
-                                || t.display_name.to_lowercase().contains(&q)
-                                || t.file_name.to_lowercase().contains(&q)
-                        })
-                        .map(|(i, t)| {
-                            (
-                                i,
-                                format!("{} ({}) · {}", t.display_name, t.name, t.file_name),
-                            )
-                        })
-                        .collect();
-
-                    ui.label(
-                        egui::RichText::new(format!("共 {} 项（点击选中编辑）", matches.len()))
-                            .size(11.0)
-                            .color(self.pal.muted),
-                    );
-                    egui::ScrollArea::vertical()
-                        .id_salt("drop_target_list")
-                        .max_height(190.0)
-                        .show(ui, |ui| {
-                            for (idx, lbl) in matches.iter().take(250) {
-                                let sel = self.drop_selected == *idx;
-                                if ui.selectable_label(sel, lbl).clicked() {
-                                    self.drop_selected = *idx;
-                                }
-                            }
-                            if matches.len() > 250 {
-                                ui.label(
-                                    egui::RichText::new("（超过 250 条，请输入关键词缩小筛选）")
-                                        .size(11.0)
-                                        .color(self.pal.muted),
-                                );
-                            }
-                        });
-                });
-
-                ui.add_space(8.0);
-
-                // Current target drop items editor
-                self.card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if self.drop_targets.is_empty() {
-                        ui.label("未读取到任何掉落目标，请先在顶部确认游戏目录。");
-                        return;
                     }
-                    let idx = self.drop_selected.min(self.drop_targets.len() - 1);
-                    let kind = self.drop_targets[idx].kind;
-                    let title = format!(
-                        "{} ({}) · {}",
-                        self.drop_targets[idx].display_name,
-                        self.drop_targets[idx].name,
-                        self.drop_targets[idx].file_name
-                    );
-                    ui.label(egui::RichText::new(title).strong().size(14.0));
+                }
+                if ui.add(self.pill_btn("清空此项掉落", false)).clicked() {
+                    self.drop_targets[idx].items.clear();
+                }
+            });
 
-                    if kind == DropKind::Block {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("挖掘耗时 (extract，改 1 秒挖):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.drop_targets[idx].extract)
-                                    .desired_width(80.0),
-                            );
-                        });
-                    }
+            ui.add_space(6.0);
+            let item_ids: Vec<String> = self.drop_targets[idx].items.iter().map(|d| d.item.clone()).collect();
+            let textures: Vec<Option<egui::TextureId>> = item_ids.iter().map(|id| self.get_icon(ctx, id)).collect();
+            let cn_names: Vec<String> = item_ids.iter().map(|id| self.item_cn(id).to_string()).collect();
 
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("当前掉落列表（可直接改数量和概率 %）：").size(12.0));
-
-                    // Snapshot item IDs to fetch textures without borrow conflict
-                    let item_ids: Vec<String> = self.drop_targets[idx]
-                        .items
-                        .iter()
-                        .map(|d| d.item.clone())
-                        .collect();
-                    let textures: Vec<Option<egui::TextureId>> = item_ids
-                        .iter()
-                        .map(|id| self.get_icon(ctx, id))
-                        .collect();
-                    let cn_names: Vec<String> = item_ids
-                        .iter()
-                        .map(|id| self.item_cn(id).to_string())
-                        .collect();
-
-                    let mut remove_at: Option<usize> = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt("drop_items_scroll")
-                        .max_height(240.0)
-                        .show(ui, |ui| {
-                            if self.drop_targets[idx].items.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("（当前无掉落，点击右侧图标即可添加）")
-                                        .color(self.pal.muted),
-                                );
-                            }
+            let mut remove_at: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("drop_top_items_scroll")
+                .max_height(86.0)
+                .show(ui, |ui| {
+                    if self.drop_targets[idx].items.is_empty() {
+                        ui.label(
+                            egui::RichText::new("（当前无掉落——在下方右侧点击物品图标即可添加）")
+                                .color(self.pal.muted),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
                             for i in 0..self.drop_targets[idx].items.len() {
-                                ui.horizontal(|ui| {
-                                    if let Some(tid) = textures[i] {
-                                        ui.image((tid, egui::vec2(24.0, 24.0)));
-                                    } else {
-                                        ui.label("•");
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!("{} ({})", cn_names[i], item_ids[i]))
-                                            .size(12.0),
-                                    );
-                                    ui.label("数量");
-                                    let mut cnt_s = self.drop_targets[idx].items[i].count.to_string();
-                                    if ui.add(egui::TextEdit::singleline(&mut cnt_s).desired_width(48.0)).changed() {
-                                        if let Ok(v) = cnt_s.trim().parse::<u32>() {
-                                            self.drop_targets[idx].items[i].count = v.max(1);
+                                egui::Frame::none()
+                                    .fill(self.pal.pill_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                                    .show(ui, |ui| {
+                                        if let Some(tid) = textures[i] {
+                                            ui.image((tid, egui::vec2(22.0, 22.0)));
                                         }
-                                    }
-                                    ui.label("概率%");
-                                    let mut prb_s = self.drop_targets[idx].items[i].prob.to_string();
-                                    if ui.add(egui::TextEdit::singleline(&mut prb_s).desired_width(44.0)).changed() {
-                                        if let Ok(v) = prb_s.trim().parse::<u32>() {
-                                            self.drop_targets[idx].items[i].prob = v.clamp(1, 100);
+                                        ui.label(egui::RichText::new(&cn_names[i]).size(12.0));
+                                        ui.label(egui::RichText::new("量").size(11.0).color(self.pal.muted));
+                                        let mut cs = self.drop_targets[idx].items[i].count.to_string();
+                                        if ui.add(egui::TextEdit::singleline(&mut cs).desired_width(40.0)).changed() {
+                                            if let Ok(v) = cs.trim().parse::<u32>() {
+                                                self.drop_targets[idx].items[i].count = v.max(1);
+                                            }
                                         }
-                                    }
-                                    if ui.add(self.pill_btn("删", false)).clicked() {
-                                        remove_at = Some(i);
-                                    }
-                                });
+                                        ui.label(egui::RichText::new("率%").size(11.0).color(self.pal.muted));
+                                        let mut ps = self.drop_targets[idx].items[i].prob.to_string();
+                                        if ui.add(egui::TextEdit::singleline(&mut ps).desired_width(38.0)).changed() {
+                                            if let Ok(v) = ps.trim().parse::<u32>() {
+                                                self.drop_targets[idx].items[i].prob = v.clamp(1, 100);
+                                            }
+                                        }
+                                        if ui.add(egui::Button::new("×").small()).clicked() {
+                                            remove_at = Some(i);
+                                        }
+                                    });
                             }
                         });
-                    if let Some(ri) = remove_at {
-                        self.drop_targets[idx].items.remove(ri);
                     }
+                });
+            if let Some(ri) = remove_at {
+                self.drop_targets[idx].items.remove(ri);
+            }
+        });
 
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(self.primary_btn("保存当前掉落到 XML")).clicked() {
-                            if let Some(ref gdir) = self.game_dir.clone() {
-                                let tgt = self.drop_targets[idx].clone();
-                                match save_drop_target(gdir, &tgt) {
-                                    Ok(()) => self.log(format!(
-                                        "已保存 {} ({}) 到 data/{}！",
-                                        tgt.display_name, tgt.name, tgt.file_name
-                                    )),
-                                    Err(e) => self.log(format!("[错误] {e}")),
+        ui.add_space(8.0);
+
+        // ---------- BOTTOM: Dual Visual Icon Grids ----------
+        ui.columns(2, |cols| {
+            // LEFT GRID: Blocks / Creatures with real local icons!
+            self.card_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                let kind_title = match self.drop_kind {
+                    DropKind::Block => "左窗：点选方块 / 矿石 / 树木",
+                    DropKind::Creature => "左窗：点选怪物 / 动物",
+                };
+                ui.label(egui::RichText::new(kind_title).strong());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("筛选:");
+                    if ui.add(egui::TextEdit::singleline(&mut self.drop_search).desired_width(180.0)).changed() {
+                        self.drop_tgt_page = 0;
+                    }
+                    if ui.add(self.pill_btn("清空", false)).clicked() {
+                        self.drop_search.clear();
+                        self.drop_tgt_page = 0;
+                    }
+                });
+                ui.add_space(4.0);
+
+                let q = self.drop_search.trim().to_lowercase();
+                let filtered: Vec<usize> = self
+                    .drop_targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        q.is_empty()
+                            || t.name.to_lowercase().contains(&q)
+                            || t.display_name.to_lowercase().contains(&q)
+                            || t.file_name.to_lowercase().contains(&q)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                let per_page = 20usize;
+                let total_pages = ((filtered.len() + per_page - 1) / per_page).max(1);
+                if self.drop_tgt_page >= total_pages {
+                    self.drop_tgt_page = total_pages - 1;
+                }
+                let start = self.drop_tgt_page * per_page;
+                let page_indices: Vec<usize> = filtered.iter().skip(start).take(per_page).copied().collect();
+
+                // Snapshot metadata to avoid borrow conflict with get_path_icon
+                let cards: Vec<(usize, String, String, String, Option<std::path::PathBuf>)> = page_indices
+                    .iter()
+                    .map(|&i| {
+                        let t = &self.drop_targets[i];
+                        (i, t.display_name.clone(), t.name.clone(), t.file_name.clone(), t.icon_path.clone())
+                    })
+                    .collect();
+
+                let mut pick: Option<usize> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("drop_tgt_grid_scroll")
+                    .max_height(390.0)
+                    .show(ui, |ui| {
+                        let cols_n = 4usize;
+                        let cell_w = ((ui.available_width() - 24.0) / cols_n as f32).max(76.0);
+                        for chunk in cards.chunks(cols_n) {
+                            ui.horizontal(|ui| {
+                                for (idx, disp, name, fname, ipath) in chunk {
+                                    let is_sel = self.drop_selected == *idx;
+                                    let bg = if is_sel { self.pal.amber_soft } else { self.pal.pill_bg };
+                                    let bd = if is_sel { self.pal.amber } else { self.pal.border };
+                                    let tid = ipath.as_deref().and_then(|p| self.get_path_icon(ctx, p));
+                                    let short: String = disp.chars().take(6).collect();
+                                    let resp = ui.allocate_ui_with_layout(
+                                        egui::vec2(cell_w, 72.0),
+                                        egui::Layout::top_down(egui::Align::Center),
+                                        |ui| {
+                                            egui::Frame::none()
+                                                .fill(bg)
+                                                .stroke(egui::Stroke::new(1.0_f32, bd))
+                                                .rounding(egui::Rounding::same(8.0))
+                                                .inner_margin(egui::Margin::same(4.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_size(egui::vec2(cell_w - 10.0, 62.0));
+                                                    ui.vertical_centered(|ui| {
+                                                        if let Some(t) = tid {
+                                                            ui.image((t, egui::vec2(34.0, 34.0)));
+                                                        } else {
+                                                            ui.label(egui::RichText::new("?").size(20.0));
+                                                        }
+                                                        ui.label(egui::RichText::new(short).size(11.0));
+                                                    });
+                                                });
+                                        },
+                                    );
+                                    let cr = ui.interact(
+                                        resp.response.rect,
+                                        ui.make_persistent_id(("drop_tgt_it", *idx)),
+                                        egui::Sense::click(),
+                                    );
+                                    if cr.clicked() {
+                                        pick = Some(*idx);
+                                    }
+                                    cr.on_hover_text(format!("{disp} ({name})\n{fname}"));
                                 }
-                            }
-                        }
-                        if ui.add(self.pill_btn("清空此项掉落", false)).clicked() {
-                            self.drop_targets[idx].items.clear();
+                            });
                         }
                     });
+                if let Some(pi) = pick {
+                    self.drop_selected = pi;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(self.pill_btn("◀ 上一页", false)).clicked() && self.drop_tgt_page > 0 {
+                        self.drop_tgt_page -= 1;
+                    }
+                    ui.label(format!("第 {}/{} 页（共 {} 项）", self.drop_tgt_page + 1, total_pages, filtered.len()));
+                    if ui.add(self.pill_btn("下一页 ▶", false)).clicked() && self.drop_tgt_page + 1 < total_pages {
+                        self.drop_tgt_page += 1;
+                    }
                 });
             });
 
-            // RIGHT: Reusable visual icon backpack picker
+            // RIGHT GRID: Reusable visual icon backpack picker
             self.card_frame().show(&mut cols[1], |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("点选图标添加掉落物品（双击直接添加）").strong());
+                ui.label(egui::RichText::new("右窗：点选掉落物品图标（双击直接添加）").strong());
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("搜索:");
@@ -368,26 +421,20 @@ impl CtwApp {
                     .map(|it| it.item_id.clone())
                     .collect();
 
-                let per_page = 24usize;
-                let total_pages = (filtered.len() + per_page - 1).max(1) / per_page.max(1);
-                let total_pages = total_pages.max(1);
+                let per_page = 20usize;
+                let total_pages = ((filtered.len() + per_page - 1) / per_page).max(1);
                 if self.drop_bp_page >= total_pages {
                     self.drop_bp_page = total_pages - 1;
                 }
                 let start = self.drop_bp_page * per_page;
-                let page_ids: Vec<String> = filtered
-                    .iter()
-                    .skip(start)
-                    .take(per_page)
-                    .cloned()
-                    .collect();
+                let page_ids: Vec<String> = filtered.iter().skip(start).take(per_page).cloned().collect();
 
                 let mut clicked_id: Option<String> = None;
                 let mut dbl_id: Option<String> = None;
 
                 egui::ScrollArea::vertical()
                     .id_salt("drop_bp_grid_scroll")
-                    .max_height(390.0)
+                    .max_height(330.0)
                     .show(ui, |ui| {
                         let cols_n = 4usize;
                         let cell_w = ((ui.available_width() - 24.0) / cols_n as f32).max(76.0);
@@ -500,7 +547,7 @@ impl CtwApp {
 
     /// Dedicated Components (142 XMLs) & Lua Scripts (9 scripts) editor page.
     pub(crate) fn draw_extras_page(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("特殊组件与 Lua 脚本");
             ui.add_space(12.0);
             if ui.add(self.pill_btn(&format!("组件参数 Components ({})", self.comp_files.len()), self.extra_tab == 0)).clicked() {
@@ -528,52 +575,71 @@ impl CtwApp {
     }
 
     fn draw_components_tab(&mut self, ui: &mut egui::Ui) {
-        ui.columns(2, |cols| {
-            self.card_frame().show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label("筛选:");
-                    ui.add(egui::TextEdit::singleline(&mut self.comp_search).desired_width(180.0));
-                    if ui.add(self.pill_btn("清空", false)).clicked() {
-                        self.comp_search.clear();
-                    }
-                });
-                ui.add_space(4.0);
-                let q = self.comp_search.trim().to_lowercase();
-                let list: Vec<(usize, String)> = self
-                    .comp_files
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| q.is_empty() || f.to_lowercase().contains(&q))
-                    .map(|(i, f)| (i, f.clone()))
-                    .collect();
+        // Fit left file list width to longest filename instead of hogging 50% of screen!
+        let max_chars = self
+            .comp_files
+            .iter()
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(24);
+        let left_w = ((max_chars as f32 * 7.2) + 46.0).clamp(230.0, 340.0);
 
-                let mut pick: Option<usize> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("comp_file_list")
-                    .max_height(500.0)
-                    .show(ui, |ui| {
-                        for (i, nm) in list {
-                            if ui.selectable_label(self.comp_selected == i, &nm).clicked() {
-                                pick = Some(i);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.card_frame().show(ui, |ui| {
+                        ui.set_width(left_w - 28.0);
+                        ui.horizontal(|ui| {
+                            ui.label("筛选:");
+                            ui.add(egui::TextEdit::singleline(&mut self.comp_search).desired_width((left_w - 140.0).max(90.0)));
+                            if ui.add(self.pill_btn("清空", false)).clicked() {
+                                self.comp_search.clear();
                             }
+                        });
+                        ui.add_space(4.0);
+                        let q = self.comp_search.trim().to_lowercase();
+                        let list: Vec<(usize, String)> = self
+                            .comp_files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| q.is_empty() || f.to_lowercase().contains(&q))
+                            .map(|(i, f)| (i, f.clone()))
+                            .collect();
+
+                        let mut pick: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("comp_file_list")
+                            .max_height(520.0)
+                            .show(ui, |ui| {
+                                for (i, nm) in list {
+                                    if ui.selectable_label(self.comp_selected == i, &nm).clicked() {
+                                        pick = Some(i);
+                                    }
+                                }
+                            });
+                        if let Some(i) = pick {
+                            self.comp_selected = i;
+                            self.load_selected_component();
                         }
                     });
-                if let Some(i) = pick {
-                    self.comp_selected = i;
-                    self.load_selected_component();
-                }
-            });
+                },
+            );
 
-            self.card_frame().show(&mut cols[1], |ui| {
+            ui.add_space(8.0);
+
+            self.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.comp_files.is_empty() {
                     ui.label("未在 data/Components/ 下找到 XML 文件。");
                     return;
                 }
                 let rel = self.comp_files[self.comp_selected.min(self.comp_files.len() - 1)].clone();
+                // Clean 2-row header: path on line 1, buttons on line 2 (no crowding!)
+                ui.label(egui::RichText::new(format!("data/Components/{rel}")).strong().size(14.0));
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(format!("data/Components/{rel}")).strong());
                     if ui.add(self.pill_btn("可视化表单", !self.comp_raw_mode)).clicked() {
                         self.comp_fields = parse_component_fields(&self.comp_raw);
                         self.comp_raw_mode = false;
@@ -581,6 +647,7 @@ impl CtwApp {
                     if ui.add(self.pill_btn("XML 原文", self.comp_raw_mode)).clicked() {
                         self.comp_raw_mode = true;
                     }
+                    ui.add_space(6.0);
                     if ui.add(self.primary_btn("保存修改")).clicked() {
                         if let Some(ref gdir) = self.game_dir.clone() {
                             if self.comp_raw_mode {
@@ -604,24 +671,26 @@ impl CtwApp {
                         }
                     }
                 });
+                ui.add_space(8.0);
+                ui.separator();
                 ui.add_space(6.0);
 
                 if self.comp_raw_mode {
                     egui::ScrollArea::vertical()
                         .id_salt("comp_raw_scroll")
-                        .max_height(480.0)
+                        .max_height(470.0)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.comp_raw)
                                     .code_editor()
                                     .desired_width(f32::INFINITY)
-                                    .desired_rows(26),
+                                    .desired_rows(25),
                             );
                         });
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("comp_form_scroll")
-                        .max_height(480.0)
+                        .max_height(470.0)
                         .show(ui, |ui| {
                             if self.comp_fields.is_empty() {
                                 ui.label(
@@ -629,16 +698,22 @@ impl CtwApp {
                                         .color(self.pal.muted),
                                 );
                             }
-                            egui::Grid::new("comp_fields_grid")
-                                .num_columns(2)
-                                .spacing([10.0, 6.0])
-                                .show(ui, |ui| {
-                                    for f in self.comp_fields.iter_mut() {
-                                        ui.label(egui::RichText::new(&f.label).monospace().size(12.0));
-                                        ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(220.0));
-                                        ui.end_row();
-                                    }
+                            for f in self.comp_fields.iter_mut() {
+                                let hint = component_param_cn(&f.label);
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [190.0, 22.0],
+                                        egui::Label::new(egui::RichText::new(&f.label).monospace().size(12.5)),
+                                    );
+                                    ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(220.0));
                                 });
+                                ui.label(
+                                    egui::RichText::new(format!("    └ {hint}"))
+                                        .size(11.5)
+                                        .color(self.pal.muted),
+                                );
+                                ui.add_space(4.0);
+                            }
                         });
                 }
             });
@@ -646,32 +721,49 @@ impl CtwApp {
     }
 
     fn draw_lua_tab(&mut self, ui: &mut egui::Ui) {
-        ui.columns(2, |cols| {
-            self.card_frame().show(&mut cols[0], |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("scripts/ 目录 Lua 脚本").strong());
-                ui.add_space(6.0);
-                let mut pick: Option<usize> = None;
-                for (i, nm) in self.lua_files.iter().enumerate() {
-                    if ui.selectable_label(self.lua_selected == i, nm).clicked() {
-                        pick = Some(i);
-                    }
-                }
-                if let Some(i) = pick {
-                    self.lua_selected = i;
-                    self.load_selected_lua();
-                }
-            });
+        let max_chars = self
+            .lua_files
+            .iter()
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(20);
+        let left_w = ((max_chars as f32 * 7.5) + 48.0).clamp(210.0, 290.0);
 
-            self.card_frame().show(&mut cols[1], |ui| {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.card_frame().show(ui, |ui| {
+                        ui.set_width(left_w - 28.0);
+                        ui.label(egui::RichText::new("scripts/ Lua 脚本").strong());
+                        ui.add_space(6.0);
+                        let mut pick: Option<usize> = None;
+                        for (i, nm) in self.lua_files.iter().enumerate() {
+                            if ui.selectable_label(self.lua_selected == i, nm).clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                        if let Some(i) = pick {
+                            self.lua_selected = i;
+                            self.load_selected_lua();
+                        }
+                    });
+                },
+            );
+
+            ui.add_space(8.0);
+
+            self.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.lua_files.is_empty() {
                     ui.label("未在 scripts/ 下找到 .lua 脚本。");
                     return;
                 }
                 let nm = self.lua_files[self.lua_selected.min(self.lua_files.len() - 1)].clone();
+                ui.label(egui::RichText::new(format!("scripts/{nm}")).strong().size(14.0));
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(format!("scripts/{nm}")).strong());
                     if ui.add(self.primary_btn("保存 Lua 脚本")).clicked() {
                         if let Some(ref gdir) = self.game_dir.clone() {
                             match save_lua_script(gdir, &nm, &self.lua_content) {

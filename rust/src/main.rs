@@ -147,6 +147,10 @@ pub struct AppConfig {
     pub auto_check_update: bool,
     #[serde(default)]
     pub mirror_idx: usize,
+    #[serde(default)]
+    pub known_game_dirs: Vec<String>,
+    #[serde(default)]
+    pub last_game_dir: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -156,6 +160,8 @@ impl Default for AppConfig {
             lang: i18n::Lang::ZhCn,
             auto_check_update: true,
             mirror_idx: 1, // Cloudflare v4 recommended mirror
+            known_game_dirs: Vec::new(),
+            last_game_dir: None,
         }
     }
 }
@@ -395,7 +401,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CTW-ZHRust · v2.4.0")
+        .with_title("CTW-ZHRust · v2.5.0")
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([960.0, 620.0]);
     if let Some(icon) = load_app_icon() {

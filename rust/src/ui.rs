@@ -83,6 +83,7 @@ pub struct CtwApp {
     pub(crate) drop_targets: Vec<DropTarget>,
     pub(crate) drop_search: String,
     pub(crate) drop_selected: usize,
+    pub(crate) drop_tgt_page: usize,
     pub(crate) drop_bp_cat: &'static str,
     pub(crate) drop_bp_search: String,
     pub(crate) drop_bp_page: usize,
@@ -162,7 +163,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.4.0（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.0（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -181,6 +182,7 @@ impl CtwApp {
             drop_targets: Vec::new(),
             drop_search: String::new(),
             drop_selected: 0,
+            drop_tgt_page: 0,
             drop_bp_cat: "all",
             drop_bp_search: String::new(),
             drop_bp_page: 0,
@@ -254,13 +256,58 @@ impl CtwApp {
         }
     }
 
+    fn persist_game_dirs(&mut self) {
+        self.cfg.known_game_dirs = self
+            .installs
+            .iter()
+            .map(|i| i.path.display().to_string())
+            .collect();
+        self.cfg.last_game_dir = self.game_dir.as_ref().map(|p| p.display().to_string());
+        save_config(&self.cfg);
+    }
+
     fn rescan_games(&mut self, deep: bool) {
-        self.installs = scan_game_installs(deep);
-        if let Some(first) = self.installs.first() {
-            let p = first.path.clone();
-            self.selected_install = 0;
+        let mut found = scan_game_installs(deep);
+        // Merge previously scanned/saved valid directories so records persist across restarts!
+        let mut seen: std::collections::HashSet<String> = found
+            .iter()
+            .map(|i| i.path.display().to_string().to_lowercase())
+            .collect();
+        for saved in self.cfg.known_game_dirs.clone() {
+            let key = saved.to_lowercase();
+            if seen.contains(&key) {
+                continue;
+            }
+            let pb = PathBuf::from(&saved);
+            if pb.is_dir() {
+                if let Some(inst) = inspect_install(&pb, "已记忆") {
+                    seen.insert(key);
+                    found.push(inst);
+                }
+            }
+        }
+        self.installs = found;
+
+        if !self.installs.is_empty() {
+            let pick = self
+                .cfg
+                .last_game_dir
+                .as_deref()
+                .and_then(|last| {
+                    let ll = last.to_lowercase();
+                    self.installs
+                        .iter()
+                        .position(|i| i.path.display().to_string().to_lowercase() == ll)
+                })
+                .unwrap_or(0);
+            let p = self.installs[pick].path.clone();
+            self.selected_install = pick;
             self.select_game(p);
-            self.log(format!("已自动发现 {} 个《打造世界》目录。", self.installs.len()));
+            self.persist_game_dirs();
+            self.log(format!(
+                "已加载 {} 个《打造世界》目录（已自动记忆，下次重启无需重扫）。",
+                self.installs.len()
+            ));
         } else {
             self.log("未自动发现游戏目录，请点击“深度扫描”或“手动选择…”。");
         }
@@ -361,6 +408,18 @@ impl CtwApp {
             self.comp_files.len(),
             self.lua_files.len()
         ));
+    }
+
+    pub(crate) fn get_path_icon(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureId> {
+        let pb = path.to_path_buf();
+        if !self.textures.contains_key(&pb) && self.textures.len() > 180 {
+            self.textures.clear();
+        }
+        let entry = self
+            .textures
+            .entry(pb.clone())
+            .or_insert_with(|| load_texture_from_png(ctx, &pb, 42));
+        entry.as_ref().map(|t| t.id())
     }
 
     pub(crate) fn get_icon(&mut self, ctx: &egui::Context, item_id: &str) -> Option<egui::TextureId> {
@@ -596,7 +655,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.4.0").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.0").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -688,6 +747,7 @@ impl eframe::App for CtwApp {
                         self.selected_install = i;
                         let p = self.installs[i].path.clone();
                         self.select_game(p);
+                        self.persist_game_dirs();
                     }
 
                     if ui.add(self.pill_btn(tr.deep_scan, false)).clicked() {
@@ -696,9 +756,15 @@ impl eframe::App for CtwApp {
                     if ui.add(self.pill_btn(tr.browse, false)).clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             if let Some(inst) = inspect_install(&folder, "手动") {
-                                self.installs.insert(0, inst);
-                                self.selected_install = 0;
+                                let key = folder.display().to_string().to_lowercase();
+                                if let Some(pos) = self.installs.iter().position(|x| x.path.display().to_string().to_lowercase() == key) {
+                                    self.selected_install = pos;
+                                } else {
+                                    self.installs.insert(0, inst);
+                                    self.selected_install = 0;
+                                }
                                 self.select_game(folder);
+                                self.persist_game_dirs();
                             } else {
                                 self.log("所选目录不是有效的《打造世界》目录（需含 CraftWorld.exe 与 data/ 或 main.pak）。");
                             }

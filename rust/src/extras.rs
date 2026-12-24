@@ -403,6 +403,90 @@ pub fn restore_lua_script(game_dir: &Path, name: &str) -> Result<String, String>
     read_utf8(&dst)
 }
 
+pub fn component_param_cn(label: &str) -> &'static str {
+    let key = label
+        .rsplit('.')
+        .next()
+        .unwrap_or(label)
+        .to_lowercase();
+    match key.as_str() {
+        "spawn_duration" => "生成/刷新周期（秒），改小刷得更快",
+        "max_population" => "最大种群/同时存在数量上限",
+        "base_population" => "基础种群/初始生成数量",
+        "levelup_ratio" => "随关卡等级提升的缩放倍率",
+        "cooldown" => "触发冷却时间（秒），改小更频繁",
+        "damage" | "ball_damage" => "造成的基础伤害数值",
+        "radius" => "作用/判定/爆炸半径（格）",
+        "activity_radius" => "激活/索敌/攻击半径（格）",
+        "distance_to_warehouse" => "距离仓库的生成/活动距离（格）",
+        "healt" | "health" => "生命值上限",
+        "push" => "击退力度（水平,垂直）",
+        "push_decrease_healt" => "被击退碰撞造成的额外伤害",
+        "duration" => "持续时间（秒）",
+        "interval" => "执行/触发间隔（秒）",
+        "interval_days" => "触发间隔（游戏天数）",
+        "period" => "周期范围（最小值|最大值，天或秒）",
+        "population" => "每次刷出数量范围（最小值|最大值）",
+        "growth_duration" => "生长周期耗时（秒），改小长得快",
+        "drop_interval" => "掉落间隔范围（最小,最大，秒）",
+        "drop_count" => "累计最大掉落次数范围（最小,最大）",
+        "start_drop_count" => "初始立即可掉落数量",
+        "max_height" => "最大生长高度（格）",
+        "resources" => "掉落/产出物品（格式: 物品-数量-概率%）",
+        "start_level" => "开始生效/出现的关卡等级",
+        "start_cost" => "初始花费（金币/钻石）",
+        "cost_ratio" => "每次购买后的价格递增倍率",
+        "max_cost" => "最高价格上限",
+        "fire_ammo" => "发射的弹药/投射物 ID",
+        "fire_sound" => "开火/攻击音效名",
+        "target_clan" => "攻击目标阵营（如 monsters 怪物）",
+        "targets" => "作用目标类型（敌人/盟友等）",
+        "hostility" => "敌对属性（hostile 敌对 / friendly 友好）",
+        "clan" => "所属阵营（dwarfs 矮人 / monsters 怪物）",
+        "id" => "单位或逻辑标识 ID",
+        "mob" | "spawn" => "刷出的怪物/生物 ID（| 分隔为随机池）",
+        "produce" => "孵化/产出的生物或物品 ID",
+        "spine" => "骨骼动画资源名（建议勿乱改）",
+        "bone" => "特效/弹药挂点骨骼名（建议勿乱改）",
+        "remove_after_dead" => "死亡/损坏后是否移除（true/false）",
+        "on_broken_tag" => "损毁时触发的事件标签",
+        "max_count" => "最大数量上限",
+        "min_count" => "最小数量下限",
+        "chance" | "prob" => "触发概率",
+        "ratio" => "倍率/系数",
+        "delay" => "延迟时间（秒）",
+        _ => {
+            if key.contains("duration") || key.contains("time") {
+                "时间/持续时长参数（通常为秒，改小更快）"
+            } else if key.contains("cooldown") || key.contains("interval") || key.contains("period") || key.contains("delay") {
+                "冷却/间隔/周期参数（改小触发更频繁）"
+            } else if key.contains("radius") || key.contains("distance") || key.contains("range") {
+                "范围/半径/距离参数（单位通常为格）"
+            } else if key.contains("damage") || key.contains("attack") {
+                "伤害/攻击力参数"
+            } else if key.contains("pop") || key.contains("count") || key.contains("limit") {
+                "数量/种群/上限参数"
+            } else if key.contains("cost") || key.contains("price") {
+                "价格/消耗参数"
+            } else if key.contains("ratio") || key.contains("scale") || key.contains("mult") {
+                "倍率/缩放系数"
+            } else if key.contains("chance") || key.contains("prob") {
+                "概率参数"
+            } else if key.contains("healt") || key.contains("hp") {
+                "生命值参数"
+            } else if key.contains("spawn") || key.contains("mob") {
+                "生成/刷怪相关配置"
+            } else if key.contains("sound") || key.contains("anim") || key.contains("spine") {
+                "音效/动画表现参数（一般无需修改）"
+            } else if key.contains("speed") {
+                "速度参数（改大更快）"
+            } else {
+                "组件参数（可切上方「XML 原文」查看上下文）"
+            }
+        }
+    }
+}
+
 pub fn lua_script_hint(name: &str) -> &'static str {
     match name {
         "skeleton_drop.lua" => "骷髅事件刷怪：改 math.random(1,5) > 4 调概率，改 for i=1,5 do 调一次刷怪数。",
