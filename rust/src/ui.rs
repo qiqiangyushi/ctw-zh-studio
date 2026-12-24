@@ -261,7 +261,7 @@ impl CtwApp {
     fn card_frame() -> egui::Frame {
         egui::Frame::none()
             .fill(CARD_BG)
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .rounding(egui::Rounding::same(12.0))
             .inner_margin(egui::Margin::same(14.0))
     }
@@ -303,7 +303,7 @@ impl eframe::App for CtwApp {
             .frame(
                 egui::Frame::none()
                     .fill(CARD_BG)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
                     .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
@@ -372,7 +372,7 @@ impl eframe::App for CtwApp {
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(0xFF, 0xF7, 0xF0))
-                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
             )
             .show(ctx, |ui| {
@@ -432,7 +432,7 @@ impl eframe::App for CtwApp {
             .frame(
                 egui::Frame::none()
                     .fill(CARD_BG)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
                     .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
             )
             .show(ctx, |ui| {
@@ -923,7 +923,7 @@ impl CtwApp {
                                         let frame_resp = egui::Frame::none()
                                             .fill(if is_sel { SLOT_SEL } else { SLOT_BG })
                                             .stroke(egui::Stroke::new(
-                                                if is_sel { 1.5 } else { 1.0 },
+                                                if is_sel { 1.5_f32 } else { 1.0_f32 },
                                                 if is_sel { AMBER } else { egui::Color32::from_rgb(0x4B, 0x52, 0x60) },
                                             ))
                                             .rounding(egui::Rounding::same(8.0))
@@ -1175,7 +1175,7 @@ impl CtwApp {
                                 };
                                 let fr = egui::Frame::none()
                                     .fill(bg)
-                                    .stroke(egui::Stroke::new(if is_sel || is_mod { 1.5 } else { 1.0 }, bd))
+                                    .stroke(egui::Stroke::new(if is_sel || is_mod { 1.5_f32 } else { 1.0_f32 }, bd))
                                     .rounding(egui::Rounding::same(8.0))
                                     .inner_margin(egui::Margin::same(6.0))
                                     .show(ui, |ui| {
@@ -1360,7 +1360,7 @@ impl CtwApp {
         let short: String = if cn.chars().count() > 6 { format!("{}…", cn.chars().take(6).collect::<String>()) } else { cn.clone() };
         let fr = egui::Frame::none()
             .fill(SLOT_BG)
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x52, 0x5A, 0x6A)))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0x52, 0x5A, 0x6A)))
             .rounding(egui::Rounding::same(8.0))
             .inner_margin(egui::Margin::same(5.0))
             .show(ui, |ui| {

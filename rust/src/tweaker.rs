@@ -306,7 +306,7 @@ pub fn read_world(game_dir: &Path) -> HashMap<String, String> {
     let re = Regex::new(r#"(?m)^[ \t]*<param\s+name="([^"]+)"\s+value="([^"]*)"\s*/>"#).unwrap();
     for cap in re.captures_iter(&txt) {
         let k = &cap[1];
-        if WORLD_PARAMS.iter().any(|(wk, _)| wk == k) {
+        if WORLD_PARAMS.iter().any(|(wk, _)| *wk == k) {
             out.insert(k.to_string(), cap[2].to_string());
         }
     }

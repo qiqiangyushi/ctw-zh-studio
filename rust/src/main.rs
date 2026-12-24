@@ -91,22 +91,22 @@ fn setup_warm_theme(ctx: &egui::Context) {
     visuals.window_fill = card_bg;
     visuals.override_text_color = Some(ink);
     visuals.selection.bg_fill = amber_soft;
-    visuals.selection.stroke = egui::Stroke::new(1.0, amber_deep);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, amber_deep);
 
     visuals.widgets.noninteractive.bg_fill = card_bg;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
     visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
 
     visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(0xFF, 0xFC, 0xF8);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
     visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
 
     visuals.widgets.hovered.bg_fill = amber_soft;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, amber_mid);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, amber_mid);
     visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
 
     visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0xFD, 0xBA, 0x74);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, amber_deep);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, amber_deep);
     visuals.widgets.active.rounding = egui::Rounding::same(8.0);
 
     let mut style = (*ctx.style()).clone();
