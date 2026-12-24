@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::annotator::{copy_docs_to_game, run_annotation_pipeline, skill_cn};
-use crate::catalog::{load_item_catalog, load_texture_from_png, ItemEntry, LocaleDicts, CATEGORIES};
-use crate::drops::{scan_drop_targets, DropKind, DropTarget};
+use crate::catalog::{load_texture_from_png, ItemEntry, CATEGORIES};
+use crate::drops::{DropKind, DropTarget};
 use crate::extras::{
     list_component_files, list_lua_scripts, load_tech_trees, read_tech_params, CompField,
     TechParams, TechTreeFile,
 };
+use crate::index::{load_or_build_core_index, load_or_build_drop_index, rebuild_full_index};
 use crate::save_ed::{
     default_saves_root, parse_save_dwarves, parse_save_inventory, restore_save_backup,
     save_inventory_changes, scan_save_files, DwarfRecord, SaveFileInfo, SaveItemRecord,
@@ -170,7 +171,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.1（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.2（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -329,14 +330,51 @@ impl CtwApp {
         self.game_dir = Some(path.clone());
         self.textures.clear();
         if path.join("data").is_dir() {
-            let dicts = LocaleDicts::load_with_col(&path.join("lang"), self.cfg.lang.csv_column());
-            self.catalog = load_item_catalog(&path, &dicts);
+            let col = self.cfg.lang.csv_column();
+            let (catalog, comps, luas, from_cache, ms) = load_or_build_core_index(&path, col, false);
+            self.catalog = catalog;
             self.catalog_map.clear();
             for (i, it) in self.catalog.iter().enumerate() {
                 self.catalog_map.insert(it.item_id.clone(), i);
             }
+            self.comp_files = comps;
+            self.lua_files = luas;
             self.reload_tweaker_values();
+            let src = if from_cache { "命中磁盘索引" } else { "新建并保存索引" };
+            self.log(format!(
+                "已加载 {} 件物品 / {} 个组件 / {} 个脚本（{src}，耗时 {ms} ms）。",
+                self.catalog.len(),
+                self.comp_files.len(),
+                self.lua_files.len()
+            ));
         }
+    }
+
+    pub(crate) fn rebuild_all_index(&mut self) {
+        let Some(ref d) = self.game_dir.clone() else {
+            return;
+        };
+        let col = self.cfg.lang.csv_column();
+        let (catalog, comps, luas, blocks, creatures, ms) = rebuild_full_index(d, col);
+        self.catalog = catalog;
+        self.catalog_map.clear();
+        for (i, it) in self.catalog.iter().enumerate() {
+            self.catalog_map.insert(it.item_id.clone(), i);
+        }
+        self.comp_files = comps;
+        self.lua_files = luas;
+        self.drop_targets = match self.drop_kind {
+            DropKind::Block => blocks,
+            DropKind::Creature => creatures,
+        };
+        self.drop_selected = 0;
+        self.reload_tweaker_values();
+        self.log(format!(
+            "已重建全量磁盘索引（{} 物品 / {} 掉落目标 / {} 组件，耗时 {ms} ms）。",
+            self.catalog.len(),
+            self.drop_targets.len(),
+            self.comp_files.len()
+        ));
     }
 
     fn reload_tweaker_values(&mut self) {
@@ -349,8 +387,6 @@ impl CtwApp {
         self.tech_trees = load_tech_trees(d);
         self.tech_tree_idx = 0;
         self.drop_targets.clear();
-        self.comp_files.clear();
-        self.lua_files.clear();
         self.worker_vals = read_worker(d);
         self.skill_vals = read_skills(d);
         self.diff_rows = read_difficulty(d);
@@ -392,17 +428,26 @@ impl CtwApp {
     }
 
     pub(crate) fn reload_drops(&mut self) {
+        self.reload_drops_mode(false);
+    }
+
+    pub(crate) fn reload_drops_mode(&mut self, force_rebuild: bool) {
         let Some(ref d) = self.game_dir.clone() else {
             return;
         };
-        let dicts = LocaleDicts::load_with_col(&d.join("lang"), self.cfg.lang.csv_column());
-        self.drop_targets = scan_drop_targets(d, self.drop_kind, &dicts);
+        let col = self.cfg.lang.csv_column();
+        let (targets, from_cache, ms) = load_or_build_drop_index(d, col, self.drop_kind, force_rebuild);
+        self.drop_targets = targets;
         self.drop_selected = 0;
         let kind_cn = match self.drop_kind {
             DropKind::Block => "方块",
             DropKind::Creature => "怪物/动物",
         };
-        self.log(format!("已扫描 {kind_cn}掉落目标 {} 项。", self.drop_targets.len()));
+        let src = if from_cache { "命中索引" } else { "重新扫描并索引" };
+        self.log(format!(
+            "已加载 {kind_cn}掉落目标 {} 项（{src}，耗时 {ms} ms）。",
+            self.drop_targets.len()
+        ));
     }
 
     pub(crate) fn reload_extras(&mut self) {
@@ -424,26 +469,26 @@ impl CtwApp {
 
     pub(crate) fn get_path_icon(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureId> {
         let pb = path.to_path_buf();
-        if !self.textures.contains_key(&pb) && self.textures.len() > 180 {
+        if !self.textures.contains_key(&pb) && self.textures.len() > 96 {
             self.textures.clear();
         }
         let entry = self
             .textures
             .entry(pb.clone())
-            .or_insert_with(|| load_texture_from_png(ctx, &pb, 42));
+            .or_insert_with(|| load_texture_from_png(ctx, &pb, 48));
         entry.as_ref().map(|t| t.id())
     }
 
     pub(crate) fn get_icon(&mut self, ctx: &egui::Context, item_id: &str) -> Option<egui::TextureId> {
         let idx = *self.catalog_map.get(item_id)?;
         let path = self.catalog[idx].icon_path.clone()?;
-        if !self.textures.contains_key(&path) && self.textures.len() > 180 {
+        if !self.textures.contains_key(&path) && self.textures.len() > 96 {
             self.textures.clear();
         }
         let entry = self
             .textures
             .entry(path.clone())
-            .or_insert_with(|| load_texture_from_png(ctx, &path, 38));
+            .or_insert_with(|| load_texture_from_png(ctx, &path, 48));
         entry.as_ref().map(|t| t.id())
     }
 
@@ -667,7 +712,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.1").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.2").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -743,7 +788,7 @@ impl eframe::App for CtwApp {
 
                     let mut pick_idx: Option<usize> = None;
                     egui::ComboBox::from_id_salt("game_dir_combo")
-                        .width(440.0)
+                        .width(370.0)
                         .selected_text(cur_label)
                         .show_ui(ui, |ui| {
                             for (i, inst) in self.installs.iter().enumerate() {
@@ -786,6 +831,9 @@ impl eframe::App for CtwApp {
                         if let Some(ref p) = self.game_dir {
                             Self::open_in_explorer(p);
                         }
+                    }
+                    if ui.add(self.pill_btn("重建索引", false)).clicked() {
+                        self.rebuild_all_index();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.theme_icon_btn(ui, ctx, ThemeMode::System, 28.0, tr.tip_system);
@@ -1744,7 +1792,7 @@ impl CtwApp {
                     .map(|e| e.item_id.clone())
                     .collect();
 
-                let page_size = 24usize;
+                let page_size = 42usize;
                 let total_pages = (filtered.len() + page_size - 1).max(1) / page_size.max(1);
                 let total_pages = total_pages.max(1);
                 if self.bp_page >= total_pages {
@@ -1765,58 +1813,62 @@ impl CtwApp {
                         egui::Frame::none()
                             .fill(self.pal.slot_panel)
                             .rounding(egui::Rounding::same(10.0))
-                            .inner_margin(egui::Margin::same(8.0))
+                            .inner_margin(egui::Margin::same(6.0))
                             .show(ui, |ui| {
-                                let cols_n = 4usize;
+                                let tile_w = 68.0_f32;
+                                let gap_x = 4.0_f32;
+                                let cols_n = ((ui.available_width() - 4.0) / (tile_w + gap_x)).floor().max(4.0) as usize;
                                 let mut clicked_id = None;
                                 let mut double_id = None;
-                                egui::Grid::new("bp_icons_grid").spacing([6.0, 6.0]).show(ui, |ui| {
-                                    for (i, id) in page_ids.iter().enumerate() {
-                                        let is_sel = self.bp_selected.as_deref() == Some(id.as_str());
-                                        let tex = self.get_icon(ctx, id);
-                                        let cn = self.item_cn(id).to_string();
-                                        let desc = self.item_desc(id).to_string();
-                                        let short: String = if cn.chars().count() > 6 {
-                                            format!("{}…", cn.chars().take(6).collect::<String>())
-                                        } else {
-                                            cn.clone()
-                                        };
-                                        let frame_resp = egui::Frame::none()
-                                            .fill(if is_sel { self.pal.slot_sel } else { self.pal.slot_bg })
-                                            .stroke(egui::Stroke::new(
-                                                if is_sel { 1.5_f32 } else { 1.0_f32 },
-                                                if is_sel { self.pal.amber } else { egui::Color32::from_rgb(0x4B, 0x52, 0x60) },
-                                            ))
-                                            .rounding(egui::Rounding::same(8.0))
-                                            .inner_margin(egui::Margin::same(6.0))
-                                            .show(ui, |ui| {
-                                                ui.set_min_size(egui::vec2(96.0, 68.0));
-                                                ui.vertical_centered(|ui| {
-                                                    if let Some(tid) = tex {
-                                                        ui.add(egui::Image::new((tid, egui::vec2(36.0, 36.0))));
-                                                    } else {
-                                                        ui.label(egui::RichText::new("?").size(22.0).color(egui::Color32::GRAY));
-                                                    }
-                                                    ui.label(egui::RichText::new(short).size(11.0).color(egui::Color32::WHITE));
+                                for chunk in page_ids.chunks(cols_n) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap_x;
+                                        for id in chunk {
+                                            let is_sel = self.bp_selected.as_deref() == Some(id.as_str());
+                                            let tex = self.get_icon(ctx, id);
+                                            let cn = self.item_cn(id).to_string();
+                                            let desc = self.item_desc(id).to_string();
+                                            let short: String = if cn.chars().count() > 5 {
+                                                format!("{}…", cn.chars().take(4).collect::<String>())
+                                            } else {
+                                                cn.clone()
+                                            };
+                                            let frame_resp = egui::Frame::none()
+                                                .fill(if is_sel { self.pal.slot_sel } else { self.pal.slot_bg })
+                                                .stroke(egui::Stroke::new(
+                                                    if is_sel { 1.5_f32 } else { 1.0_f32 },
+                                                    if is_sel { self.pal.amber } else { egui::Color32::from_rgb(0x4B, 0x52, 0x60) },
+                                                ))
+                                                .rounding(egui::Rounding::same(6.0))
+                                                .inner_margin(egui::Margin::same(3.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_size(egui::vec2(tile_w - 6.0, 62.0));
+                                                    ui.set_max_width(tile_w - 6.0);
+                                                    ui.vertical_centered(|ui| {
+                                                        if let Some(tid) = tex {
+                                                            ui.add(egui::Image::new((tid, egui::vec2(44.0, 44.0))));
+                                                        } else {
+                                                            ui.add_sized([44.0, 44.0], egui::Label::new(egui::RichText::new("?").size(22.0).color(egui::Color32::GRAY)));
+                                                        }
+                                                        ui.label(egui::RichText::new(short).size(10.5).color(egui::Color32::WHITE));
+                                                    });
                                                 });
+                                            let resp = frame_resp.response.interact(egui::Sense::click());
+                                            if resp.clicked() {
+                                                clicked_id = Some(id.clone());
+                                            }
+                                            if resp.double_clicked() {
+                                                double_id = Some(id.clone());
+                                            }
+                                            resp.on_hover_text(if desc.is_empty() {
+                                                format!("{cn} ({id})")
+                                            } else {
+                                                format!("{cn} ({id})\n{desc}")
                                             });
-                                        let resp = frame_resp.response.interact(egui::Sense::click());
-                                        if resp.clicked() {
-                                            clicked_id = Some(id.clone());
                                         }
-                                        if resp.double_clicked() {
-                                            double_id = Some(id.clone());
-                                        }
-                                        resp.on_hover_text(if desc.is_empty() {
-                                            format!("{cn} ({id})")
-                                        } else {
-                                            format!("{cn} ({id})\n{desc}")
-                                        });
-                                        if i % cols_n == cols_n - 1 {
-                                            ui.end_row();
-                                        }
-                                    }
-                                });
+                                    });
+                                    ui.add_space(4.0);
+                                }
                                 if let Some(id) = clicked_id {
                                     self.bp_selected = Some(id);
                                 }
@@ -2001,7 +2053,7 @@ impl CtwApp {
             })
             .collect();
 
-        let page_size = 42usize;
+        let page_size = 66usize;
         let total_pages = ((filtered.len() + page_size - 1) / page_size).max(1);
         if self.sav_page >= total_pages {
             self.sav_page = total_pages - 1;
@@ -2017,51 +2069,55 @@ impl CtwApp {
                 egui::Frame::none()
                     .fill(self.pal.slot_panel)
                     .rounding(egui::Rounding::same(10.0))
-                    .inner_margin(egui::Margin::same(10.0))
+                    .inner_margin(egui::Margin::same(6.0))
                     .show(ui, |ui| {
-                        let cols_n = 7usize;
+                        let tile_w = 72.0_f32;
+                        let gap_x = 4.0_f32;
+                        let cols_n = ((ui.available_width() - 4.0) / (tile_w + gap_x)).floor().max(6.0) as usize;
                         let mut clicked = None;
-                        egui::Grid::new("sav_icons_grid").spacing([6.0, 6.0]).show(ui, |ui| {
-                            for (i, (id, qty)) in page_items.iter().enumerate() {
-                                let is_sel = self.sav_selected.as_deref() == Some(id.as_str());
-                                let is_mod = self.sav_pending.contains_key(id);
-                                let bg = if is_sel { self.pal.slot_sel } else if is_mod { self.pal.slot_mod } else { self.pal.slot_bg };
-                                let bd = if is_sel { self.pal.amber } else if is_mod { egui::Color32::from_rgb(0xF5, 0x9E, 0x0B) } else { egui::Color32::from_rgb(0x4B, 0x52, 0x60) };
-                                let tex = self.get_icon(ctx, id);
-                                let cn = self.item_cn(id).to_string();
-                                let short: String = if cn.chars().count() > 6 {
-                                    format!("{}…", cn.chars().take(6).collect::<String>())
-                                } else {
-                                    cn.clone()
-                                };
-                                let fr = egui::Frame::none()
-                                    .fill(bg)
-                                    .stroke(egui::Stroke::new(if is_sel || is_mod { 1.5_f32 } else { 1.0_f32 }, bd))
-                                    .rounding(egui::Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::same(6.0))
-                                    .show(ui, |ui| {
-                                        ui.set_min_size(egui::vec2(108.0, 82.0));
-                                        ui.vertical_centered(|ui| {
-                                            if let Some(tid) = tex {
-                                                ui.add(egui::Image::new((tid, egui::vec2(34.0, 34.0))));
-                                            } else {
-                                                ui.label(egui::RichText::new("?").size(20.0).color(egui::Color32::GRAY));
-                                            }
-                                            ui.label(egui::RichText::new(short).size(11.0).color(egui::Color32::WHITE));
-                                            let qc = if is_mod { egui::Color32::from_rgb(0xFD, 0xE0, 0x47) } else if *qty > 0 { egui::Color32::from_rgb(0x86, 0xEF, 0xAC) } else { egui::Color32::GRAY };
-                                            ui.label(egui::RichText::new(format!("×{qty}")).size(11.5).strong().color(qc));
+                        for chunk in page_items.chunks(cols_n) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap_x;
+                                for (id, qty) in chunk {
+                                    let is_sel = self.sav_selected.as_deref() == Some(id.as_str());
+                                    let is_mod = self.sav_pending.contains_key(id);
+                                    let bg = if is_sel { self.pal.slot_sel } else if is_mod { self.pal.slot_mod } else { self.pal.slot_bg };
+                                    let bd = if is_sel { self.pal.amber } else if is_mod { egui::Color32::from_rgb(0xF5, 0x9E, 0x0B) } else { egui::Color32::from_rgb(0x4B, 0x52, 0x60) };
+                                    let tex = self.get_icon(ctx, id);
+                                    let cn = self.item_cn(id).to_string();
+                                    let short: String = if cn.chars().count() > 5 {
+                                        format!("{}…", cn.chars().take(4).collect::<String>())
+                                    } else {
+                                        cn.clone()
+                                    };
+                                    let fr = egui::Frame::none()
+                                        .fill(bg)
+                                        .stroke(egui::Stroke::new(if is_sel || is_mod { 1.5_f32 } else { 1.0_f32 }, bd))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::same(3.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(egui::vec2(tile_w - 6.0, 72.0));
+                                            ui.set_max_width(tile_w - 6.0);
+                                            ui.vertical_centered(|ui| {
+                                                if let Some(tid) = tex {
+                                                    ui.add(egui::Image::new((tid, egui::vec2(46.0, 46.0))));
+                                                } else {
+                                                    ui.add_sized([46.0, 46.0], egui::Label::new(egui::RichText::new("?").size(22.0).color(egui::Color32::GRAY)));
+                                                }
+                                                ui.label(egui::RichText::new(short).size(10.5).color(egui::Color32::WHITE));
+                                                let qc = if is_mod { egui::Color32::from_rgb(0xFD, 0xE0, 0x47) } else if *qty > 0 { egui::Color32::from_rgb(0x86, 0xEF, 0xAC) } else { egui::Color32::GRAY };
+                                                ui.label(egui::RichText::new(format!("×{qty}")).size(10.5).strong().color(qc));
+                                            });
                                         });
-                                    });
-                                let resp = fr.response.interact(egui::Sense::click());
-                                if resp.clicked() {
-                                    clicked = Some((id.clone(), *qty));
+                                    let resp = fr.response.interact(egui::Sense::click());
+                                    if resp.clicked() {
+                                        clicked = Some((id.clone(), *qty));
+                                    }
+                                    resp.on_hover_text(format!("{cn} ({id})\n当前数量：{qty}"));
                                 }
-                                resp.on_hover_text(format!("{cn} ({id})\n当前数量：{qty}"));
-                                if i % cols_n == cols_n - 1 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                            });
+                            ui.add_space(4.0);
+                        }
                         if let Some((id, q)) = clicked {
                             self.sav_selected = Some(id);
                             self.sav_qty = q.to_string();
@@ -2598,6 +2654,9 @@ impl CtwApp {
                         if let Some(ref p) = self.game_dir {
                             Self::open_in_explorer(p);
                         }
+                    }
+                    if ui.add(self.pill_btn("重建索引", false)).clicked() {
+                        self.rebuild_all_index();
                     }
                     if ui.add(self.pill_btn(tr.btn_open_saves, false)).clicked() {
                         Self::open_in_explorer(&default_saves_root());

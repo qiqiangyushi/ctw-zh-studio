@@ -3,17 +3,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::LocaleDicts;
 use crate::scanner::ensure_backups;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum DropKind {
     Block,
     Creature,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DropItem {
     pub item: String,
     pub count: u32,
@@ -36,7 +37,7 @@ impl DropItem {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DropTarget {
     pub file_name: String,
     pub kind: DropKind,

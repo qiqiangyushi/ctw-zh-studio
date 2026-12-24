@@ -173,7 +173,7 @@ impl CtwApp {
                 self.reload_drops();
             }
             if ui.add(self.pill_btn("重新读取", false)).clicked() {
-                self.reload_drops();
+                self.reload_drops_mode(true);
             }
         });
         ui.add_space(6.0);
@@ -316,7 +316,7 @@ impl CtwApp {
                     .map(|(i, _)| i)
                     .collect();
 
-                let per_page = 20usize;
+                let per_page = 36usize;
                 let total_pages = ((filtered.len() + per_page - 1) / per_page).max(1);
                 if self.drop_tgt_page >= total_pages {
                     self.drop_tgt_page = total_pages - 1;
@@ -338,40 +338,37 @@ impl CtwApp {
                     .id_salt("drop_tgt_grid_scroll")
                     .max_height(390.0)
                     .show(ui, |ui| {
-                        let cols_n = 4usize;
-                        let cell_w = ((ui.available_width() - 24.0) / cols_n as f32).max(76.0);
+                        let tile_w = 70.0_f32;
+                        let gap_x = 4.0_f32;
+                        let cols_n = ((ui.available_width() - 8.0) / (tile_w + gap_x)).floor().max(4.0) as usize;
                         for chunk in cards.chunks(cols_n) {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap_x;
                                 for (idx, disp, name, fname, ipath) in chunk {
                                     let is_sel = self.drop_selected == *idx;
                                     let bg = if is_sel { self.pal.amber_soft } else { self.pal.pill_bg };
                                     let bd = if is_sel { self.pal.amber } else { self.pal.border };
                                     let tid = ipath.as_deref().and_then(|p| self.get_path_icon(ctx, p));
-                                    let short: String = disp.chars().take(6).collect();
-                                    let resp = ui.allocate_ui_with_layout(
-                                        egui::vec2(cell_w, 72.0),
-                                        egui::Layout::top_down(egui::Align::Center),
-                                        |ui| {
-                                            egui::Frame::none()
-                                                .fill(bg)
-                                                .stroke(egui::Stroke::new(1.0_f32, bd))
-                                                .rounding(egui::Rounding::same(8.0))
-                                                .inner_margin(egui::Margin::same(4.0))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_size(egui::vec2(cell_w - 10.0, 62.0));
-                                                    ui.vertical_centered(|ui| {
-                                                        if let Some(t) = tid {
-                                                            ui.image((t, egui::vec2(34.0, 34.0)));
-                                                        } else {
-                                                            ui.label(egui::RichText::new("?").size(20.0));
-                                                        }
-                                                        ui.label(egui::RichText::new(short).size(11.0));
-                                                    });
-                                                });
-                                        },
-                                    );
+                                    let short: String = disp.chars().take(5).collect();
+                                    let fr = egui::Frame::none()
+                                        .fill(bg)
+                                        .stroke(egui::Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, bd))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::same(3.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(egui::vec2(tile_w - 6.0, 62.0));
+                                            ui.set_max_width(tile_w - 6.0);
+                                            ui.vertical_centered(|ui| {
+                                                if let Some(t) = tid {
+                                                    ui.image((t, egui::vec2(44.0, 44.0)));
+                                                } else {
+                                                    ui.add_sized([44.0, 44.0], egui::Label::new(egui::RichText::new("?").size(22.0)));
+                                                }
+                                                ui.label(egui::RichText::new(short).size(10.5));
+                                            });
+                                        });
                                     let cr = ui.interact(
-                                        resp.response.rect,
+                                        fr.response.rect,
                                         ui.make_persistent_id(("drop_tgt_it", *idx)),
                                         egui::Sense::click(),
                                     );
@@ -381,6 +378,7 @@ impl CtwApp {
                                     cr.on_hover_text(format!("{disp} ({name})\n{fname}"));
                                 }
                             });
+                            ui.add_space(4.0);
                         }
                     });
                 if let Some(pi) = pick {
@@ -437,7 +435,7 @@ impl CtwApp {
                     .map(|it| it.item_id.clone())
                     .collect();
 
-                let per_page = 20usize;
+                let per_page = 36usize;
                 let total_pages = ((filtered.len() + per_page - 1) / per_page).max(1);
                 if self.drop_bp_page >= total_pages {
                     self.drop_bp_page = total_pages - 1;
@@ -452,41 +450,38 @@ impl CtwApp {
                     .id_salt("drop_bp_grid_scroll")
                     .max_height(330.0)
                     .show(ui, |ui| {
-                        let cols_n = 4usize;
-                        let cell_w = ((ui.available_width() - 24.0) / cols_n as f32).max(76.0);
+                        let tile_w = 70.0_f32;
+                        let gap_x = 4.0_f32;
+                        let cols_n = ((ui.available_width() - 8.0) / (tile_w + gap_x)).floor().max(4.0) as usize;
                         for chunk in page_ids.chunks(cols_n) {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap_x;
                                 for id in chunk {
                                     let is_sel = self.drop_bp_selected.as_deref() == Some(id.as_str());
                                     let bg = if is_sel { self.pal.amber_soft } else { self.pal.pill_bg };
                                     let bd = if is_sel { self.pal.amber } else { self.pal.border };
                                     let tid = self.get_icon(ctx, id);
                                     let cn = self.item_cn(id).to_string();
-                                    let short: String = cn.chars().take(6).collect();
-                                    let resp = ui.allocate_ui_with_layout(
-                                        egui::vec2(cell_w, 72.0),
-                                        egui::Layout::top_down(egui::Align::Center),
-                                        |ui| {
-                                            egui::Frame::none()
-                                                .fill(bg)
-                                                .stroke(egui::Stroke::new(1.0_f32, bd))
-                                                .rounding(egui::Rounding::same(8.0))
-                                                .inner_margin(egui::Margin::same(4.0))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_size(egui::vec2(cell_w - 10.0, 62.0));
-                                                    ui.vertical_centered(|ui| {
-                                                        if let Some(t) = tid {
-                                                            ui.image((t, egui::vec2(32.0, 32.0)));
-                                                        } else {
-                                                            ui.label(egui::RichText::new("?").size(20.0));
-                                                        }
-                                                        ui.label(egui::RichText::new(short).size(11.0));
-                                                    });
-                                                });
-                                        },
-                                    );
+                                    let short: String = cn.chars().take(5).collect();
+                                    let fr = egui::Frame::none()
+                                        .fill(bg)
+                                        .stroke(egui::Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, bd))
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::same(3.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(egui::vec2(tile_w - 6.0, 62.0));
+                                            ui.set_max_width(tile_w - 6.0);
+                                            ui.vertical_centered(|ui| {
+                                                if let Some(t) = tid {
+                                                    ui.image((t, egui::vec2(44.0, 44.0)));
+                                                } else {
+                                                    ui.add_sized([44.0, 44.0], egui::Label::new(egui::RichText::new("?").size(22.0)));
+                                                }
+                                                ui.label(egui::RichText::new(short).size(10.5));
+                                            });
+                                        });
                                     let click_r = ui.interact(
-                                        resp.response.rect,
+                                        fr.response.rect,
                                         ui.make_persistent_id(("drop_bp_it", id)),
                                         egui::Sense::click(),
                                     );
@@ -498,6 +493,7 @@ impl CtwApp {
                                     click_r.on_hover_text(format!("{cn} ({id})"));
                                 }
                             });
+                            ui.add_space(4.0);
                         }
                     });
 
@@ -647,12 +643,13 @@ impl CtwApp {
 
             self.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
                 if self.comp_files.is_empty() {
                     ui.label("未在 data/Components/ 下找到 XML 文件。");
                     return;
                 }
                 let rel = self.comp_files[self.comp_selected.min(self.comp_files.len() - 1)].clone();
-                // Clean 2-row header: path on line 1, buttons on line 2 (no crowding!)
+                // Clean 2-row header: path on line 1, buttons on line 2 (forced vertical!)
                 ui.label(egui::RichText::new(format!("data/Components/{rel}")).strong().size(14.0));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -723,15 +720,19 @@ impl CtwApp {
                                     );
                                     ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(220.0));
                                 });
-                                ui.label(
-                                    egui::RichText::new(format!("    └ {hint}"))
-                                        .size(11.5)
-                                        .color(self.pal.muted),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("    └ {hint}"))
+                                            .size(11.5)
+                                            .color(self.pal.muted),
+                                    )
+                                    .wrap(),
                                 );
-                                ui.add_space(4.0);
+                                ui.add_space(5.0);
                             }
                         });
                 }
+                });
             });
         });
     }
@@ -772,6 +773,7 @@ impl CtwApp {
 
             self.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
                 if self.lua_files.is_empty() {
                     ui.label("未在 scripts/ 下找到 .lua 脚本。");
                     return;
@@ -801,10 +803,13 @@ impl CtwApp {
                     }
                 });
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(lua_script_hint(&nm))
-                        .size(11.5)
-                        .color(self.pal.amber_text),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(lua_script_hint(&nm))
+                            .size(11.5)
+                            .color(self.pal.amber_text),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical()
@@ -818,6 +823,7 @@ impl CtwApp {
                                 .desired_rows(25),
                         );
                     });
+                });
             });
         });
     }
