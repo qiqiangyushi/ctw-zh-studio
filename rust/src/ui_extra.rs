@@ -2,6 +2,10 @@ use eframe::egui;
 
 use crate::catalog::CATEGORIES;
 use crate::drops::{save_drop_target, DropItem, DropKind};
+use crate::items_mod::{
+    restore_resource_bind, restore_single_item_from_backup, safe_unlock_binds, save_bind_entries,
+    save_item_mod,
+};
 use crate::extras::{
     component_param_cn, lua_script_hint, parse_component_fields, read_component_raw,
     read_lua_script, restore_lua_script, save_component_fields, save_component_raw,
@@ -876,13 +880,19 @@ impl CtwApp {
                 };
                 ui.label(egui::RichText::new(kind_title).strong());
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("筛选:");
-                    if ui.add(egui::TextEdit::singleline(&mut self.drop_search).desired_width(180.0)).changed() {
+                    if ui.add(egui::TextEdit::singleline(&mut self.drop_search).desired_width(140.0)).changed() {
                         self.drop_tgt_page = 0;
                     }
                     if ui.add(self.pill_btn("清空", false)).clicked() {
                         self.drop_search.clear();
+                        self.drop_tgt_page = 0;
+                    }
+                    if ui.checkbox(&mut self.drop_show_subparts, "显示子部件").changed() {
+                        self.drop_tgt_page = 0;
+                    }
+                    if ui.checkbox(&mut self.drop_only_with_items, "仅看有掉落").changed() {
                         self.drop_tgt_page = 0;
                     }
                 });
@@ -894,9 +904,16 @@ impl CtwApp {
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| {
+                        if !self.drop_show_subparts && t.is_subpart {
+                            return false;
+                        }
+                        if self.drop_only_with_items && t.items.is_empty() {
+                            return false;
+                        }
                         q.is_empty()
                             || t.name.to_lowercase().contains(&q)
                             || t.display_name.to_lowercase().contains(&q)
+                            || t.parent_name.to_lowercase().contains(&q)
                             || t.file_name.to_lowercase().contains(&q)
                     })
                     .map(|(i, _)| i)
@@ -910,12 +927,21 @@ impl CtwApp {
                 let start = self.drop_tgt_page * per_page;
                 let page_indices: Vec<usize> = filtered.iter().skip(start).take(per_page).copied().collect();
 
-                // Snapshot metadata to avoid borrow conflict with get_path_icon
-                let cards: Vec<(usize, String, String, String, Option<std::path::PathBuf>)> = page_indices
+                // Snapshot metadata to avoid borrow conflict with get_path_icon / get_icon
+                let cards: Vec<(usize, String, String, String, String, Option<std::path::PathBuf>, Option<String>)> = page_indices
                     .iter()
                     .map(|&i| {
                         let t = &self.drop_targets[i];
-                        (i, t.display_name.clone(), t.name.clone(), t.file_name.clone(), t.icon_path.clone())
+                        let fallback_item = t.items.first().map(|d| d.item.clone());
+                        (
+                            i,
+                            t.display_name.clone(),
+                            t.name.clone(),
+                            t.parent_name.clone(),
+                            t.file_name.clone(),
+                            t.icon_path.clone(),
+                            fallback_item,
+                        )
                     })
                     .collect();
 
@@ -924,18 +950,21 @@ impl CtwApp {
                     .id_salt("drop_tgt_grid_scroll")
                     .max_height(390.0)
                     .show(ui, |ui| {
-                        let tile_w = 70.0_f32;
+                        let tile_w = 72.0_f32;
                         let gap_x = 4.0_f32;
                         let cols_n = ((ui.available_width() - 8.0) / (tile_w + gap_x)).floor().max(4.0) as usize;
                         for chunk in cards.chunks(cols_n) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap_x;
-                                for (idx, disp, name, fname, ipath) in chunk {
+                                for (idx, disp, name, parent, fname, ipath, fallback_item) in chunk {
                                     let is_sel = self.drop_selected == *idx;
                                     let bg = if is_sel { self.pal.amber_soft } else { self.pal.pill_bg };
                                     let bd = if is_sel { self.pal.amber } else { self.pal.border };
-                                    let tid = ipath.as_deref().and_then(|p| self.get_path_icon(ctx, p));
-                                    let short: String = disp.chars().take(5).collect();
+                                    let tid = ipath
+                                        .as_deref()
+                                        .and_then(|p| self.get_path_icon(ctx, p))
+                                        .or_else(|| fallback_item.as_deref().and_then(|id| self.get_icon(ctx, id)));
+                                    let short: String = disp.chars().take(6).collect();
                                     let fr = egui::Frame::none()
                                         .fill(bg)
                                         .stroke(egui::Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, bd))
@@ -950,7 +979,7 @@ impl CtwApp {
                                                 } else {
                                                     ui.add_sized([44.0, 44.0], egui::Label::new(egui::RichText::new("?").size(22.0)));
                                                 }
-                                                ui.label(egui::RichText::new(short).size(10.5));
+                                                ui.label(egui::RichText::new(short).size(10.0));
                                             });
                                         });
                                     let cr = ui.interact(
@@ -961,7 +990,12 @@ impl CtwApp {
                                     if cr.clicked() {
                                         pick = Some(*idx);
                                     }
-                                    cr.on_hover_text(format!("{disp} ({name})\n{fname}"));
+                                    let tip = if parent.is_empty() {
+                                        format!("{disp} ({name})\n{fname}")
+                                    } else {
+                                        format!("{disp} ({parent} -> {name})\n{fname}")
+                                    };
+                                    cr.on_hover_text(tip);
                                 }
                             });
                             ui.add_space(4.0);
@@ -1446,5 +1480,499 @@ impl CtwApp {
             Ok(raw) => self.lua_content = raw,
             Err(e) => self.log(format!("[Lua读取失败] {e}")),
         }
+    }
+
+    // ==================== ITEMS / WEAPONS / SHOP / SAFE RESOURCE_BIND ====================
+
+    pub(crate) fn draw_items_mod_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(crate::i18n::strings(self.cfg.lang).items_mod_title);
+            ui.add_space(10.0);
+            if ui
+                .add(self.pill_btn(
+                    &format!("武器 / 装备 / 商店 ({})", self.imod_items.len()),
+                    self.imod_tab == 0,
+                ))
+                .clicked()
+            {
+                self.imod_tab = 0;
+            }
+            if ui
+                .add(self.pill_btn(
+                    &format!("跨图解锁 resource_bind ({})", self.bind_entries.len()),
+                    self.imod_tab == 1,
+                ))
+                .clicked()
+            {
+                self.imod_tab = 1;
+            }
+            if ui.add(self.pill_btn("重新读取", false)).clicked() {
+                self.reload_items_mod();
+            }
+        });
+        ui.add_space(6.0);
+
+        if self.imod_tab == 0 {
+            self.draw_items_mod_props_tab(ui, ctx);
+        } else {
+            self.draw_items_mod_bind_tab(ui, ctx);
+        }
+    }
+
+    fn draw_items_mod_props_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.columns(2, |cols| {
+            // Left: visual item selector
+            self.card_frame().show(&mut cols[0], |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label("搜索:");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut self.imod_search).desired_width(180.0))
+                            .changed()
+                        {
+                            self.imod_page = 0;
+                        }
+                        if ui.add(self.pill_btn("清空", false)).clicked() {
+                            self.imod_search.clear();
+                            self.imod_page = 0;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let cats = [
+                        ("all", "全部"),
+                        ("weapon", "武器/工具"),
+                        ("armor", "护甲/饰品"),
+                        ("food", "食物/药水"),
+                        ("build", "建筑/家具"),
+                        ("no_shop", "商店隐藏"),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        for (k, lbl) in cats {
+                            if ui.add(self.pill_btn(lbl, self.imod_cat == k)).clicked() {
+                                self.imod_cat = k;
+                                self.imod_page = 0;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let q = self.imod_search.trim().to_lowercase();
+                    let filtered: Vec<usize> = self
+                        .imod_items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| {
+                            let cat_ok = match self.imod_cat {
+                                "all" => true,
+                                "no_shop" => it.is_no_shop(),
+                                c => it.category_key() == c,
+                            };
+                            cat_ok
+                                && (q.is_empty()
+                                    || it.name.to_lowercase().contains(&q)
+                                    || it.cn_name.to_lowercase().contains(&q)
+                                    || it.file_name.to_lowercase().contains(&q))
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+
+                    let per_page = 36usize;
+                    let total_pages = ((filtered.len() + per_page - 1) / per_page).max(1);
+                    if self.imod_page >= total_pages {
+                        self.imod_page = total_pages - 1;
+                    }
+                    let start = self.imod_page * per_page;
+                    let cards: Vec<(usize, String, String, String, Option<std::path::PathBuf>, bool)> = filtered
+                        .iter()
+                        .skip(start)
+                        .take(per_page)
+                        .map(|&i| {
+                            let it = &self.imod_items[i];
+                            (
+                                i,
+                                it.cn_name.clone(),
+                                it.name.clone(),
+                                it.file_name.clone(),
+                                it.icon_path.clone(),
+                                it.is_no_shop(),
+                            )
+                        })
+                        .collect();
+
+                    let mut pick: Option<usize> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("imod_grid_scroll")
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            let tile_w = 72.0_f32;
+                            let gap_x = 4.0_f32;
+                            let cols_n = ((ui.available_width() - 8.0) / (tile_w + gap_x))
+                                .floor()
+                                .max(4.0) as usize;
+                            for chunk in cards.chunks(cols_n) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap_x;
+                                    for (idx, cn, name, fname, ipath, no_shop) in chunk {
+                                        let is_sel = self.imod_selected == *idx;
+                                        let bg = if is_sel { self.pal.amber_soft } else { self.pal.pill_bg };
+                                        let bd = if is_sel { self.pal.amber } else { self.pal.border };
+                                        let tid = ipath.as_deref().and_then(|p| self.get_path_icon(ctx, p));
+                                        let short: String = cn.chars().take(6).collect();
+                                        let fr = egui::Frame::none()
+                                            .fill(bg)
+                                            .stroke(egui::Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, bd))
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .inner_margin(egui::Margin::same(3.0))
+                                            .show(ui, |ui| {
+                                                ui.set_min_size(egui::vec2(tile_w - 6.0, 62.0));
+                                                ui.set_max_width(tile_w - 6.0);
+                                                ui.vertical_centered(|ui| {
+                                                    if let Some(t) = tid {
+                                                        ui.image((t, egui::vec2(44.0, 44.0)));
+                                                    } else {
+                                                        ui.add_sized(
+                                                            [44.0, 44.0],
+                                                            egui::Label::new(egui::RichText::new("?").size(22.0)),
+                                                        );
+                                                    }
+                                                    let fg = if *no_shop { self.pal.muted } else { self.pal.ink };
+                                                    ui.label(egui::RichText::new(short).size(10.0).color(fg));
+                                                });
+                                            });
+                                        let cr = ui.interact(
+                                            fr.response.rect,
+                                            ui.make_persistent_id(("imod_it", *idx)),
+                                            egui::Sense::click(),
+                                        );
+                                        if cr.clicked() {
+                                            pick = Some(*idx);
+                                        }
+                                        let tag = if *no_shop { " [商店隐藏]" } else { "" };
+                                        cr.on_hover_text(format!("{cn} ({name}){tag}\ndata/{fname}"));
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    if let Some(pi) = pick {
+                        self.imod_selected = pi;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(self.pill_btn("◀ 上一页", false)).clicked() && self.imod_page > 0 {
+                            self.imod_page -= 1;
+                        }
+                        ui.label(format!(
+                            "第 {}/{} 页（共 {} 件）",
+                            self.imod_page + 1,
+                            total_pages,
+                            filtered.len()
+                        ));
+                        if ui.add(self.pill_btn("下一页 ▶", false)).clicked()
+                            && self.imod_page + 1 < total_pages
+                        {
+                            self.imod_page += 1;
+                        }
+                    });
+                });
+            });
+
+            // Right: properties / lifesteal / shop inspector
+            self.card_frame().show(&mut cols[1], |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    if self.imod_items.is_empty() {
+                        ui.label("未读取到任何 craft_resources*.xml 物品，请先确认游戏目录。");
+                        return;
+                    }
+                    let idx = self.imod_selected.min(self.imod_items.len() - 1);
+                    let icon_path = self.imod_items[idx].icon_path.clone();
+                    let tid = icon_path.as_deref().and_then(|p| self.get_path_icon(ctx, p));
+                    let cn = self.imod_items[idx].cn_name.clone();
+                    let nm = self.imod_items[idx].name.clone();
+                    let fname = self.imod_items[idx].file_name.clone();
+
+                    ui.horizontal(|ui| {
+                        if let Some(t) = tid {
+                            ui.image((t, egui::vec2(44.0, 44.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(format!("{cn} ({nm})")).strong().size(15.0));
+                            ui.label(egui::RichText::new(format!("来源: data/{fname}")).size(12.0).color(self.pal.muted));
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Quick preset buttons
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("一键预设:").strong());
+                        if ui.add(self.pill_btn("强力 3x + 吸血15%", false)).clicked() {
+                            let it = &mut self.imod_items[idx];
+                            it.set_prop_kv("attack", "x3");
+                            it.set_prop_kv("speed", "x2.5");
+                            it.set_prop_kv("build", "x3");
+                            it.set_prop_kv("get_healt", "15%");
+                        }
+                        if ui.add(self.pill_btn("爽玩 99x + 吸血20%", false)).clicked() {
+                            let it = &mut self.imod_items[idx];
+                            it.set_prop_kv("attack", "x99");
+                            it.set_prop_kv("speed", "x99");
+                            it.set_prop_kv("build", "x99");
+                            it.set_prop_kv("get_healt", "20%");
+                        }
+                        if ui.add(self.pill_btn("恢复此项原版", false)).clicked() {
+                            if let Some(ref gdir) = self.game_dir.clone() {
+                                let cur = self.imod_items[idx].clone();
+                                match restore_single_item_from_backup(gdir, &cur) {
+                                    Ok(restored) => {
+                                        self.imod_items[idx] = restored;
+                                        self.log(format!("已将 {cn} ({nm}) 恢复为原版属性。"));
+                                    }
+                                    Err(e) => self.log(format!("[恢复失败] {e}")),
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    let mut v_atk = self.imod_items[idx].prop_get("attack").unwrap_or_default();
+                    let mut v_spd = self.imod_items[idx].prop_get("speed").unwrap_or_default();
+                    let mut v_bld = self.imod_items[idx].prop_get("build").unwrap_or_default();
+                    let mut v_gh = self.imod_items[idx].prop_get("get_healt").unwrap_or_default();
+                    let mut v_rh = self.imod_items[idx].prop_get("regen_healt").unwrap_or_default();
+                    let mut v_arm = self.imod_items[idx].prop_get("armor").unwrap_or_default();
+                    let mut in_shop = !self.imod_items[idx].is_no_shop();
+
+                    egui::Grid::new("imod_props_grid")
+                        .num_columns(3)
+                        .spacing([10.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("attack (攻击力)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_atk)).changed() {
+                                self.imod_items[idx].set_prop_kv("attack", &v_atk);
+                            }
+                            ui.label(egui::RichText::new("例: x3.5 / x99").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("speed (攻速倍率)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_spd)).changed() {
+                                self.imod_items[idx].set_prop_kv("speed", &v_spd);
+                            }
+                            ui.label(egui::RichText::new("例: x1.5 / x99").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("build (挖矿/建造速度)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_bld)).changed() {
+                                self.imod_items[idx].set_prop_kv("build", &v_bld);
+                            }
+                            ui.label(egui::RichText::new("例: x1 / x99").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("get_healt (攻击吸血%)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_gh)).changed() {
+                                self.imod_items[idx].set_prop_kv("get_healt", &v_gh);
+                            }
+                            ui.label(egui::RichText::new("真实属性，例: 20%").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("regen_healt (回血%)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_rh)).changed() {
+                                self.imod_items[idx].set_prop_kv("regen_healt", &v_rh);
+                            }
+                            ui.label(egui::RichText::new("饰品回血，例: 15%").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("armor (护甲加成)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_arm)).changed() {
+                                self.imod_items[idx].set_prop_kv("armor", &v_arm);
+                            }
+                            ui.label(egui::RichText::new("留空则移除该字段").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("商店数量 (shop_count)");
+                            ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut self.imod_items[idx].shop_count));
+                            ui.label(egui::RichText::new("单次购买获得数量").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("商店价格 (shop_cost)");
+                            ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut self.imod_items[idx].shop_cost));
+                            ui.label(egui::RichText::new("金币消耗（可改 1）").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    if ui.checkbox(&mut in_shop, "允许在商店出售（自动移除 no_shop 限制）").changed() {
+                        self.imod_items[idx].set_no_shop(!in_shop);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("原始 properties 字段（可直接精修）:").size(12.0).color(self.pal.muted));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.imod_items[idx].properties)
+                            .desired_rows(3)
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add_space(8.0);
+                    if ui.add(self.primary_btn("保存当前物品修改到 XML")).clicked() {
+                        if let Some(ref gdir) = self.game_dir.clone() {
+                            let entry = self.imod_items[idx].clone();
+                            match save_item_mod(gdir, &entry) {
+                                Ok(()) => self.log(format!(
+                                    "已保存 {} ({}) 到 data/{}！",
+                                    entry.cn_name, entry.name, entry.file_name
+                                )),
+                                Err(e) => self.log(format!("[保存失败] {e}")),
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn draw_items_mod_bind_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.card_frame().show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(
+                        "安全说明：直接用网上的旧版 2021 resource_bind.xml 覆盖 Steam 版会丢失 53 条新版本/primal_* 绑定，且强开 dlc_temples 互斥项会导致“双木桌/双木椅”配方冲突。",
+                    )
+                    .size(12.0)
+                    .color(self.pal.amber_text),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(self.pill_btn("安全全图解锁（跳过冲突项）", false)).clicked() {
+                        let (rows, skipped) = safe_unlock_binds(&mut self.bind_entries);
+                        self.log(format!(
+                            "已安全解锁 {rows} 条跨图绑定，自动跳过 {skipped} 条互斥冲突项（点击保存生效）。"
+                        ));
+                    }
+                    if ui.add(self.primary_btn("保存 resource_bind.xml")).clicked() {
+                        if let Some(ref gdir) = self.game_dir.clone() {
+                            match save_bind_entries(gdir, &self.bind_entries) {
+                                Ok(()) => self.log(format!(
+                                    "已保存 {} 条跨图绑定到 data/resource_bind.xml（保留全部原版条目）。",
+                                    self.bind_entries.len()
+                                )),
+                                Err(e) => self.log(format!("[保存失败] {e}")),
+                            }
+                        }
+                    }
+                    if ui.add(self.pill_btn("恢复原版 resource_bind.xml", false)).clicked() {
+                        if let Some(ref gdir) = self.game_dir.clone() {
+                            match restore_resource_bind(gdir) {
+                                Ok(()) => {
+                                    self.bind_entries = crate::items_mod::load_bind_entries(gdir, &self.catalog);
+                                    self.log("已从 data_backup_orig 恢复原版 resource_bind.xml。");
+                                }
+                                Err(e) => self.log(format!("[恢复失败] {e}")),
+                            }
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("筛选:");
+                    ui.add(egui::TextEdit::singleline(&mut self.bind_search).desired_width(180.0));
+                    for (fi, lbl) in [(0, "全部"), (1, "仅互斥冲突提醒"), (2, "仅含 false 限制")] {
+                        if ui.add(self.pill_btn(lbl, self.bind_filter == fi)).clicked() {
+                            self.bind_filter = fi;
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        let q = self.bind_search.trim().to_lowercase();
+        let indices: Vec<usize> = self
+            .bind_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let f_ok = match self.bind_filter {
+                    1 => !e.conflict_note.is_empty(),
+                    2 => e.attrs.iter().any(|(_, v)| !*v),
+                    _ => true,
+                };
+                f_ok && (q.is_empty()
+                    || e.res.to_lowercase().contains(&q)
+                    || e.cn_name.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("bind_list_scroll")
+                .max_height(460.0)
+                .show(ui, |ui| {
+                    for idx in indices {
+                        let ipath = self.bind_entries[idx].icon_path.clone();
+                        let tid = ipath.as_deref().and_then(|p| self.get_path_icon(ctx, p));
+                        let e = &mut self.bind_entries[idx];
+                        egui::Frame::none()
+                            .fill(self.pal.pill_bg)
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if !e.conflict_note.is_empty() {
+                                    self.pal.amber
+                                } else {
+                                    self.pal.border
+                                },
+                            ))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(t) = tid {
+                                        ui.image((t, egui::vec2(24.0, 24.0)));
+                                    }
+                                    ui.label(egui::RichText::new(&e.cn_name).strong().size(12.5));
+                                    ui.label(
+                                        egui::RichText::new(format!("({})", e.res))
+                                            .size(11.0)
+                                            .color(self.pal.muted),
+                                    );
+                                    if !e.conflict_note.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(format!("[!] {}", e.conflict_note))
+                                                .size(11.0)
+                                                .color(self.pal.amber_text),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    for (k, v) in &mut e.attrs {
+                                        let lbl = format!("{k}={}", if *v { "true" } else { "false" });
+                                        let fg = if *v {
+                                            egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
+                                        } else {
+                                            self.pal.muted
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(egui::RichText::new(lbl).size(10.5).color(fg))
+                                                    .rounding(egui::Rounding::same(99.0))
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::new(1.0_f32, self.pal.border)),
+                                            )
+                                            .clicked()
+                                        {
+                                            *v = !*v;
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+        });
     }
 }

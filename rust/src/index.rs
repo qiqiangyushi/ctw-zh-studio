@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
@@ -63,7 +64,17 @@ pub struct GameIndex {
     pub lua_files: Vec<String>,
 }
 
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
+
+fn build_item_icon_map(catalog: &[ItemEntry]) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::with_capacity(catalog.len());
+    for it in catalog {
+        if let Some(ref p) = it.icon_path {
+            map.insert(it.item_id.to_lowercase(), p.clone());
+        }
+    }
+    map
+}
 
 fn fnv1a_64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -209,7 +220,16 @@ pub fn load_or_build_drop_index(
     }
 
     let dicts = LocaleDicts::load_with_col(&game_dir.join("lang"), lang_col);
-    let targets = scan_drop_targets(game_dir, kind, &dicts);
+    let catalog_for_icons = if let Some(ref idx) = cached {
+        idx.catalog
+            .iter()
+            .filter_map(|c| c.icon_path.clone().map(|p| (c.item_id.to_lowercase(), p)))
+            .collect::<HashMap<String, PathBuf>>()
+    } else {
+        let cat = load_item_catalog(game_dir, &dicts);
+        build_item_icon_map(&cat)
+    };
+    let targets = scan_drop_targets(game_dir, kind, &dicts, &catalog_for_icons);
 
     // Merge into existing valid index or create fresh one
     let fp = compute_fingerprint(game_dir);
@@ -246,10 +266,11 @@ pub fn rebuild_full_index(
     let fp = compute_fingerprint(game_dir);
     let dicts = LocaleDicts::load_with_col(&game_dir.join("lang"), lang_col);
     let catalog = load_item_catalog(game_dir, &dicts);
+    let item_icons = build_item_icon_map(&catalog);
     let comp_files = list_component_files(game_dir);
     let lua_files = list_lua_scripts(game_dir);
-    let blocks = scan_drop_targets(game_dir, DropKind::Block, &dicts);
-    let creatures = scan_drop_targets(game_dir, DropKind::Creature, &dicts);
+    let blocks = scan_drop_targets(game_dir, DropKind::Block, &dicts, &item_icons);
+    let creatures = scan_drop_targets(game_dir, DropKind::Creature, &dicts, &item_icons);
     let idx = GameIndex {
         version: INDEX_VERSION,
         game_dir: game_dir.to_string_lossy().to_string(),

@@ -46,6 +46,10 @@ pub struct DropTarget {
     pub icon_path: Option<PathBuf>,
     pub extract: String,
     pub items: Vec<DropItem>,
+    #[serde(default)]
+    pub parent_name: String,
+    #[serde(default)]
+    pub is_subpart: bool,
 }
 
 fn read_utf8(path: &Path) -> Result<String, String> {
@@ -123,7 +127,6 @@ pub fn parse_drop_list(raw: &str) -> Vec<DropItem> {
                 });
             }
             _ => {
-                // Handle item names containing hyphens: last 1 or 2 numeric parts are count/prob
                 let n = parts.len();
                 if n >= 3 {
                     if let (Ok(c), Ok(p)) = (
@@ -168,23 +171,128 @@ pub fn format_drop_list(items: &[DropItem]) -> String {
         .join(",")
 }
 
-fn resolve_gfx_icon(game_dir: &Path, raw: &str) -> Option<PathBuf> {
-    if raw.is_empty() {
-        return None;
-    }
-    let rel = raw.replace('\\', "/");
-    let p = game_dir.join(&rel);
+fn find_prefix_png(game_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let p = game_dir.join(rel);
     if p.is_file() {
         return Some(p);
     }
-    if !rel.to_lowercase().ends_with(".png") {
-        let p2 = game_dir.join(format!("{rel}.png"));
-        if p2.is_file() {
-            return Some(p2);
+    if p.is_dir() {
+        if let Ok(rd) = fs::read_dir(&p) {
+            let mut pngs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| f.is_file() && f.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false))
+                .collect();
+            pngs.sort();
+            if let Some(first) = pngs.into_iter().next() {
+                return Some(first);
+            }
         }
-        let p3 = game_dir.join(format!("{rel}_01.png"));
-        if p3.is_file() {
-            return Some(p3);
+    }
+    let low = rel.to_lowercase();
+    if !low.ends_with(".png") {
+        for suffix in [".png", "_01.png", "_1.png", "1.png", "01.png", "_00.png", "_0.png"] {
+            let cand = game_dir.join(format!("{rel}{suffix}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    // Prefix scan inside parent directory (handles `plants_`, `predator_`, `web_`, etc.)
+    if let (Some(parent), Some(stem_os)) = (p.parent(), p.file_name()) {
+        let stem = stem_os.to_string_lossy().to_lowercase();
+        let stem = stem.strip_suffix(".png").unwrap_or(&stem);
+        if parent.is_dir() && !stem.is_empty() {
+            if let Ok(rd) = fs::read_dir(parent) {
+                let mut hits: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|f| {
+                        f.is_file()
+                            && f.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false)
+                            && f.file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|n| n.to_lowercase().starts_with(stem))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                hits.sort();
+                if let Some(first) = hits.into_iter().next() {
+                    return Some(first);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_gfx_icon(game_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    // Strip leading `__` typo (e.g. `__gfx\level_tiles\tile\seawater\seawater_up`)
+    let cleaned = raw.trim().trim_start_matches('_').replace('\\', "/");
+    let decoded = cleaned.replace("&apos;", "'");
+    if let Some(p) = find_prefix_png(game_dir, &decoded) {
+        return Some(p);
+    }
+    if decoded != cleaned {
+        if let Some(p) = find_prefix_png(game_dir, &cleaned) {
+            return Some(p);
+        }
+    }
+    // Handle `New_Years_shelf.png` -> `New_Year's_shelf.png`
+    if decoded.contains("Years_") {
+        let alt = decoded.replace("Years_", "Year's_");
+        if let Some(p) = find_prefix_png(game_dir, &alt) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn part_cn(name: &str) -> Option<&'static str> {
+    match name {
+        "top" => Some("顶部"),
+        "trunk" => Some("树干/柱身"),
+        "bottom" => Some("底部"),
+        "middle_left" => Some("中左段"),
+        "middle_right" => Some("中右段"),
+        "pillar" => Some("柱身"),
+        "roots" => Some("根部"),
+        _ => None,
+    }
+}
+
+/// Manual verified fallbacks for legacy/Spine-only blocks in Steam CraftTheWorld.
+fn manual_block_icon_fallback(
+    game_dir: &Path,
+    name: &str,
+    item_icons: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    let low = name.to_lowercase();
+    let direct_gfx = match low.as_str() {
+        "fern" => Some("gfx/Spine/environment/fern1.png"),
+        "new_years_shelf" => Some("gfx/Common2425/blocks/New_Year's_shelf.png"),
+        "sea_up" => Some("gfx/level_tiles/tile/seawater/seawater_up.png"),
+        _ => None,
+    };
+    if let Some(rel) = direct_gfx {
+        if let Some(p) = find_prefix_png(game_dir, rel) {
+            return Some(p);
+        }
+    }
+    let item_key = match low.as_str() {
+        "bush_fantasy" | "bush_jungle" | "bush_snow" => Some("berries"),
+        "cactus" => Some("wood"),
+        "pyramid_treasury" => Some("gold_ingot"),
+        "truemp_warehouse" => Some("warehouse"),
+        "hand_flare" => Some("hand_flare"),
+        _ => None,
+    };
+    if let Some(k) = item_key {
+        if let Some(p) = item_icons.get(k) {
+            return Some(p.clone());
         }
     }
     None
@@ -258,10 +366,29 @@ fn load_beastiary_icons(game_dir: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
+#[derive(Clone)]
+struct BlockCtx {
+    name: String,
+    title: String,
+    icon: Option<PathBuf>,
+    item: String,
+    spine: String,
+    first_drop: String,
+}
+
+fn lookup_icon_key(item_icons: &HashMap<String, PathBuf>, raw: &str) -> Option<PathBuf> {
+    let k = raw.trim().replace("&apos;", "'").to_lowercase();
+    if k.is_empty() {
+        return None;
+    }
+    item_icons.get(&k).cloned()
+}
+
 pub fn scan_drop_targets(
     game_dir: &Path,
     kind: DropKind,
     dicts: &LocaleDicts,
+    item_icons: &HashMap<String, PathBuf>,
 ) -> Vec<DropTarget> {
     let prefix = match kind {
         DropKind::Block => "blocks",
@@ -275,11 +402,15 @@ pub fn scan_drop_targets(
     };
     let mut out = Vec::new();
 
-    let re_block = Regex::new(r"(?s)<block\s+[^>]*?/>").unwrap();
+    let re_block_tok = Regex::new(r#"(?s)</block\s*>|<block\s+[^>]*?/?>"#).unwrap();
     let re_creature = Regex::new(r#"(?s)<creature\s+[^>]*?name="([^"]+)"[^>]*>.*?</creature>"#).unwrap();
     let re_name = Regex::new(r#"name="([^"]+)""#).unwrap();
     let re_title = Regex::new(r#"title="([^"]+)""#).unwrap();
     let re_file = Regex::new(r#"file="([^"]+)""#).unwrap();
+    let re_atlas = Regex::new(r#"atlas="([^"]+)""#).unwrap();
+    let re_prev = Regex::new(r#"preview="([^"]+)""#).unwrap();
+    let re_item = Regex::new(r#"item="([^"]+)""#).unwrap();
+    let re_spine = Regex::new(r#"spine="([^"]+)""#).unwrap();
     let re_res = Regex::new(r#"resource="([^"]*)""#).unwrap();
     let re_ext = Regex::new(r#"extract="([^"]*)""#).unwrap();
     let re_cres = Regex::new(r#"<resources\s+[^>]*?value="([^"]*)""#).unwrap();
@@ -294,48 +425,107 @@ pub fn scan_drop_targets(
 
         match kind {
             DropKind::Block => {
-                for m in re_block.find_iter(&txt) {
+                let mut stack: Vec<BlockCtx> = Vec::new();
+                for m in re_block_tok.find_iter(&txt) {
                     if in_comment(m.start(), &cmts) {
                         continue;
                     }
                     let tag = m.as_str();
-                    let name = attr_val(&re_name, tag);
-                    if name.is_empty() {
+                    if tag.starts_with("</") {
+                        stack.pop();
                         continue;
                     }
+                    let is_self_closing = tag.trim_end().ends_with("/>");
+                    let name = attr_val(&re_name, tag);
+                    let title_attr = attr_val(&re_title, tag);
+                    let file_attr = attr_val(&re_file, tag);
+                    let atlas_attr = attr_val(&re_atlas, tag);
+                    let prev_attr = attr_val(&re_prev, tag);
+                    let item_attr = attr_val(&re_item, tag);
+                    let spine_attr = attr_val(&re_spine, tag);
                     let res_str = attr_val(&re_res, tag);
                     let ext_str = attr_val(&re_ext, tag);
-                    if res_str.is_empty() && ext_str.is_empty() {
-                        continue;
-                    }
-                    let title_attr = attr_val(&re_title, tag);
-                    let mut display_name = dicts.lookup_name(&name, &title_attr);
                     let items = parse_drop_list(&res_str);
-                    if display_name.trim().is_empty() || display_name == name {
-                        if let Some(first) = items.first() {
-                            let dn = dicts.lookup_name(&first.item, "");
-                            if !dn.trim().is_empty() && dn != first.item {
-                                display_name = if name.contains("spawn") {
-                                    format!("{dn}矿点")
+                    let first_drop = items.first().map(|d| d.item.clone()).unwrap_or_default();
+
+                    let own_icon = resolve_gfx_icon(game_dir, &file_attr)
+                        .or_else(|| resolve_gfx_icon(game_dir, &atlas_attr))
+                        .or_else(|| resolve_gfx_icon(game_dir, &prev_attr))
+                        .or_else(|| lookup_icon_key(item_icons, &item_attr))
+                        .or_else(|| lookup_icon_key(item_icons, &spine_attr))
+                        .or_else(|| lookup_icon_key(item_icons, &name))
+                        .or_else(|| manual_block_icon_fallback(game_dir, &name, item_icons));
+
+                    let parent = stack.last().cloned();
+                    let is_subpart = parent.is_some() || part_cn(&name).is_some();
+
+                    let final_icon = own_icon
+                        .clone()
+                        .or_else(|| parent.as_ref().and_then(|p| p.icon.clone()))
+                        .or_else(|| parent.as_ref().and_then(|p| lookup_icon_key(item_icons, &p.item)))
+                        .or_else(|| parent.as_ref().and_then(|p| lookup_icon_key(item_icons, &p.spine)))
+                        .or_else(|| parent.as_ref().and_then(|p| lookup_icon_key(item_icons, &p.name)))
+                        .or_else(|| lookup_icon_key(item_icons, &first_drop))
+                        .or_else(|| parent.as_ref().and_then(|p| lookup_icon_key(item_icons, &p.first_drop)));
+
+                    if !name.is_empty() && (!res_str.is_empty() || !ext_str.is_empty()) {
+                        let p_name = parent.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+                        let display_name = if let Some(pcn) = part_cn(&name) {
+                            if let Some(ref p) = parent {
+                                let pd = dicts.lookup_name(&p.name, &p.title);
+                                let pd_clean = if !pd.trim().is_empty() && pd != p.name && p.name != "trunk" {
+                                    pd
                                 } else {
-                                    dn
+                                    p.name.clone()
                                 };
+                                format!("{pd_clean}·{pcn}")
+                            } else {
+                                pcn.to_string()
                             }
-                        }
+                        } else {
+                            let mut dn = dicts.lookup_name(&name, &title_attr);
+                            if dn.trim().is_empty() || dn == name {
+                                if let Some(first) = items.first() {
+                                    let f_dn = dicts.lookup_name(&first.item, "");
+                                    if !f_dn.trim().is_empty() && f_dn != first.item {
+                                        dn = if name.contains("spawn") {
+                                            format!("{f_dn}矿点")
+                                        } else {
+                                            f_dn
+                                        };
+                                    }
+                                }
+                            }
+                            if dn.trim().is_empty() {
+                                name.clone()
+                            } else {
+                                dn
+                            }
+                        };
+
+                        out.push(DropTarget {
+                            file_name: fname.clone(),
+                            kind,
+                            name: name.clone(),
+                            display_name,
+                            icon_path: final_icon.clone(),
+                            extract: ext_str,
+                            items,
+                            parent_name: p_name,
+                            is_subpart,
+                        });
                     }
-                    if display_name.trim().is_empty() {
-                        display_name = name.clone();
+
+                    if !is_self_closing {
+                        stack.push(BlockCtx {
+                            name,
+                            title: title_attr,
+                            icon: own_icon.or(final_icon),
+                            item: item_attr,
+                            spine: spine_attr,
+                            first_drop,
+                        });
                     }
-                    let icon_raw = attr_val(&re_file, tag);
-                    out.push(DropTarget {
-                        file_name: fname.clone(),
-                        kind,
-                        name,
-                        display_name,
-                        icon_path: resolve_gfx_icon(game_dir, &icon_raw),
-                        extract: ext_str,
-                        items,
-                    });
                 }
             }
             DropKind::Creature => {
@@ -346,7 +536,6 @@ pub fn scan_drop_targets(
                     }
                     let name = cap[1].to_string();
                     let body = whole.as_str();
-                    // Strip comments inside creature body before grabbing <resources>
                     let inner_cmts = comment_ranges(body);
                     let mut res_val = String::new();
                     for rc in re_cres.captures_iter(body) {
@@ -367,10 +556,16 @@ pub fn scan_drop_targets(
                     if display_name.trim().is_empty() {
                         display_name = name.clone();
                     }
-                    let icon_path = beast_icons.get(&name.to_lowercase()).cloned().or_else(|| {
-                        let base = name.split('_').next().unwrap_or("").to_lowercase();
-                        beast_icons.get(&base).cloned()
-                    });
+                    let items = parse_drop_list(&res_val);
+                    let icon_path = beast_icons
+                        .get(&name.to_lowercase())
+                        .cloned()
+                        .or_else(|| {
+                            let base = name.split('_').next().unwrap_or("").to_lowercase();
+                            beast_icons.get(&base).cloned()
+                        })
+                        .or_else(|| lookup_icon_key(item_icons, &name))
+                        .or_else(|| items.first().and_then(|d| lookup_icon_key(item_icons, &d.item)));
                     out.push(DropTarget {
                         file_name: fname.clone(),
                         kind,
@@ -378,7 +573,9 @@ pub fn scan_drop_targets(
                         display_name,
                         icon_path,
                         extract: String::new(),
-                        items: parse_drop_list(&res_val),
+                        items,
+                        parent_name: String::new(),
+                        is_subpart: false,
                     });
                 }
             }
@@ -397,20 +594,50 @@ pub fn save_drop_target(game_dir: &Path, target: &DropTarget) -> Result<(), Stri
 
     match target.kind {
         DropKind::Block => {
-            let pat = format!(r#"(?s)<block\s+[^>]*?name="{}"[^>]*?/>"#, regex::escape(&target.name));
-            let re = Regex::new(&pat).unwrap();
-            let Some(m) = re.find_iter(&txt).find(|m| !in_comment(m.start(), &cmts)) else {
+            // Find matching <block ...> opening/self-closing tag respecting parent_name if subpart.
+            let re_tok = Regex::new(r#"(?s)</block\s*>|<block\s+[^>]*?/?>"#).unwrap();
+            let re_name = Regex::new(r#"name="([^"]+)""#).unwrap();
+            let mut stack: Vec<String> = Vec::new();
+            let mut found: Option<(usize, usize, bool)> = None;
+            for m in re_tok.find_iter(&txt) {
+                if in_comment(m.start(), &cmts) {
+                    continue;
+                }
+                let tag = m.as_str();
+                if tag.starts_with("</") {
+                    stack.pop();
+                    continue;
+                }
+                let is_self = tag.trim_end().ends_with("/>");
+                let nm = attr_val(&re_name, tag);
+                let cur_parent = stack.last().map(|s| s.as_str()).unwrap_or("");
+                let name_ok = nm == target.name;
+                let parent_ok = if target.parent_name.is_empty() {
+                    true
+                } else {
+                    cur_parent == target.parent_name
+                };
+                if name_ok && parent_ok {
+                    found = Some((m.start(), m.end(), is_self));
+                    break;
+                }
+                if !is_self {
+                    stack.push(nm);
+                }
+            }
+            let Some((start, end, is_self)) = found else {
                 return Err(format!("未在 {} 中找到方块 {}", target.file_name, target.name));
             };
-            let mut tag = m.as_str().to_string();
+            let mut tag = txt[start..end].to_string();
+            let close_tok = if is_self { "/>" } else { ">" };
             let re_res = Regex::new(r#"resource="[^"]*""#).unwrap();
             if re_res.is_match(&tag) {
                 tag = re_res
                     .replace(&tag, format!(r#"resource="{new_drop_str}""#))
                     .to_string();
             } else if !new_drop_str.is_empty() {
-                tag = tag.trim_end_matches("/>").trim_end().to_string();
-                tag.push_str(&format!(r#" resource="{new_drop_str}" />"#));
+                let base = tag.trim_end().trim_end_matches(close_tok).trim_end().to_string();
+                tag = format!(r#"{base} resource="{new_drop_str}"{}"#, if is_self { " />" } else { ">" });
             }
             if !target.extract.trim().is_empty() {
                 let ext = target.extract.trim();
@@ -420,14 +647,14 @@ pub fn save_drop_target(game_dir: &Path, target: &DropTarget) -> Result<(), Stri
                         .replace(&tag, format!(r#"extract="{ext}""#))
                         .to_string();
                 } else {
-                    tag = tag.trim_end_matches("/>").trim_end().to_string();
-                    tag.push_str(&format!(r#" extract="{ext}" />"#));
+                    let base = tag.trim_end().trim_end_matches(close_tok).trim_end().to_string();
+                    tag = format!(r#"{base} extract="{ext}"{}"#, if is_self { " />" } else { ">" });
                 }
             }
             let mut out = String::with_capacity(txt.len() + 64);
-            out.push_str(&txt[..m.start()]);
+            out.push_str(&txt[..start]);
             out.push_str(&tag);
-            out.push_str(&txt[m.end()..]);
+            out.push_str(&txt[end..]);
             write_utf8_norm(&path, &out)
         }
         DropKind::Creature => {
@@ -454,16 +681,14 @@ pub fn save_drop_target(game_dir: &Path, target: &DropTarget) -> Result<(), Stri
                 nb.push_str(&rc[3]);
                 nb.push_str(&body[g.end()..]);
                 nb
+            } else if let Some(pos) = body.rfind("</creature>") {
+                let mut nb = String::with_capacity(body.len() + 64);
+                nb.push_str(&body[..pos]);
+                nb.push_str(&format!("      <resources value=\"{new_drop_str}\"/>\r\n"));
+                nb.push_str(&body[pos..]);
+                nb
             } else {
-                if let Some(pos) = body.rfind("</creature>") {
-                    let mut nb = String::with_capacity(body.len() + 64);
-                    nb.push_str(&body[..pos]);
-                    nb.push_str(&format!("      <resources value=\"{new_drop_str}\"/>\r\n"));
-                    nb.push_str(&body[pos..]);
-                    nb
-                } else {
-                    return Err("生物标签结构异常，缺少 </creature>".to_string());
-                }
+                return Err("生物标签结构异常，缺少 </creature>".to_string());
             };
             let mut out = String::with_capacity(txt.len() + 64);
             out.push_str(&txt[..m.start()]);

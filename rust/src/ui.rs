@@ -11,6 +11,7 @@ use crate::extras::{
     TechParams, TechTreeFile,
 };
 use crate::index::{load_or_build_core_index, load_or_build_drop_index, rebuild_full_index};
+use crate::items_mod::{load_bind_entries, load_item_mods, BindEntry, ItemModEntry};
 use crate::save_ed::{
     default_saves_root, parse_save_dwarves, parse_save_inventory, restore_save_backup,
     save_inventory_changes, scan_save_files, DwarfRecord, SaveFileInfo, SaveItemRecord,
@@ -42,6 +43,7 @@ enum Page {
     WorkerSkills,
     Multipliers,
     DropsEditor,
+    ItemsMod,
     BackpackRewards,
     Extras,
     SaveEditor,
@@ -103,6 +105,19 @@ pub struct CtwApp {
     pub(crate) drop_bp_selected: Option<String>,
     pub(crate) drop_add_qty: String,
     pub(crate) drop_add_prob: String,
+    pub(crate) drop_show_subparts: bool,
+    pub(crate) drop_only_with_items: bool,
+
+    // Weapon / equip / shop properties & safe resource_bind editor
+    pub(crate) imod_tab: usize, // 0: craft_resources props/shop, 1: resource_bind
+    pub(crate) imod_items: Vec<ItemModEntry>,
+    pub(crate) imod_cat: &'static str,
+    pub(crate) imod_search: String,
+    pub(crate) imod_page: usize,
+    pub(crate) imod_selected: usize,
+    pub(crate) bind_entries: Vec<BindEntry>,
+    pub(crate) bind_filter: usize, // 0: all, 1: conflicts, 2: has false
+    pub(crate) bind_search: String,
 
     // Components & Lua scripts editor
     pub(crate) extra_tab: usize,
@@ -176,7 +191,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.4（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.5（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -211,6 +226,17 @@ impl CtwApp {
             drop_bp_selected: None,
             drop_add_qty: "1".to_string(),
             drop_add_prob: "100".to_string(),
+            drop_show_subparts: false,
+            drop_only_with_items: false,
+            imod_tab: 0,
+            imod_items: Vec::new(),
+            imod_cat: "weapon",
+            imod_search: String::new(),
+            imod_page: 0,
+            imod_selected: 0,
+            bind_entries: Vec::new(),
+            bind_filter: 0,
+            bind_search: String::new(),
             extra_tab: 0,
             comp_files: Vec::new(),
             comp_search: String::new(),
@@ -397,6 +423,8 @@ impl CtwApp {
         self.tech_tree_idx = 0;
         self.tech_selected_node = None;
         self.drop_targets.clear();
+        self.imod_items.clear();
+        self.bind_entries.clear();
         self.worker_vals = read_worker(d);
         self.skill_vals = read_skills(d);
         self.diff_rows = read_difficulty(d);
@@ -457,6 +485,21 @@ impl CtwApp {
         self.log(format!(
             "已加载 {kind_cn}掉落目标 {} 项（{src}，耗时 {ms} ms）。",
             self.drop_targets.len()
+        ));
+    }
+
+    pub(crate) fn reload_items_mod(&mut self) {
+        let Some(ref d) = self.game_dir.clone() else {
+            return;
+        };
+        self.imod_items = load_item_mods(d, &self.catalog);
+        self.imod_selected = 0;
+        self.imod_page = 0;
+        self.bind_entries = load_bind_entries(d, &self.catalog);
+        self.log(format!(
+            "已加载 {} 件物品属性（craft_resources*.xml）与 {} 条跨图绑定（resource_bind.xml）。",
+            self.imod_items.len(),
+            self.bind_entries.len()
         ));
     }
 
@@ -542,6 +585,8 @@ impl CtwApp {
                 self.comp_files = comps;
                 self.lua_files = luas;
                 self.drop_targets.clear();
+        self.imod_items.clear();
+        self.bind_entries.clear();
                 self.tech_trees = load_tech_trees_lang(path, lang.csv_column());
                 self.tech_selected_node = None;
                 let src = if from_cache { "命中索引" } else { "新建索引" };
@@ -733,7 +778,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.4").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.5").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -750,6 +795,7 @@ impl eframe::App for CtwApp {
                     (Page::WorkerSkills, tr.nav_worker),
                     (Page::Multipliers, tr.nav_mul),
                     (Page::DropsEditor, tr.nav_drops),
+                    (Page::ItemsMod, tr.nav_items_mod),
                     (Page::BackpackRewards, tr.nav_bp),
                     (Page::Extras, tr.nav_extras),
                     (Page::SaveEditor, tr.nav_save),
@@ -902,6 +948,12 @@ impl eframe::App for CtwApp {
                         self.reload_drops();
                     }
                     self.draw_drops_editor(ui, ctx);
+                }
+                Page::ItemsMod => {
+                    if self.imod_items.is_empty() && self.bind_entries.is_empty() && self.game_dir.is_some() {
+                        self.reload_items_mod();
+                    }
+                    self.draw_items_mod_page(ui, ctx);
                 }
                 Page::BackpackRewards => self.draw_backpack_rewards(ui, ctx),
                 Page::Extras => {
