@@ -98,17 +98,57 @@ pub fn parse_semver(tag: &str) -> (u32, u32, u32) {
     (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
+fn fetch_latest_json() -> Result<serde_json::Value, String> {
+    let ureq_res = ureq::get(API_LATEST_URL)
+        .set("User-Agent", "CTW-ZHRust")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|resp| resp.into_json::<serde_json::Value>().map_err(|e| e.to_string()));
+    if ureq_res.is_ok() {
+        return ureq_res;
+    }
+
+    // Fallback to Windows curl.exe (uses Schannel + system proxy settings automatically)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("curl.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "15",
+                "-H",
+                "User-Agent: CTW-ZHRust",
+                "-H",
+                "Accept: application/vnd.github+json",
+                API_LATEST_URL,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+    }
+
+    ureq_res
+}
+
 pub fn check_latest_async() -> Receiver<UpdateResult> {
     let (tx, rx) = mpsc::channel();
     let cur = env!("CARGO_PKG_VERSION").to_string();
     thread::spawn(move || {
         let res = (|| -> Result<UpdateResult, String> {
-            let resp = ureq::get(API_LATEST_URL)
-                .set("User-Agent", "CTW-ZHRust")
-                .set("Accept", "application/vnd.github+json")
-                .call()
-                .map_err(|e| e.to_string())?;
-            let json: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+            let json = fetch_latest_json()?;
             let tag = json
                 .get("tag_name")
                 .and_then(|v| v.as_str())

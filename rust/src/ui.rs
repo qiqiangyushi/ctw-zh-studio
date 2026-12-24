@@ -21,7 +21,10 @@ use crate::tweaker::{
 use std::sync::mpsc::Receiver;
 use crate::i18n::{strings, Lang};
 use crate::updater::{apply_downloaded_update, build_exe_url, check_latest_async, download_exe_async, open_url, DownloadMsg, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
-use crate::{apply_palette, resolve_palette, save_config, AppConfig, Palette, ThemeMode};
+use crate::{
+    apply_palette, apply_windows_titlebar, resolve_palette, save_config, AppConfig, Palette,
+    ThemeMode,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -107,6 +110,7 @@ pub struct CtwApp {
     dl_progress: Option<(u64, u64)>,
     dl_ready_path: Option<PathBuf>,
     dl_error: Option<String>,
+    last_titlebar_dark: Option<bool>,
 }
 
 impl CtwApp {
@@ -119,7 +123,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.2.0（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.3.0（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -164,6 +168,7 @@ impl CtwApp {
             dl_progress: None,
             dl_ready_path: None,
             dl_error: None,
+            last_titlebar_dark: None,
         };
         app.rescan_games(false);
         app.refresh_saves();
@@ -456,7 +461,11 @@ impl CtwApp {
 }
 
 impl eframe::App for CtwApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.last_titlebar_dark != Some(self.pal.is_dark) {
+            apply_windows_titlebar(frame, self.pal.is_dark);
+            self.last_titlebar_dark = Some(self.pal.is_dark);
+        }
         self.poll_update();
         if self.dl_rx.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
         let tr = strings(self.cfg.lang);
@@ -483,7 +492,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.2.0").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.3.0").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(

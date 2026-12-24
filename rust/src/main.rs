@@ -309,12 +309,97 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
     });
 }
 
+#[cfg(windows)]
+pub fn apply_windows_titlebar(frame: &eframe::Frame, is_dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    if let Ok(handle) = frame.window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            let hwnd = win32.hwnd.get();
+            let dark_val: i32 = if is_dark { 1 } else { 0 };
+            // COLORREF is 0x00BBGGRR
+            let caption_color: u32 = if is_dark {
+                0x0025_2020 // matches Palette::dark().sidebar (#202025)
+            } else {
+                0x00F0_F7FF // matches Palette::light().bg (#FFF7F0)
+            };
+            let text_color: u32 = if is_dark {
+                0x00F0_F3F5 // matches Palette::dark().ink (#F5F3F0)
+            } else {
+                0x001E_2C3D // matches Palette::light().ink (#3D2C1E)
+            };
+            unsafe {
+                let hr = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark_val as *const i32 as *const c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+                if hr != 0 {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
+                        &dark_val as *const i32 as *const c_void,
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                }
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    &caption_color as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TEXT_COLOR,
+                    &text_color as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_windows_titlebar(_frame: &eframe::Frame, _is_dark: bool) {}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("CTW-ZHRust · v2.3.0")
+        .with_inner_size([1200.0, 760.0])
+        .with_min_inner_size([960.0, 620.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("CTW-ZHRust · v2.2.0")
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([960.0, 620.0]),
+        viewport,
         ..Default::default()
     };
 
