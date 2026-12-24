@@ -27,9 +27,11 @@ from core_catalog import (
     load_item_catalog,
 )
 from core_save import (
+    DwarfRecord,
     SaveFileInfo,
     SaveItemRecord,
     default_saves_root,
+    parse_save_dwarves,
     parse_save_inventory,
     restore_save_backup,
     save_inventory_changes,
@@ -70,7 +72,7 @@ from core_tweaker import (
     save_world_quick,
 )
 
-APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.2.0"
+APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.3.0"
 
 
 class ScrollableFrame(ttk.Frame):
@@ -180,6 +182,12 @@ class CTWStudioApp(tk.Tk):
         self.sav_qty_var = tk.StringVar(value="0")
         self._sav_img_refs: list = []
 
+        # Dwarf equipment viewer state
+        self.dwarves: List[DwarfRecord] = []
+        self.selected_dwarf_idx: int = 0
+        self.dwarf_info_var = tk.StringVar(value="请先选择存档")
+        self._dwarf_img_refs: list = []
+
         self._setup_style()
         self._build_top_bar()
         self._build_tabs()
@@ -244,6 +252,7 @@ class CTWStudioApp(tk.Tk):
         self._build_tab_multipliers()
         self._build_tab_world_rewards()
         self._build_tab_save_editor()
+        self._build_tab_dwarves()
 
     def _build_status_bar(self):
         bar = ttk.Frame(self, padding=(12, 4, 12, 8))
@@ -647,6 +656,46 @@ class CTWStudioApp(tk.Tk):
 
         # Initial load of saves list
         self.after(250, self._refresh_saves)
+
+    # ------------------------------------------------------------------
+    # Tab 7: Dwarf Equipment Paper-Doll Viewer (read-only, zero risk)
+    # ------------------------------------------------------------------
+
+    def _build_tab_dwarves(self):
+        tab = ttk.Frame(self.nb, padding=8)
+        self.nb.add(tab, text="  矮人装备面板  ")
+
+        top = ttk.Frame(tab)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(top, textvariable=self.dwarf_info_var, font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        ttk.Button(top, text="刷新当前存档矮人", command=self._reload_dwarves).pack(side="right")
+
+        main = ttk.Panedwindow(tab, orient="horizontal")
+        main.pack(fill="both", expand=True)
+
+        # Left: dwarf list switcher
+        left = ttk.LabelFrame(main, text="存档矮人列表（点击切换）", style="Section.TLabelframe", padding=6)
+        main.add(left, weight=2)
+        self.dwarf_listbox = tk.Listbox(left, activestyle="none", font=("Microsoft YaHei UI", 9), selectmode="single")
+        dsb = ttk.Scrollbar(left, orient="vertical", command=self.dwarf_listbox.yview)
+        self.dwarf_listbox.configure(yscrollcommand=dsb.set)
+        self.dwarf_listbox.pack(side="left", fill="both", expand=True)
+        dsb.pack(side="right", fill="y")
+        self.dwarf_listbox.bind("<<ListboxSelect>>", self._on_select_dwarf)
+
+        # Right: game-like paper-doll view
+        right = ttk.LabelFrame(main, text="矮人装备与状态（纯只读检视 · 零存档风险）", style="Section.TLabelframe", padding=10)
+        main.add(right, weight=5)
+        self.dwarf_panel = tk.Frame(right, bg="#262930", padx=14, pady=12)
+        self.dwarf_panel.pack(fill="both", expand=True)
+
+        note = ttk.Label(
+            tab,
+            text="说明：玩家可控制矮人仅 2 种（男 worker / 女 worker_female），职业差异来自学习的 14 种技能与穿戴装备；"
+                 "如需给矮人换神装，去「存档背包直改」给仓库加上装备，进游戏即可直接穿戴。",
+            foreground="#666666",
+        )
+        note.pack(anchor="w", pady=(6, 0))
 
     # ------------------------------------------------------------------
     # Logging & threading helpers
@@ -1195,6 +1244,7 @@ class CTWStudioApp(tk.Tk):
         self.sav_selected_id = None
         self.sav_pending_lbl.config(text="待保存: 0")
         self._filter_save_items(reset_page=True)
+        self._reload_dwarves()
 
     def _open_saves_dir(self):
         d = default_saves_root()
@@ -1359,6 +1409,125 @@ class CTWStudioApp(tk.Tk):
             messagebox.showinfo("已还原", "存档已恢复为初次修改前的原版！")
         else:
             messagebox.showinfo("无备份", "该存档尚未创建 .ctwzh_orig 备份。")
+
+    # ------------------------------------------------------------------
+    # Dwarf Equipment Viewer logic
+    # ------------------------------------------------------------------
+
+    def _reload_dwarves(self):
+        if not self.current_sav_path or not self.current_sav_path.is_file():
+            self.dwarves = []
+            self.dwarf_listbox.delete(0, "end")
+            self.dwarf_info_var.set("请先在「存档背包直改」页选择一个存档。")
+            self._render_dwarf_panel()
+            return
+        try:
+            self.dwarves = parse_save_dwarves(self.current_sav_path)
+        except Exception as exc:
+            self.dwarf_info_var.set(f"读取矮人失败：{exc}")
+            self.dwarves = []
+        self.dwarf_listbox.delete(0, "end")
+        male_cnt = sum(1 for d in self.dwarves if d.creature_type == "worker")
+        female_cnt = len(self.dwarves) - male_cnt
+        self.dwarf_info_var.set(
+            f"当前存档：{self.current_sav_path.name}  |  共 {len(self.dwarves)} 名矮人（男 {male_cnt} / 女 {female_cnt}）"
+        )
+        for d in self.dwarves:
+            sk_cn = "、".join(SKILL_LABELS.get(s, s) for s in d.skills) or "无专精"
+            self.dwarf_listbox.insert("end", f"#{d.index:02d} {d.gender_cn}  —  {sk_cn}")
+        if self.dwarves:
+            self.selected_dwarf_idx = min(self.selected_dwarf_idx, len(self.dwarves) - 1)
+            self.dwarf_listbox.selection_clear(0, "end")
+            self.dwarf_listbox.selection_set(self.selected_dwarf_idx)
+        self._render_dwarf_panel()
+
+    def _on_select_dwarf(self, _e=None):
+        sel = self.dwarf_listbox.curselection()
+        if not sel:
+            return
+        self.selected_dwarf_idx = sel[0]
+        self._render_dwarf_panel()
+
+    def _make_equip_slot(self, parent, title: str, item_id: str, width: int = 128):
+        box = tk.Frame(parent, bg="#343942", highlightbackground="#525a6a", highlightthickness=1, padx=6, pady=6, width=width, height=86)
+        box.pack_propagate(False)
+        tk.Label(box, text=title, bg="#343942", fg="#9ca3af", font=("Microsoft YaHei UI", 8)).pack()
+        if item_id:
+            it = self.catalog_map.get(item_id)
+            img = self.icon_cache_grid.get(it.icon_path) if it else None
+            if img is not None:
+                self._dwarf_img_refs.append(img)
+                tk.Label(box, image=img, bg="#343942").pack()
+            cn = it.cn_name if it else item_id
+            short = cn if len(cn) <= 7 else cn[:7] + "…"
+            tk.Label(box, text=short, bg="#343942", fg="#f9fafb", font=("Microsoft YaHei UI", 8, "bold")).pack()
+            tip = f"{title}：{cn} ({item_id})"
+            if it and it.desc:
+                tip += f"\n{it.desc}"
+            _ToolTip(box, tip)
+        else:
+            tk.Label(box, text="（空）", bg="#343942", fg="#6b7280", font=("Microsoft YaHei UI", 9)).pack(expand=True)
+        return box
+
+    def _render_dwarf_panel(self):
+        for w in self.dwarf_panel.winfo_children():
+            w.destroy()
+        self._dwarf_img_refs.clear()
+
+        if not self.dwarves:
+            tk.Label(
+                self.dwarf_panel, text="当前存档未检测到玩家矮人", bg="#262930", fg="#9ca3af", font=("Microsoft YaHei UI", 10)
+            ).pack(pady=60)
+            return
+
+        d = self.dwarves[self.selected_dwarf_idx]
+        sk_cn = "、".join(SKILL_LABELS.get(s, s) for s in d.skills) or "无专精"
+
+        # Paper-doll 3-column layout
+        top_grid = tk.Frame(self.dwarf_panel, bg="#262930")
+        top_grid.pack(pady=(6, 12))
+
+        left_col = tk.Frame(top_grid, bg="#262930")
+        left_col.grid(row=0, column=0, padx=14, sticky="n")
+        center_col = tk.Frame(top_grid, bg="#2e3440", highlightbackground="#60a5fa", highlightthickness=1, padx=22, pady=18)
+        center_col.grid(row=0, column=1, padx=14, sticky="ns")
+        right_col = tk.Frame(top_grid, bg="#262930")
+        right_col.grid(row=0, column=2, padx=14, sticky="n")
+
+        left_names = [(0, "头盔/帽子"), (1, "护甲/衣服"), (2, "靴子"), (3, "副手/饰品")]
+        right_names = [(4, "备用/衣饰"), (5, "背包/挂件"), (6, "采集工具"), (7, "主手/辅助")]
+
+        for idx, title in left_names:
+            self._make_equip_slot(left_col, title, d.slots_primary[idx]).pack(pady=4)
+        for idx, title in right_names:
+            self._make_equip_slot(right_col, title, d.slots_primary[idx]).pack(pady=4)
+
+        # Center dwarf card
+        symbol = "♂" if d.creature_type == "worker" else "♀"
+        color = "#60a5fa" if d.creature_type == "worker" else "#f472b6"
+        tk.Label(center_col, text=symbol, bg="#2e3440", fg=color, font=("Microsoft YaHei UI", 46, "bold")).pack(pady=(4, 2))
+        tk.Label(center_col, text=f"#{d.index:02d} {d.gender_cn}", bg="#2e3440", fg="#f9fafb", font=("Microsoft YaHei UI", 13, "bold")).pack()
+        tk.Label(center_col, text=f"({d.creature_type})", bg="#2e3440", fg="#9ca3af", font=("Microsoft YaHei UI", 8)).pack(pady=(0, 14))
+
+        tk.Label(center_col, text=f"生命值：{d.hp}", bg="#2e3440", fg="#86efac", font=("Microsoft YaHei UI", 10, "bold")).pack(pady=2)
+        hp_bar = tk.Canvas(center_col, width=150, height=10, bg="#1f2937", highlightthickness=0)
+        hp_bar.create_rectangle(0, 0, min(150, int(150 * min(1.0, d.hp / 10.0))), 10, fill="#22c55e", width=0)
+        hp_bar.pack(pady=(0, 10))
+
+        tk.Label(center_col, text=f"饱食度：{d.satiety}", bg="#2e3440", fg="#fde047", font=("Microsoft YaHei UI", 10, "bold")).pack(pady=2)
+        sat_bar = tk.Canvas(center_col, width=150, height=10, bg="#1f2937", highlightthickness=0)
+        sat_bar.create_rectangle(0, 0, min(150, int(150 * min(1.0, d.satiety / 10.0))), 10, fill="#eab308", width=0)
+        sat_bar.pack(pady=(0, 14))
+
+        tk.Label(center_col, text="已学技能", bg="#2e3440", fg="#9ca3af", font=("Microsoft YaHei UI", 8)).pack()
+        tk.Label(center_col, text=sk_cn, bg="#2e3440", fg="#f3f4f6", font=("Microsoft YaHei UI", 10, "bold"), wraplength=150).pack(pady=(2, 4))
+
+        # Bottom strip: secondary weapon/extra slots (8..15)
+        tk.Label(self.dwarf_panel, text="备用武器 / 额外装备栏（槽位 8~15）", bg="#262930", fg="#9ca3af", font=("Microsoft YaHei UI", 9, "bold")).pack(pady=(6, 4))
+        sec_row = tk.Frame(self.dwarf_panel, bg="#262930")
+        sec_row.pack()
+        for i, item_id in enumerate(d.slots_secondary, start=8):
+            self._make_equip_slot(sec_row, f"槽位 {i}", item_id, width=96).pack(side="left", padx=3)
 
 
 def main():

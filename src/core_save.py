@@ -59,6 +59,96 @@ class SaveItemRecord:
     orig_flags: bytes
 
 
+@dataclass
+class DwarfRecord:
+    index: int
+    creature_type: str   # worker | worker_female
+    gender_cn: str       # 男矮人 | 女矮人
+    offset: int
+    slots_primary: List[str]    # 8 main equipment slots (0..7)
+    slots_secondary: List[str]  # 8 extra/weapon slots (8..15)
+    hp: float
+    satiety: float
+    skills: List[str]
+
+
+def _read_len_str(data: bytes, off: int) -> Tuple[Optional[str], int]:
+    if off + 4 > len(data):
+        return None, off
+    slen = struct.unpack_from("<I", data, off)[0]
+    if slen < 1 or slen > 80 or off + 4 + slen > len(data):
+        return None, off
+    raw = data[off + 4 : off + 4 + slen]
+    if not raw.endswith(b"\x00"):
+        return None, off
+    try:
+        return raw[:-1].decode("ascii"), off + 4 + slen
+    except UnicodeDecodeError:
+        return None, off
+
+
+def parse_save_dwarves(sav_path: Path) -> List[DwarfRecord]:
+    """Read-only parser for all player-controlled dwarves (worker / worker_female) in a .sav file."""
+    data = sav_path.read_bytes()
+    known_skills = (
+        "logger", "miner", "fisher", "swordsman", "archer", "cook",
+        "smith", "carpenter", "mage", "miller", "hunter", "climber",
+        "swimmer", "stonecutter",
+    )
+    found: List[DwarfRecord] = []
+    for tag, gender_cn in ((b"worker", "男矮人"), (b"worker_female", "女矮人")):
+        needle = struct.pack("<I", len(tag) + 1) + tag + b"\x00"
+        pos = 0
+        while True:
+            idx = data.find(needle, pos)
+            if idx == -1:
+                break
+            s, p = _read_len_str(data, idx)
+            if s and p + 24 <= len(data) and struct.unpack_from("<I", data, p + 20)[0] == 8:
+                cur = p + 24
+                all_slots: List[str] = []
+                ok = True
+                for _ in range(16):
+                    item, ncur = _read_len_str(data, cur)
+                    if item is None:
+                        ok = False
+                        break
+                    all_slots.append(item)
+                    cur = ncur
+                if ok:
+                    win = data[cur : cur + 1500]
+                    skills: List[str] = []
+                    hp, sat = 10.0, 10.0
+                    for sk in known_skills:
+                        sn = struct.pack("<I", len(sk) + 1) + sk.encode("ascii") + b"\x00"
+                        si = win.find(sn)
+                        if si != -1:
+                            skills.append(sk)
+                            if si >= 8:
+                                h_cand, s_cand = struct.unpack_from("<ff", win, si - 8)
+                                if 0.0 < h_cand <= 10000.0 and 0.0 <= s_cand <= 10000.0:
+                                    hp, sat = h_cand, s_cand
+                    found.append(
+                        DwarfRecord(
+                            index=0,
+                            creature_type=s,
+                            gender_cn=gender_cn,
+                            offset=idx,
+                            slots_primary=all_slots[:8],
+                            slots_secondary=all_slots[8:],
+                            hp=round(hp, 1),
+                            satiety=round(sat, 1),
+                            skills=skills,
+                        )
+                    )
+            pos = idx + 1
+
+    found.sort(key=lambda d: d.offset)
+    for i, d in enumerate(found, 1):
+        d.index = i
+    return found
+
+
 def default_saves_root() -> Path:
     appdata = os.environ.get("APPDATA", "")
     if appdata:
