@@ -1382,8 +1382,8 @@ impl CtwApp {
                                         let exp_str = &self.levels[i].1;
                                         let diff_str = if i > 0 {
                                             match (val_opt, parsed[i - 1]) {
-                                                (Some(cur), Some(prev)) if cur > prev => format!(" (+{})", cur - prev),
-                                                (Some(cur), Some(prev)) => format!(" (异常: {}≤{})", cur, prev),
+                                                (Some(cur), Some(prev)) if *cur > prev => format!(" (+{})", *cur - prev),
+                                                (Some(cur), Some(prev)) => format!(" (异常: {}≤{})", *cur, prev),
                                                 _ => String::new(),
                                             }
                                         } else {
