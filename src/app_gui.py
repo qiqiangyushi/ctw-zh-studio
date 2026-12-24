@@ -53,7 +53,7 @@ from core_tweaker import (
     save_world_quick,
 )
 
-APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.0.0"
+APP_TITLE = "《打造世界》中文注释与可视化修改器 v1.0.1"
 
 
 class ScrollableFrame(ttk.Frame):
@@ -455,7 +455,7 @@ class CTWStudioApp(tk.Tk):
             return
         inst = inspect_install(Path(d), "手动")
         if inst is None:
-            messagebox.showwarning("无效目录", "所选目录中没有找到 CraftWorld.exe、data/ 或 main.pak。")
+            messagebox.showwarning("无效目录", "所选目录不是有效的《打造世界》目录（必须同时包含 CraftWorld.exe 以及有效的 data/ 核心XML或 main.pak）。")
             return
         self.installs.insert(0, inst)
         self.install_combo["values"] = [i.display_text() for i in self.installs]

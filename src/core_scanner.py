@@ -51,6 +51,15 @@ class GameInstall:
         return f"[{self.source}] {self.path}  ({self.mode_label} | {self.backup_label} | exe:{mb})"
 
 
+def _is_ctw_data_dir(data_dir: Path) -> bool:
+    """Confirm data/ truly belongs to Craft The World (not a generic app's data/)."""
+    if not data_dir.is_dir():
+        return False
+    markers = ("blocks.xml", "creatures.xml", "exp.xml", "recipes.xml", "char_levels.txt")
+    hits = sum(1 for m in markers if (data_dir / m).is_file())
+    return hits >= 2
+
+
 def inspect_install(path: Path, source: str = "手动") -> Optional[GameInstall]:
     p = path.resolve()
     if not p.is_dir():
@@ -58,16 +67,19 @@ def inspect_install(path: Path, source: str = "手动") -> Optional[GameInstall]
     exe = p / "CraftWorld.exe"
     data_dir = p / "data"
     main_pak = p / "main.pak"
-    if not exe.exists() and not data_dir.is_dir() and not main_pak.is_file():
+    valid_data = _is_ctw_data_dir(data_dir)
+    valid_pak = main_pak.is_file()
+    # Require CraftWorld.exe PLUS either real CTW data/ markers or main.pak
+    if not exe.is_file() or (not valid_data and not valid_pak):
         return None
     return GameInstall(
         path=p,
         source=source,
-        has_data_dir=data_dir.is_dir(),
-        has_main_pak=main_pak.is_file(),
+        has_data_dir=valid_data,
+        has_main_pak=valid_pak,
         has_backup=(p / "data_backup_orig").is_dir(),
         has_extras_backup=(p / "extras_backup_orig").is_dir(),
-        exe_size=exe.stat().st_size if exe.is_file() else 0,
+        exe_size=exe.stat().st_size,
     )
 
 
@@ -157,34 +169,38 @@ def scan_game_installs(deep_scan: bool = False) -> List[GameInstall]:
         try_add(lib / "steamapps" / "common" / "CraftTheWorld", "Steam")
         try_add(lib / "steamapps" / "common" / "Craft The World", "Steam")
 
-    # 2. Common standalone folders (depth <= 2)
+    # 2. Common standalone folders + optional bounded deep scan (depth <= 4)
+    skip_names = {
+        "windows", "programdata", "$recycle.bin", "system volume information",
+        "recovery", "perflogs", "node_modules", ".git", ".vscode", ".idea",
+        "appdata", "winsxs", "drivers", "packages", "caches", "cache",
+    }
     common_names = ("CraftTheWorld", "Craft The World")
     for d in _fixed_drives():
         for name in common_names:
             try_add(d / name, "本地")
             try_add(d / "Games" / name, "本地")
-        # Scan up to 2 shallow levels for folders containing CraftWorld.exe
         if deep_scan:
-            try:
-                for p1 in d.iterdir():
-                    if not p1.is_dir() or p1.name.startswith(("$", "Windows", "ProgramData")):
+            stack: List[tuple[Path, int]] = [(d, 0)]
+            while stack:
+                cur, depth = stack.pop()
+                if depth > 4:
+                    continue
+                try:
+                    entries = list(cur.iterdir())
+                except OSError:
+                    continue
+                for entry in entries:
+                    if not entry.is_dir():
                         continue
-                    try_add(p1, "扫描")
-                    try:
-                        for p2 in p1.iterdir():
-                            if p2.is_dir():
-                                try_add(p2, "扫描")
-                                if p2.name.lower().startswith(("en", "ctw", "craft")):
-                                    try:
-                                        for p3 in p2.iterdir():
-                                            if p3.is_dir():
-                                                try_add(p3, "扫描")
-                                    except OSError:
-                                        pass
-                    except OSError:
-                        pass
-            except OSError:
-                pass
+                    el = entry.name.lower()
+                    if el.startswith("$") or el in skip_names:
+                        continue
+                    if el in ("crafttheworld", "craft the world") or (entry / "CraftWorld.exe").is_file():
+                        try_add(entry, "扫描")
+                        continue
+                    if depth < 4:
+                        stack.append((entry, depth + 1))
 
     return found
 
