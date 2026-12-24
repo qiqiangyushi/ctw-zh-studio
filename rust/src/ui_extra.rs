@@ -128,7 +128,7 @@ impl CtwApp {
             prefix.to_string()
         };
 
-        // ---- 2) Tree Tabs + Level Gate Filter + Search ----
+        // ---- 2) Tree Tabs + View Toggle + Level Gate Filter + Search ----
         let sel = self.tech_tree_idx.min(self.tech_trees.len() - 1);
         let tab_meta: Vec<(usize, String, String, usize)> = self
             .tech_trees
@@ -145,12 +145,21 @@ impl CtwApp {
                     let resp = ui.add(self.pill_btn(&format!("{label} ({count})"), sel == *i));
                     if resp.clicked() {
                         self.tech_tree_idx = *i;
+                        self.tech_selected_node = None;
                     }
                     resp.on_hover_text(raw_name);
                 }
             });
             ui.add_space(5.0);
             ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("视图:").size(12.0).color(self.pal.muted));
+                if ui.add(self.pill_btn("树状连线图", self.tech_tree_view_mode == 0)).clicked() {
+                    self.tech_tree_view_mode = 0;
+                }
+                if ui.add(self.pill_btn("列表视图", self.tech_tree_view_mode == 1)).clicked() {
+                    self.tech_tree_view_mode = 1;
+                }
+                ui.add_space(10.0);
                 ui.label(egui::RichText::new("等级门控:").size(12.0).color(self.pal.muted));
                 for (idx, lbl) in [
                     (0usize, "全部"),
@@ -163,73 +172,421 @@ impl CtwApp {
                         self.tech_lv_filter = idx;
                     }
                 }
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 ui.label(egui::RichText::new("搜索:").size(12.0));
-                ui.add(egui::TextEdit::singleline(&mut self.tech_search).desired_width(180.0));
+                ui.add(egui::TextEdit::singleline(&mut self.tech_search).desired_width(150.0));
                 if ui.add(self.pill_btn("清空", false)).clicked() {
                     self.tech_search.clear();
                     self.tech_lv_filter = 0;
+                    self.tech_selected_node = None;
                 }
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
-        // ---- 3) Spacious Visual Node Cards with Real Item Icons ----
         let q = self.tech_search.trim().to_lowercase();
+        let has_filter = !q.is_empty() || self.tech_lv_filter != 0;
         let cur_fname = self.tech_trees[sel].file_name.clone();
-        let mut nodes_filtered: Vec<(String, Option<u32>, Vec<String>)> = self.tech_trees[sel]
-            .nodes
-            .iter()
-            .filter(|n| {
-                match self.tech_lv_filter {
-                    1 => n.level_gate.is_none(),
-                    2 => n.level_gate.map(|l| (2..=5).contains(&l)).unwrap_or(false),
-                    3 => n.level_gate.map(|l| (6..=10).contains(&l)).unwrap_or(false),
-                    4 => n.level_gate.map(|l| l >= 11).unwrap_or(false),
-                    _ => true,
-                }
-            })
-            .filter(|n| {
-                if q.is_empty() {
-                    return true;
-                }
-                if n.id.to_lowercase().contains(&q) {
-                    return true;
-                }
-                n.items.iter().any(|id| {
+        let cur_rows = self.tech_trees[sel].rows.max(1);
+        let cur_cols = self.tech_trees[sel].cols.max(4);
+        let all_nodes = self.tech_trees[sel].nodes.clone();
+
+        let node_matches = |n: &crate::extras::TechNode| -> bool {
+            let lv_ok = match self.tech_lv_filter {
+                1 => n.level_gate.is_none(),
+                2 => n.level_gate.map(|l| (2..=5).contains(&l)).unwrap_or(false),
+                3 => n.level_gate.map(|l| (6..=10).contains(&l)).unwrap_or(false),
+                4 => n.level_gate.map(|l| l >= 11).unwrap_or(false),
+                _ => true,
+            };
+            if !lv_ok {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            n.id.to_lowercase().contains(&q)
+                || n.display_name.to_lowercase().contains(&q)
+                || n.items.iter().any(|id| {
                     id.to_lowercase().contains(&q)
                         || self.item_cn(id).to_lowercase().contains(&q)
                 })
-            })
-            .map(|n| (n.id.clone(), n.level_gate, n.items.clone()))
-            .collect();
-        nodes_filtered.sort_by_key(|(_, lv, _)| lv.unwrap_or(0));
+        };
 
-        ui.label(
-            egui::RichText::new(format!(
-                "当前文件：data/{cur_fname} · 显示 {} / {} 个节点",
-                nodes_filtered.len(),
-                self.tech_trees[sel].nodes.len()
-            ))
-            .size(11.5)
-            .color(self.pal.muted),
-        );
+        let matched_flags: Vec<bool> = all_nodes.iter().map(|n| node_matches(n)).collect();
+        let matched_count = matched_flags.iter().filter(|&&b| b).count();
+        let sel_id_opt = self.tech_selected_node.clone();
+        let pal = self.pal;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "data/{cur_fname} · {cur_rows}行×{cur_cols}列 · 匹配 {matched_count}/{} 节点",
+                    all_nodes.len()
+                ))
+                .size(11.5)
+                .color(self.pal.muted),
+            );
+            ui.label(
+                egui::RichText::new("（提示：点击任意节点查看全部配方详情；金色箭头完全按游戏 CSV 的 < / > / ! 连接规则绘制）")
+                    .size(11.0)
+                    .color(self.pal.muted),
+            );
+        });
         ui.add_space(4.0);
 
-        egui::ScrollArea::vertical()
-            .id_salt("tech_page_nodes_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if nodes_filtered.is_empty() {
-                    self.card_frame().show(ui, |ui| {
-                        ui.label(egui::RichText::new("没有匹配的科技节点，请尝试清空搜索或切换等级门控。").color(self.pal.muted));
-                    });
-                    return;
+        // Selected node detail bar reserve when a node is picked in tree graph mode
+        let show_detail = self.tech_tree_view_mode == 0 && self.tech_selected_node.is_some();
+        let detail_reserve = if show_detail { 126.0 } else { 0.0 };
+
+        if self.tech_tree_view_mode == 0 {
+            // ================= CONNECTED TREE GRAPH (Game-authentic 4-col × N-row!) =================
+            let mut pos_map: std::collections::HashMap<(usize, usize), usize> =
+                std::collections::HashMap::new();
+            for (i, n) in all_nodes.iter().enumerate() {
+                pos_map.insert((n.row, n.col), i);
+            }
+
+            let scroll_h = (ui.available_height() - detail_reserve - 6.0).max(200.0);
+            let arrow_bright = egui::Color32::from_rgb(0xFB, 0xBF, 0x24);
+            let arrow_normal = if self.pal.is_dark {
+                egui::Color32::from_rgb(0xB4, 0x82, 0x35)
+            } else {
+                egui::Color32::from_rgb(0xD9, 0x77, 0x06)
+            };
+            let arrow_dim = if self.pal.is_dark {
+                egui::Color32::from_rgb(0x45, 0x45, 0x52)
+            } else {
+                egui::Color32::from_rgb(0xD6, 0xCC, 0xC2)
+            };
+            let hdr_bg_active = egui::Color32::from_rgb(0xC2, 0x6D, 0x1F);
+            let hdr_bg_normal = if self.pal.is_dark {
+                egui::Color32::from_rgb(0x8B, 0x5A, 0x2B)
+            } else {
+                egui::Color32::from_rgb(0xE6, 0x9F, 0x38)
+            };
+            let hdr_bg_dim = if self.pal.is_dark {
+                egui::Color32::from_rgb(0x36, 0x36, 0x3F)
+            } else {
+                egui::Color32::from_rgb(0xDF, 0xD5, 0xCA)
+            };
+
+            let mut clicked_node: Option<String> = None;
+
+            egui::ScrollArea::both()
+                .id_salt("tech_graph_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let avail_w = ui.available_width().max(860.0);
+                    let gap_x = 34.0_f32;
+                    let gap_y = 30.0_f32;
+                    let pad = 14.0_f32;
+                    let node_w = (((avail_w - pad * 2.0 - gap_x * (cur_cols.saturating_sub(1) as f32))
+                        / (cur_cols as f32))
+                        .clamp(196.0, 260.0));
+                    let node_h = 98.0_f32;
+                    let canvas_w = pad * 2.0 + node_w * cur_cols as f32 + gap_x * (cur_cols.saturating_sub(1) as f32);
+                    let canvas_h = pad * 2.0 + node_h * cur_rows as f32 + gap_y * (cur_rows.saturating_sub(1) as f32);
+
+                    let (canvas_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(canvas_w, canvas_h),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(canvas_rect);
+                    let origin = canvas_rect.min;
+
+                    // Subtle blueprint background
+                    painter.rect_filled(canvas_rect, egui::Rounding::same(10.0), sub_bg);
+                    painter.rect_stroke(canvas_rect, egui::Rounding::same(10.0), egui::Stroke::new(1.0_f32, self.pal.border));
+
+                    let node_rect_at = |r: usize, c: usize| -> egui::Rect {
+                        let x = origin.x + pad + c as f32 * (node_w + gap_x);
+                        let y = origin.y + pad + r as f32 * (node_h + gap_y);
+                        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(node_w, node_h))
+                    };
+
+                    // Helper to paint an arrow with a crisp filled triangle head
+                    let draw_arrow = |p0: egui::Pos2, p1: egui::Pos2, col: egui::Color32, thick: f32| {
+                        let dir = (p1 - p0).normalized();
+                        let head_len = 9.0_f32;
+                        let head_w = 5.5_f32;
+                        let shaft_end = p1 - dir * (head_len * 0.65);
+                        painter.line_segment([p0, shaft_end], egui::Stroke::new(thick, col));
+                        let perp = egui::vec2(-dir.y, dir.x);
+                        let tri = vec![
+                            p1,
+                            p1 - dir * head_len + perp * head_w,
+                            p1 - dir * head_len - perp * head_w,
+                        ];
+                        painter.add(egui::Shape::convex_polygon(tri, col, egui::Stroke::NONE));
+                    };
+
+                    let sel_id = sel_id_opt.as_deref();
+
+                    // 1) Draw ALL connecting arrows behind cards!
+                    for n in &all_nodes {
+                        let to_rect = node_rect_at(n.row, n.col);
+                        let n_sel = sel_id == Some(n.id.as_str());
+
+                        // Vertical arrow down from (row-1, col) -> (row, col)
+                        if n.row > 0 && n.link_up {
+                            if let Some(&pi) = pos_map.get(&(n.row - 1, n.col)) {
+                                let parent = &all_nodes[pi];
+                                let from_rect = node_rect_at(parent.row, parent.col);
+                                let hot = n_sel || sel_id == Some(parent.id.as_str());
+                                let col = if sel_id.is_some() {
+                                    if hot { arrow_bright } else { arrow_dim }
+                                } else {
+                                    arrow_normal
+                                };
+                                let p0 = egui::pos2(from_rect.center().x, from_rect.bottom() + 1.0);
+                                let p1 = egui::pos2(to_rect.center().x, to_rect.top() - 1.0);
+                                draw_arrow(p0, p1, col, if hot { 3.2 } else { 2.2 });
+                            }
+                        }
+
+                        // Horizontal arrow LEFT: from (row, col) -> (row, col-1)
+                        if n.link_left && n.col > 0 {
+                            if let Some(&li) = pos_map.get(&(n.row, n.col - 1)) {
+                                let left_n = &all_nodes[li];
+                                let target_rect = node_rect_at(left_n.row, left_n.col);
+                                let hot = n_sel || sel_id == Some(left_n.id.as_str());
+                                let col = if sel_id.is_some() {
+                                    if hot { arrow_bright } else { arrow_dim }
+                                } else {
+                                    arrow_normal
+                                };
+                                let p0 = egui::pos2(to_rect.left() - 1.0, to_rect.center().y);
+                                let p1 = egui::pos2(target_rect.right() + 1.0, target_rect.center().y);
+                                draw_arrow(p0, p1, col, if hot { 3.2 } else { 2.2 });
+                            }
+                        }
+
+                        // Horizontal arrow RIGHT: from (row, col) -> (row, col+1)
+                        if n.link_right {
+                            if let Some(&ri) = pos_map.get(&(n.row, n.col + 1)) {
+                                let right_n = &all_nodes[ri];
+                                let target_rect = node_rect_at(right_n.row, right_n.col);
+                                let hot = n_sel || sel_id == Some(right_n.id.as_str());
+                                let col = if sel_id.is_some() {
+                                    if hot { arrow_bright } else { arrow_dim }
+                                } else {
+                                    arrow_normal
+                                };
+                                let p0 = egui::pos2(to_rect.right() + 1.0, to_rect.center().y);
+                                let p1 = egui::pos2(target_rect.left() - 1.0, target_rect.center().y);
+                                draw_arrow(p0, p1, col, if hot { 3.2 } else { 2.2 });
+                            }
+                        }
+                    }
+
+                    // 2) Draw ALL node cards at exact (row, col)
+                    let clip_rect = ui.clip_rect();
+                    for (idx, n) in all_nodes.iter().enumerate() {
+                        let rect = node_rect_at(n.row, n.col);
+                        let is_match = matched_flags[idx];
+                        let is_sel = sel_id == Some(n.id.as_str());
+                        let dimmed = (has_filter && !is_match) && !is_sel;
+
+                        let card_fill = if is_sel {
+                            pal.amber_soft
+                        } else if pal.is_dark {
+                            egui::Color32::from_rgb(0x28, 0x28, 0x30)
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let border_col = if is_sel {
+                            pal.amber
+                        } else if has_filter && is_match {
+                            egui::Color32::from_rgb(0xF5, 0x9E, 0x0B)
+                        } else if dimmed {
+                            egui::Color32::from_rgba_unmultiplied(
+                                pal.border.r(),
+                                pal.border.g(),
+                                pal.border.b(),
+                                110,
+                            )
+                        } else {
+                            pal.border
+                        };
+                        let hdr_bg = if is_sel || (has_filter && is_match) {
+                            hdr_bg_active
+                        } else if dimmed {
+                            hdr_bg_dim
+                        } else {
+                            hdr_bg_normal
+                        };
+
+                        // Card body
+                        painter.rect_filled(rect, egui::Rounding::same(8.0), card_fill);
+                        // Amber header strip (game-authentic!)
+                        let hdr_h = 26.0_f32;
+                        let hdr_rect = egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(rect.right(), rect.top() + hdr_h),
+                        );
+                        painter.rect_filled(
+                            hdr_rect,
+                            egui::Rounding {
+                                nw: 8.0,
+                                ne: 8.0,
+                                sw: 0.0,
+                                se: 0.0,
+                            },
+                            hdr_bg,
+                        );
+                        painter.rect_stroke(
+                            rect,
+                            egui::Rounding::same(8.0),
+                            egui::Stroke::new(if is_sel { 2.2 } else { 1.0 }, border_col),
+                        );
+
+                        // Header text (localized Chinese name + optional LV badge)
+                        let title_col = if dimmed {
+                            self.pal.muted
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let max_title_chars = if n.level_gate.is_some() { 8 } else { 11 };
+                        let title_short: String = if n.display_name.chars().count() > max_title_chars {
+                            format!("{}…", n.display_name.chars().take(max_title_chars - 1).collect::<String>())
+                        } else {
+                            n.display_name.clone()
+                        };
+                        painter.text(
+                            egui::pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &title_short,
+                            egui::FontId::proportional(12.0),
+                            title_col,
+                        );
+                        if let Some(lv) = n.level_gate {
+                            let badge_rect = egui::Rect::from_min_max(
+                                egui::pos2(hdr_rect.right() - 40.0, hdr_rect.top() + 4.0),
+                                egui::pos2(hdr_rect.right() - 5.0, hdr_rect.bottom() - 4.0),
+                            );
+                            painter.rect_filled(
+                                badge_rect,
+                                egui::Rounding::same(5.0),
+                                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+                            );
+                            painter.text(
+                                badge_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("L{lv}"),
+                                egui::FontId::proportional(10.5),
+                                egui::Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                            );
+                        }
+
+                        // Real item icons inside card body (only decode textures when visible!)
+                        let visible = rect.intersects(clip_rect.expand(120.0));
+                        let icon_sz = 26.0_f32;
+                        let ic_gap = 4.0_f32;
+                        let body_left = rect.left() + 7.0;
+                        let body_top = hdr_rect.bottom() + 6.0;
+                        let per_row = (((node_w - 14.0) / (icon_sz + ic_gap)).floor() as usize).max(4);
+                        let max_icons = per_row * 2;
+                        let show_cnt = n.items.len().min(max_icons);
+
+                        if visible {
+                            for (k, item_id) in n.items.iter().take(show_cnt).enumerate() {
+                                let rr = k / per_row;
+                                let cc = k % per_row;
+                                let ix = body_left + cc as f32 * (icon_sz + ic_gap);
+                                let iy = body_top + rr as f32 * (icon_sz + ic_gap);
+                                let ir = egui::Rect::from_min_size(
+                                    egui::pos2(ix, iy),
+                                    egui::vec2(icon_sz, icon_sz),
+                                );
+                                // Subtle slot behind icon
+                                painter.rect_filled(
+                                    ir.expand(1.0),
+                                    egui::Rounding::same(4.0),
+                                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, if self.pal.is_dark { 55 } else { 18 }),
+                                );
+                                if let Some(tid) = self.get_icon(ctx, item_id) {
+                                    let tint = if dimmed {
+                                        egui::Color32::from_white_alpha(105)
+                                    } else {
+                                        egui::Color32::WHITE
+                                    };
+                                    painter.image(
+                                        tid,
+                                        ir,
+                                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                        tint,
+                                    );
+                                }
+                            }
+                            if n.items.len() > max_icons {
+                                painter.text(
+                                    egui::pos2(rect.right() - 7.0, rect.bottom() - 9.0),
+                                    egui::Align2::RIGHT_CENTER,
+                                    format!("+{}", n.items.len() - max_icons),
+                                    egui::FontId::proportional(10.0),
+                                    self.pal.muted,
+                                );
+                            }
+                        }
+
+                        // Click & hover interaction
+                        let resp = ui.interact(
+                            rect,
+                            ui.make_persistent_id(("tech_node_rect", &cur_fname, &n.id)),
+                            egui::Sense::click(),
+                        );
+                        if resp.clicked() {
+                            clicked_node = Some(n.id.clone());
+                        }
+                        if resp.hovered() {
+                            let preview_names: Vec<String> = n
+                                .items
+                                .iter()
+                                .take(8)
+                                .map(|id| self.item_cn(id).to_string())
+                                .collect();
+                            let more = if n.items.len() > 8 {
+                                format!(" 等 {} 项", n.items.len())
+                            } else {
+                                String::new()
+                            };
+                            let lv_txt = n
+                                .level_gate
+                                .map(|l| format!("等级门控: LV {l}"))
+                                .unwrap_or_else(|| "无等级门控".to_string());
+                            let links = format!(
+                                "上:{} 左:{} 右:{}",
+                                if n.link_up { "连" } else { "断(!)" },
+                                if n.link_left { "←" } else { "-" },
+                                if n.link_right { "→" } else { "-" }
+                            );
+                            resp.on_hover_text(format!(
+                                "{} ({})\n第 {} 行 · 第 {} 列 | {lv_txt}\n连接: {links}\n配方: {}{more}",
+                                n.display_name,
+                                n.id,
+                                n.row + 1,
+                                n.col + 1,
+                                preview_names.join("、")
+                            ));
+                        }
+                    }
+                });
+
+            if let Some(nid) = clicked_node {
+                if self.tech_selected_node.as_deref() == Some(nid.as_str()) {
+                    self.tech_selected_node = None;
+                } else {
+                    self.tech_selected_node = Some(nid);
                 }
-                for (nid, lv_opt, items) in &nodes_filtered {
-                    // Snapshot icon textures and localized names for this node
-                    let chip_data: Vec<(String, String, Option<egui::TextureId>)> = items
+            }
+
+            // Bottom detail drawer for the selected node (shows ALL recipes with 32×32 icons!)
+            if let Some(sel_id) = self.tech_selected_node.clone() {
+                if let Some(node) = all_nodes.iter().find(|n| n.id == sel_id) {
+                    let chip_data: Vec<(String, String, Option<egui::TextureId>)> = node
+                        .items
                         .iter()
                         .map(|id| {
                             let cn = self.item_cn(id).to_string();
@@ -237,70 +594,150 @@ impl CtwApp {
                             (id.clone(), cn, tid)
                         })
                         .collect();
-
+                    ui.add_space(6.0);
                     self.card_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                if let Some(lv) = lv_opt {
+                                if let Some(lv) = node.level_gate {
                                     egui::Frame::none()
                                         .fill(self.pal.amber_soft)
                                         .rounding(egui::Rounding::same(6.0))
-                                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!("LV {lv}"))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(self.pal.amber_text),
-                                            );
-                                        });
-                                } else {
-                                    egui::Frame::none()
-                                        .fill(self.pal.pill_bg)
-                                        .rounding(egui::Rounding::same(6.0))
-                                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new("基础/无门控")
-                                                    .size(11.0)
-                                                    .color(self.pal.muted),
-                                            );
+                                            ui.label(egui::RichText::new(format!("LV {lv}")).size(11.0).strong().color(self.pal.amber_text));
                                         });
                                 }
-                                ui.label(egui::RichText::new(nid).strong().size(13.5));
+                                ui.label(egui::RichText::new(format!("{}  ({})", node.display_name, node.id)).strong().size(13.5));
                                 ui.label(
-                                    egui::RichText::new(format!("({} 项配方)", items.len()))
+                                    egui::RichText::new(format!("· 第{}行第{}列 · 共 {} 项配方", node.row + 1, node.col + 1, node.items.len()))
                                         .size(11.5)
                                         .color(self.pal.muted),
                                 );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(self.pill_btn("关闭详情", false)).clicked() {
+                                        self.tech_selected_node = None;
+                                    }
+                                });
                             });
-                            ui.add_space(5.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                                for (item_id, cn, tid) in &chip_data {
-                                    let fr = egui::Frame::none()
-                                        .fill(sub_bg)
-                                        .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
-                                        .rounding(egui::Rounding::same(7.0))
-                                        .inner_margin(egui::Margin::symmetric(6.0, 3.0))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                if let Some(t) = tid {
-                                                    ui.add(egui::Image::new((*t, egui::vec2(26.0, 26.0))));
-                                                }
-                                                ui.label(egui::RichText::new(cn).size(12.0));
-                                            });
-                                        });
-                                    fr.response.on_hover_text(format!("{cn}\nID: {item_id}"));
-                                }
-                            });
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("tech_detail_chips")
+                                .max_height(72.0)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                        for (item_id, cn, tid) in &chip_data {
+                                            let fr = egui::Frame::none()
+                                                .fill(sub_bg)
+                                                .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
+                                                .rounding(egui::Rounding::same(6.0))
+                                                .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if let Some(t) = tid {
+                                                            ui.add(egui::Image::new((*t, egui::vec2(26.0, 26.0))));
+                                                        }
+                                                        ui.label(egui::RichText::new(cn).size(11.5));
+                                                    });
+                                                });
+                                            fr.response.on_hover_text(format!("{cn}\nID: {item_id}"));
+                                        }
+                                    });
+                                });
                         });
                     });
-                    ui.add_space(6.0);
                 }
-            });
+            }
+        } else {
+            // ================= LIST VIEW =================
+            let mut nodes_filtered: Vec<crate::extras::TechNode> = all_nodes
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| matched_flags[*i])
+                .map(|(_, n)| n)
+                .collect();
+            nodes_filtered.sort_by_key(|n| (n.level_gate.unwrap_or(0), n.row, n.col));
+
+            egui::ScrollArea::vertical()
+                .id_salt("tech_page_nodes_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if nodes_filtered.is_empty() {
+                        self.card_frame().show(ui, |ui| {
+                            ui.label(egui::RichText::new("没有匹配的科技节点，请尝试清空搜索或切换等级门控。").color(self.pal.muted));
+                        });
+                        return;
+                    }
+                    for n in &nodes_filtered {
+                        let chip_data: Vec<(String, String, Option<egui::TextureId>)> = n
+                            .items
+                            .iter()
+                            .map(|id| {
+                                let cn = self.item_cn(id).to_string();
+                                let tid = self.get_icon(ctx, id);
+                                (id.clone(), cn, tid)
+                            })
+                            .collect();
+
+                        self.card_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    if let Some(lv) = n.level_gate {
+                                        egui::Frame::none()
+                                            .fill(self.pal.amber_soft)
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("LV {lv}"))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(self.pal.amber_text),
+                                                );
+                                            });
+                                    } else {
+                                        egui::Frame::none()
+                                            .fill(self.pal.pill_bg)
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                                            .show(ui, |ui| {
+                                                ui.label(egui::RichText::new("无门控").size(11.0).color(self.pal.muted));
+                                            });
+                                    }
+                                    ui.label(egui::RichText::new(&n.display_name).strong().size(13.5));
+                                    ui.label(egui::RichText::new(format!("({})", n.id)).size(11.5).color(self.pal.muted));
+                                    ui.label(egui::RichText::new(format!("· {} 项配方", n.items.len())).size(11.5).color(self.pal.muted));
+                                });
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                                    for (item_id, cn, tid) in &chip_data {
+                                        let fr = egui::Frame::none()
+                                            .fill(sub_bg)
+                                            .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
+                                            .rounding(egui::Rounding::same(7.0))
+                                            .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if let Some(t) = tid {
+                                                        ui.add(egui::Image::new((*t, egui::vec2(26.0, 26.0))));
+                                                    }
+                                                    ui.label(egui::RichText::new(cn).size(12.0));
+                                                });
+                                            });
+                                        fr.response.on_hover_text(format!("{cn}\nID: {item_id}"));
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+        }
     }
 
     /// Redesigned Visual Drop Editor:

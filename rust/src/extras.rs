@@ -45,13 +45,21 @@ impl Default for TechParams {
 #[derive(Clone, Debug)]
 pub struct TechNode {
     pub id: String,
+    pub display_name: String,
+    pub row: usize,
+    pub col: usize,
     pub level_gate: Option<u32>,
+    pub link_up: bool,    // vertical arrow from (row-1, col) unless '!'
+    pub link_left: bool,  // horizontal arrow toward (row, col-1) if '<'
+    pub link_right: bool, // horizontal arrow toward (row, col+1) if '>'
     pub items: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct TechTreeFile {
     pub file_name: String,
+    pub rows: usize,
+    pub cols: usize,
     pub nodes: Vec<TechNode>,
 }
 
@@ -144,7 +152,48 @@ pub fn save_tech_params(game_dir: &Path, tp: &TechParams) -> Result<(), String> 
     Ok(())
 }
 
+fn load_tech_locale_map(game_dir: &Path, lang_col: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let p = game_dir.join("lang").join("tech_locale.csv");
+    let Ok(txt) = read_utf8(&p) else {
+        return map;
+    };
+    let mut lines = txt.lines();
+    let Some(hdr) = lines.next() else {
+        return map;
+    };
+    let headers: Vec<String> = hdr.split(';').map(|s| s.trim().to_lowercase()).collect();
+    let col_idx = headers
+        .iter()
+        .position(|h| h == lang_col.to_lowercase().as_str())
+        .or_else(|| headers.iter().position(|h| h == "chinese"))
+        .or_else(|| headers.iter().position(|h| h == "english"))
+        .unwrap_or(1);
+
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(';').collect();
+        let Some(k) = cols.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let val = cols
+            .get(col_idx)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| cols.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()))
+            .unwrap_or(k);
+        map.insert(k.to_string(), val.to_string());
+    }
+    map
+}
+
 pub fn load_tech_trees(game_dir: &Path) -> Vec<TechTreeFile> {
+    load_tech_trees_lang(game_dir, "chinese")
+}
+
+pub fn load_tech_trees_lang(game_dir: &Path, lang_col: &str) -> Vec<TechTreeFile> {
     let data_dir = game_dir.join("data");
     let Ok(rd) = fs::read_dir(&data_dir) else {
         return Vec::new();
@@ -164,6 +213,7 @@ pub fn load_tech_trees(game_dir: &Path) -> Vec<TechTreeFile> {
         }
     });
 
+    let locale = load_tech_locale_map(game_dir, lang_col);
     let re_lv = Regex::new(r"level:(\d+)").unwrap();
     let mut trees = Vec::new();
     for fname in files {
@@ -171,8 +221,15 @@ pub fn load_tech_trees(game_dir: &Path) -> Vec<TechTreeFile> {
             continue;
         };
         let mut nodes = Vec::new();
+        let mut max_row = 0usize;
+        let mut max_col = 4usize;
+        let mut row_idx = 0usize;
+
         for line in txt.lines() {
-            for seg in line.split(';') {
+            if line.trim().is_empty() {
+                continue;
+            }
+            for (col_idx, seg) in line.split(';').enumerate() {
                 let s = seg.trim();
                 if s.is_empty() || !s.contains('|') {
                     continue;
@@ -181,19 +238,43 @@ pub fn load_tech_trees(game_dir: &Path) -> Vec<TechTreeFile> {
                 let level_gate = re_lv
                     .captures(prefix)
                     .and_then(|c| c[1].parse::<u32>().ok());
-                let parts: Vec<&str> = rest.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+                let link_up = !prefix.contains('!');
+                let link_left = prefix.contains('<');
+                let link_right = prefix.contains('>');
+                let parts: Vec<&str> = rest
+                    .split(',')
+                    .map(|x| x.trim())
+                    .filter(|x| !x.is_empty())
+                    .collect();
                 if parts.is_empty() {
                     continue;
                 }
+                let id = parts[0].to_string();
+                let display_name = locale.get(&id).cloned().unwrap_or_else(|| id.clone());
+                if row_idx + 1 > max_row {
+                    max_row = row_idx + 1;
+                }
+                if col_idx + 1 > max_col {
+                    max_col = col_idx + 1;
+                }
                 nodes.push(TechNode {
-                    id: parts[0].to_string(),
+                    id,
+                    display_name,
+                    row: row_idx,
+                    col: col_idx,
                     level_gate,
+                    link_up,
+                    link_left,
+                    link_right,
                     items: parts[1..].iter().map(|x| x.to_string()).collect(),
                 });
             }
+            row_idx += 1;
         }
         trees.push(TechTreeFile {
             file_name: fname,
+            rows: max_row,
+            cols: max_col,
             nodes,
         });
     }

@@ -7,7 +7,7 @@ use crate::annotator::{copy_docs_to_game, run_annotation_pipeline, skill_cn};
 use crate::catalog::{load_texture_from_png, ItemEntry, CATEGORIES};
 use crate::drops::{DropKind, DropTarget};
 use crate::extras::{
-    list_component_files, list_lua_scripts, load_tech_trees, read_tech_params, CompField,
+    list_component_files, list_lua_scripts, load_tech_trees_lang, read_tech_params, CompField,
     TechParams, TechTreeFile,
 };
 use crate::index::{load_or_build_core_index, load_or_build_drop_index, rebuild_full_index};
@@ -88,6 +88,8 @@ pub struct CtwApp {
     pub(crate) tech_tree_idx: usize,
     pub(crate) tech_search: String,
     pub(crate) tech_lv_filter: usize,
+    pub(crate) tech_selected_node: Option<String>,
+    pub(crate) tech_tree_view_mode: usize, // 0: connected tree graph, 1: list view
 
     // Visual drop editor
     pub(crate) drop_kind: DropKind,
@@ -174,7 +176,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.3（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.4（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -196,6 +198,8 @@ impl CtwApp {
             tech_tree_idx: 0,
             tech_search: String::new(),
             tech_lv_filter: 0,
+            tech_selected_node: None,
+            tech_tree_view_mode: 0,
             drop_kind: DropKind::Block,
             drop_targets: Vec::new(),
             drop_search: String::new(),
@@ -389,8 +393,9 @@ impl CtwApp {
         self.exp_vals = read_exp(d);
         self.levels = read_levels(d);
         self.tech_params = read_tech_params(d);
-        self.tech_trees = load_tech_trees(d);
+        self.tech_trees = load_tech_trees_lang(d, self.cfg.lang.csv_column());
         self.tech_tree_idx = 0;
+        self.tech_selected_node = None;
         self.drop_targets.clear();
         self.worker_vals = read_worker(d);
         self.skill_vals = read_skills(d);
@@ -537,6 +542,8 @@ impl CtwApp {
                 self.comp_files = comps;
                 self.lua_files = luas;
                 self.drop_targets.clear();
+                self.tech_trees = load_tech_trees_lang(path, lang.csv_column());
+                self.tech_selected_node = None;
                 let src = if from_cache { "命中索引" } else { "新建索引" };
                 self.log(format!(
                     "已切换语言并加载 {} 件物品（{src}，{ms} ms）。",
@@ -726,7 +733,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.3").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.4").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
