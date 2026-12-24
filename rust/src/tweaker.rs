@@ -1,0 +1,608 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use regex::Regex;
+
+use crate::annotator::{annotate_xml_text, load_ru_zh_dict};
+use crate::catalog::LocaleDicts;
+use crate::scanner::ensure_backups;
+
+pub const EXP_ITEMS: &[(&str, &str)] = &[
+    ("crash_block", "挖掘方块"),
+    ("dig_inclusion", "挖掘矿脉/内含物"),
+    ("new_recipe", "发现新配方"),
+    ("kill_animal", "击杀动物"),
+    ("kill_monster", "击杀怪物"),
+    ("craft_recipe", "合成配方"),
+    ("build_block", "建造方块"),
+];
+
+pub const WORKER_PARAMS: &[(&str, &str)] = &[
+    ("healt", "生命值"),
+    ("satiety", "饱食度"),
+    ("walk_speed", "行走速度 (建议≤2倍)"),
+    ("climbs_speed", "爬墙速度 (建议≤2倍)"),
+    ("climbs_ladder_speed", "爬梯速度 (建议≤2倍)"),
+    ("capacity", "背包/搬运容量"),
+    ("attack", "空手攻击力"),
+    ("fall_height", "无伤摔落高度(格)"),
+];
+
+pub const WORLD_PARAMS: &[(&str, &str)] = &[
+    ("DayTime", "白天时长(秒)"),
+    ("NightTime", "夜晚时长(秒)"),
+    ("ManaRestoreTime", "回1点法力耗时(秒)"),
+    ("HealtRestoreTime", "回1点生命耗时(秒)"),
+    ("SatietyDecrement", "空闲饱食衰减(秒)"),
+    ("SatietyDecrementRun", "工作饱食衰减(秒)"),
+    ("DirectControlSpeedRatio", "直控矮人移速倍率"),
+    ("HouseMinArea", "房屋最小面积(格)"),
+    ("HouseTotemRadius", "图腾作用半径(格)"),
+    ("AutoSaveTime", "自动存档间隔(秒)"),
+    ("MaxInSeqDigCount", "连续挖掘最大格数"),
+    ("LiftCapacity", "电梯载重/人数"),
+];
+
+pub const SKILL_KEYS: &[(&str, &str)] = &[
+    ("logger", "伐木"),
+    ("miner", "采矿"),
+    ("fisher", "钓鱼"),
+    ("swordsman", "战斗"),
+    ("archer", "射击"),
+    ("cook", "烹饪"),
+    ("smith", "锻造"),
+    ("carpenter", "木工"),
+    ("mage", "法师"),
+    ("miller", "碾磨"),
+    ("hunter", "狩猎"),
+    ("climber", "攀爬"),
+    ("swimmer", "游泳"),
+    ("stonecutter", "石匠"),
+];
+
+pub const DIFF_LABELS: &[&str] = &[
+    "极易 (0)",
+    "简单 (1)",
+    "普通 (2)",
+    "困难 (3)",
+    "极难 (4)",
+    "噩梦 (5)",
+];
+
+pub const FAST_LEVELS_2_15: &[(u32, &str)] = &[
+    (2, "10"),
+    (3, "50"),
+    (4, "125"),
+    (5, "250"),
+    (6, "500"),
+    (7, "600"),
+    (8, "700"),
+    (9, "800"),
+    (10, "900"),
+    (11, "1000"),
+    (12, "1100"),
+    (13, "1200"),
+    (14, "1500"),
+    (15, "1600"),
+];
+
+fn read_utf8(path: &Path) -> Result<String, String> {
+    let raw = fs::read(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    let s = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &raw[3..]
+    } else {
+        &raw
+    };
+    Ok(String::from_utf8_lossy(s).to_string())
+}
+
+fn write_utf8_norm(path: &Path, text: &str) -> Result<(), String> {
+    let hdr_re = Regex::new(r#"(?i)(<\?xml[^>]*?encoding=["'])windows-1251(["'])"#).unwrap();
+    let out = hdr_re.replace(text, "${1}utf-8${2}");
+    fs::write(path, out.as_bytes()).map_err(|e| format!("写入失败 {}: {e}", path.display()))
+}
+
+// ---------- exp.xml ----------
+pub fn read_exp(game_dir: &Path) -> HashMap<String, (String, String)> {
+    let mut out = HashMap::new();
+    let Ok(txt) = read_utf8(&game_dir.join("data").join("exp.xml")) else {
+        return out;
+    };
+    let re = Regex::new(r#"<exp\s+[^>]*cmd="([^"]+)"[^>]*first="([^"]+)"[^>]*value="([^"]+)""#).unwrap();
+    for cap in re.captures_iter(&txt) {
+        out.insert(cap[1].to_string(), (cap[2].to_string(), cap[3].to_string()));
+    }
+    out
+}
+
+pub fn save_exp(game_dir: &Path, vals: &HashMap<String, (String, String)>) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir.join("data").join("exp.xml");
+    let mut txt = read_utf8(&p)?;
+    for (cmd, (f, v)) in vals {
+        let pat = format!(r#"(<exp\s+[^>]*cmd="{}"[^>]*?)(/?>)"#, regex::escape(cmd));
+        let re = Regex::new(&pat).unwrap();
+        let re_f = Regex::new(r#"first="[^"]*""#).unwrap();
+        let re_v = Regex::new(r#"value="[^"]*""#).unwrap();
+        txt = re
+            .replace(&txt, |caps: &regex::Captures| {
+                let mut t = caps[1].to_string();
+                t = re_f.replace(&t, format!(r#"first="{f}""#)).to_string();
+                t = re_v.replace(&t, format!(r#"value="{v}""#)).to_string();
+                format!("{t}{}", &caps[2])
+            })
+            .to_string();
+    }
+    write_utf8_norm(&p, &txt)
+}
+
+// ---------- char_levels.txt ----------
+pub fn read_levels(game_dir: &Path) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    let Ok(txt) = read_utf8(&game_dir.join("data").join("char_levels.txt")) else {
+        return out;
+    };
+    for line in txt.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 {
+            if let Ok(lv) = parts[0].parse::<u32>() {
+                out.push((lv, parts[1].to_string(), parts[2].to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub fn save_levels(game_dir: &Path, rows: &[(u32, String, String)]) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|(lv, e, c)| format!("{lv} {e} {c}"))
+        .collect();
+    fs::write(
+        game_dir.join("data").join("char_levels.txt"),
+        lines.join("\r\n"),
+    )
+    .map_err(|e| e.to_string())
+}
+
+// ---------- creatures.xml -> worker ----------
+fn worker_span(txt: &str) -> Result<(usize, usize), String> {
+    let re = Regex::new(r#"<creature\s+name="worker"\s*>"#).unwrap();
+    let m = re
+        .find(txt)
+        .ok_or_else(|| "未在 creatures.xml 找到 worker 定义".to_string())?;
+    let end = txt[m.end()..]
+        .find("</creature>")
+        .map(|i| m.end() + i)
+        .ok_or_else(|| "worker 标签未闭合".to_string())?;
+    Ok((m.start(), end))
+}
+
+pub fn read_worker(game_dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(txt) = read_utf8(&game_dir.join("data").join("creatures.xml")) else {
+        return out;
+    };
+    let Ok((s, e)) = worker_span(&txt) else {
+        return out;
+    };
+    let blk = &txt[s..e];
+    for (k, _) in WORKER_PARAMS {
+        let re = Regex::new(&format!(r#"<{}\s+value="([^"]*)"\s*/>"#, regex::escape(k))).unwrap();
+        if let Some(cap) = re.captures(blk) {
+            out.insert(k.to_string(), cap[1].to_string());
+        }
+    }
+    out
+}
+
+pub fn save_worker(game_dir: &Path, vals: &HashMap<String, String>) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir.join("data").join("creatures.xml");
+    let txt = read_utf8(&p)?;
+    let (s, e) = worker_span(&txt)?;
+    let mut blk = txt[s..e].to_string();
+    for (k, v) in vals {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(r#"(<{}\s+value=")[^"]*("\s*/>)"#, regex::escape(k))).unwrap();
+        blk = re.replace(&blk, format!("${{1}}{v}${{2}}")).to_string();
+    }
+    write_utf8_norm(&p, &format!("{}{}{}", &txt[..s], blk, &txt[e..]))
+}
+
+// ---------- skills.xml ----------
+pub fn read_skills(game_dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let p = game_dir
+        .join("lang")
+        .join("Chinese")
+        .join("data")
+        .join("skills.xml");
+    let Ok(txt) = read_utf8(&p) else {
+        return out;
+    };
+    for (k, _) in SKILL_KEYS {
+        let re = Regex::new(&format!(
+            r#"<skill\s+name="{}"[^>]*?properties="[^"]*?{}=([\-0-9.]+)"#,
+            regex::escape(k),
+            regex::escape(k)
+        ))
+        .unwrap();
+        if let Some(cap) = re.captures(&txt) {
+            out.insert(k.to_string(), cap[1].to_string());
+        }
+    }
+    out
+}
+
+pub fn save_skills(game_dir: &Path, vals: &HashMap<String, String>) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir
+        .join("lang")
+        .join("Chinese")
+        .join("data")
+        .join("skills.xml");
+    let mut txt = read_utf8(&p)?;
+    for (k, v) in vals {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(
+            r#"(<skill\s+name="{}"[^>]*?properties="[^"]*?{}=)[\-0-9.]+([^"]*")"#,
+            regex::escape(k),
+            regex::escape(k)
+        ))
+        .unwrap();
+        txt = re.replace(&txt, format!("${{1}}{v}${{2}}")).to_string();
+    }
+    write_utf8_norm(&p, &txt)
+}
+
+// ---------- difficulty.csv ----------
+pub fn read_difficulty(game_dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(txt) = read_utf8(&game_dir.join("data").join("difficulty.csv")) else {
+        return out;
+    };
+    for line in txt.lines().skip(1) {
+        let parts: Vec<&str> = line.trim().split(';').collect();
+        if parts.len() >= 2 {
+            out.push((parts[0].to_string(), parts[1].to_string()));
+        }
+    }
+    out
+}
+
+pub fn save_difficulty(game_dir: &Path, rows: &[(String, String)]) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let mut lines = vec!["damage;healt".to_string()];
+    for (d, h) in rows {
+        lines.push(format!("{d};{h}"));
+    }
+    fs::write(
+        game_dir.join("data").join("difficulty.csv"),
+        lines.join("\r\n"),
+    )
+    .map_err(|e| e.to_string())
+}
+
+// ---------- world.xml ----------
+pub fn read_world(game_dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(txt) = read_utf8(&game_dir.join("data").join("world.xml")) else {
+        return out;
+    };
+    let re = Regex::new(r#"(?m)^[ \t]*<param\s+name="([^"]+)"\s+value="([^"]*)"\s*/>"#).unwrap();
+    for cap in re.captures_iter(&txt) {
+        let k = &cap[1];
+        if WORLD_PARAMS.iter().any(|(wk, _)| wk == k) {
+            out.insert(k.to_string(), cap[2].to_string());
+        }
+    }
+    out
+}
+
+pub fn save_world(game_dir: &Path, vals: &HashMap<String, String>) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir.join("data").join("world.xml");
+    let mut txt = read_utf8(&p)?;
+    for (k, v) in vals {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(
+            r#"(?m)^([ \t]*<param\s+name="{}"\s+value=")[^"]*("\s*/>)"#,
+            regex::escape(k)
+        ))
+        .unwrap();
+        txt = re.replace(&txt, format!("${{1}}{v}${{2}}")).to_string();
+    }
+    write_utf8_norm(&p, &txt)
+}
+
+// ---------- initial_equipment.xml ----------
+pub fn read_starting_items(game_dir: &Path) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let Ok(txt) = read_utf8(&game_dir.join("data").join("initial_equipment.xml")) else {
+        return out;
+    };
+    let re = Regex::new(r#"(?m)^[ \t]*<equip\s+name="([^"]+)"[^>]*?count="(\d+)"[^>]*/>(.*)$"#).unwrap();
+    for cap in re.captures_iter(&txt) {
+        let name = &cap[1];
+        let tail = &cap[3];
+        if name == "money" || tail.contains("CTW-ZH-START") {
+            if let Ok(q) = cap[2].parse::<u32>() {
+                out.push((name.to_string(), q));
+            }
+        }
+    }
+    out
+}
+
+pub fn save_starting_items(game_dir: &Path, items: &[(String, u32)]) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir.join("data").join("initial_equipment.xml");
+    let mut txt = read_utf8(&p)?;
+    let rm_money = Regex::new(r#"(?m)^[ \t]*<equip\s+name="money"[^>]*/>[^\r\n]*(?:\r?\n[ \t]*<!--[^>]*金币[^>]*-->)?\r?\n?"#).unwrap();
+    let rm_tag = Regex::new(r#"(?m)^[ \t]*<equip\s+[^>]*/>\s*<!--\s*CTW-ZH-START\s*-->\r?\n?"#).unwrap();
+    txt = rm_money.replace_all(&txt, "").to_string();
+    txt = rm_tag.replace_all(&txt, "").to_string();
+
+    let nl = if txt.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut ins = String::new();
+    for (n, q) in items {
+        let name = n.trim();
+        if !name.is_empty() && *q > 0 {
+            ins.push_str(&format!(
+                "    <equip name=\"{name}\" levels=\"1\" include=\"all\" exclude=\"\" slot=\"-1\" count=\"{q}\" enable_recipe=\"false\" /> <!-- CTW-ZH-START -->{nl}"
+            ));
+        }
+    }
+    if !ins.is_empty() {
+        txt = txt.replacen("</root>", &format!("{ins}</root>"), 1);
+    }
+    write_utf8_norm(&p, &txt)
+}
+
+// ---------- quests.xml (cut_tree) ----------
+pub fn read_quest_award(game_dir: &Path) -> (bool, String, Vec<(String, u32)>) {
+    let Ok(txt) = read_utf8(&game_dir.join("data").join("quests.xml")) else {
+        return (false, "99999".to_string(), Vec::new());
+    };
+    let qre = Regex::new(r#"(?s)<quest\s+name="cut_tree"[^>]*>.*?</quest>"#).unwrap();
+    let Some(m) = qre.find(&txt) else {
+        return (false, "99999".to_string(), Vec::new());
+    };
+    let cre = Regex::new(r"(?s)<!--.*?-->").unwrap();
+    let stripped = cre.replace_all(m.as_str(), "");
+    let are = Regex::new(r#"<awards\s+[^>]*?exp="(\d+)"(?:\s+resources="([^"]*)")?[^>]*/>"#).unwrap();
+    if let Some(cap) = are.captures(&stripped) {
+        let mut items = Vec::new();
+        if let Some(res) = cap.get(2) {
+            for tok in res.as_str().split(',') {
+                let tok = tok.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                let mut sp = tok.splitn(2, '-');
+                let id = sp.next().unwrap_or("").trim();
+                let q = sp.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                if !id.is_empty() {
+                    items.push((id.to_string(), q.max(1)));
+                }
+            }
+        }
+        return (true, cap[1].to_string(), items);
+    }
+    (false, "99999".to_string(), Vec::new())
+}
+
+pub fn save_quest_award(
+    game_dir: &Path,
+    enabled: bool,
+    exp_val: &str,
+    items: &[(String, u32)],
+) -> Result<(), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir.join("data").join("quests.xml");
+    let txt = read_utf8(&p)?;
+    let qre = Regex::new(r#"(?s)<quest\s+name="cut_tree"[^>]*>.*?</quest>"#).unwrap();
+    let Some(m) = qre.find(&txt) else {
+        return Err("未在 quests.xml 找到 cut_tree 任务".to_string());
+    };
+    let rm = Regex::new(r"\s*<awards\s+[^>]*/>\s*<!--\s*CTW-ZH-AWARD\s*-->").unwrap();
+    let mut blk = rm.replace_all(m.as_str(), "").to_string();
+    if enabled {
+        let nl = if txt.contains("\r\n") { "\r\n" } else { "\n" };
+        let exp_num = exp_val.trim().parse::<u64>().unwrap_or(99999);
+        let res_s: Vec<String> = items
+            .iter()
+            .filter(|(n, q)| !n.trim().is_empty() && *q > 0)
+            .map(|(n, q)| format!("{}-{q}", n.trim()))
+            .collect();
+        let tag = if res_s.is_empty() {
+            format!("    <awards exp=\"{exp_num}\" /> <!-- CTW-ZH-AWARD -->")
+        } else {
+            format!(
+                "    <awards exp=\"{exp_num}\" resources=\"{}\" /> <!-- CTW-ZH-AWARD -->",
+                res_s.join(",")
+            )
+        };
+        blk = blk.replacen("</quest>", &format!("{nl}{tag}{nl}  </quest>"), 1);
+    }
+    write_utf8_norm(&p, &format!("{}{}{}", &txt[..m.start()], blk, &txt[m.end()..]))
+}
+
+// ---------- Batch multipliers (always from data_backup_orig) ----------
+fn scale_drop(s: &str, mult: f32) -> String {
+    if s.trim().is_empty() {
+        return s.to_string();
+    }
+    let mut out = Vec::new();
+    for tok in s.split(',') {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let segs: Vec<&str> = tok.split('-').collect();
+        let name = segs[0];
+        match segs.len() {
+            1 => {
+                let q = (1.0 * mult).round().max(1.0) as u32;
+                out.push(if q == 1 {
+                    name.to_string()
+                } else {
+                    format!("{name}-{q}")
+                });
+            }
+            2 => {
+                if let Ok(base) = segs[1].parse::<f32>() {
+                    let q = (base * mult).round().max(1.0) as u32;
+                    out.push(format!("{name}-{q}"));
+                } else if segs[1].contains('|') {
+                    let rng: Vec<String> = segs[1]
+                        .split('|')
+                        .map(|x| {
+                            if let Ok(v) = x.parse::<f32>() {
+                                ((v * mult).round().max(1.0) as u32).to_string()
+                            } else {
+                                x.to_string()
+                            }
+                        })
+                        .collect();
+                    out.push(format!("{name}-{}", rng.join("|")));
+                } else {
+                    out.push(tok.to_string());
+                }
+            }
+            _ => {
+                let mut parts: Vec<String> = segs.iter().map(|s| s.to_string()).collect();
+                if let Ok(v) = parts[1].parse::<f32>() {
+                    parts[1] = ((v * mult).round().max(1.0) as u32).to_string();
+                }
+                out.push(parts.join("-"));
+            }
+        }
+    }
+    out.join(",")
+}
+
+fn scale_produce(s: &str, mult: f32) -> String {
+    if s.trim().is_empty() || (mult - 1.0).abs() < f32::EPSILON {
+        return s.to_string();
+    }
+    let mut sp = s.splitn(2, '=');
+    let base = sp.next().unwrap_or("");
+    let qty = sp.next().and_then(|q| q.parse::<f32>().ok()).unwrap_or(1.0);
+    let nq = (qty * mult).round().max(1.0) as u32;
+    if nq == 1 {
+        base.to_string()
+    } else {
+        format!("{base}={nq}")
+    }
+}
+
+pub fn apply_multipliers(
+    game_dir: &Path,
+    extract_mult: f32,
+    block_drop_mult: f32,
+    creature_drop_mult: f32,
+    recipe_mult: f32,
+    logs: &mut Vec<String>,
+) -> Result<(), String> {
+    ensure_backups(game_dir, logs)?;
+    let bak = game_dir.join("data_backup_orig");
+    let dst_dir = game_dir.join("data");
+    let saved_worker = read_worker(game_dir);
+    let dicts = LocaleDicts::load(&game_dir.join("lang"));
+    let ru_zh = load_ru_zh_dict();
+
+    let ext_re = Regex::new(r#"(extract=")([0-9.]+)(")"#).unwrap();
+    let res_re = Regex::new(r#"(\bresource=")([^"]+)(")"#).unwrap();
+    let cr_re = Regex::new(r#"(<resources\s+value=")([^"]+)(")"#).unwrap();
+    let pr_re = Regex::new(r#"(\bproduce=")([^"]+)(")"#).unwrap();
+
+    let rd = fs::read_dir(&bak).map_err(|e| e.to_string())?;
+    let mut files: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    files.sort();
+    let (mut nb, mut nc, mut nr) = (0usize, 0usize, 0usize);
+
+    for src in files {
+        let Some(fname) = src.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".xml") {
+            continue;
+        }
+        if fname.starts_with("blocks") {
+            let mut txt = read_utf8(&src)?;
+            if (extract_mult - 1.0).abs() > f32::EPSILON {
+                txt = ext_re
+                    .replace_all(&txt, |c: &regex::Captures| {
+                        let v = c[2].parse::<f32>().unwrap_or(1.0);
+                        let nv = (v / extract_mult).round().max(1.0) as u32;
+                        format!("{}{nv}{}", &c[1], &c[3])
+                    })
+                    .to_string();
+            }
+            if (block_drop_mult - 1.0).abs() > f32::EPSILON {
+                txt = res_re
+                    .replace_all(&txt, |c: &regex::Captures| {
+                        format!("{}{}{}", &c[1], scale_drop(&c[2], block_drop_mult), &c[3])
+                    })
+                    .to_string();
+            }
+            let (ann, _, _) = annotate_xml_text(fname, &txt, &dicts, &ru_zh);
+            write_utf8_norm(&dst_dir.join(fname), &ann)?;
+            nb += 1;
+        } else if fname.starts_with("creatures") {
+            let mut txt = read_utf8(&src)?;
+            if (creature_drop_mult - 1.0).abs() > f32::EPSILON {
+                txt = cr_re
+                    .replace_all(&txt, |c: &regex::Captures| {
+                        format!("{}{}{}", &c[1], scale_drop(&c[2], creature_drop_mult), &c[3])
+                    })
+                    .to_string();
+            }
+            let (ann, _, _) = annotate_xml_text(fname, &txt, &dicts, &ru_zh);
+            write_utf8_norm(&dst_dir.join(fname), &ann)?;
+            nc += 1;
+        } else if fname.starts_with("recipes") {
+            let mut txt = read_utf8(&src)?;
+            if (recipe_mult - 1.0).abs() > f32::EPSILON {
+                txt = pr_re
+                    .replace_all(&txt, |c: &regex::Captures| {
+                        format!("{}{}{}", &c[1], scale_produce(&c[2], recipe_mult), &c[3])
+                    })
+                    .to_string();
+            }
+            let (ann, _, _) = annotate_xml_text(fname, &txt, &dicts, &ru_zh);
+            write_utf8_norm(&dst_dir.join(fname), &ann)?;
+            nr += 1;
+        }
+    }
+
+    if !saved_worker.is_empty() {
+        let _ = save_worker(game_dir, &saved_worker);
+    }
+
+    logs.push(format!(
+        "全局倍率已应用（基于备份重算并保留中文注释与矮人属性）：方块={nb}，生物={nc}，配方={nr}。"
+    ));
+    Ok(())
+}

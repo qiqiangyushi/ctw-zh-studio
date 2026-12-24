@@ -1,6 +1,8 @@
-# CTW-ZH-Studio｜《打造世界》中文注释与可视化修改器
+# CTW-ZHRust / CTW-ZH-Studio｜《打造世界》中文注释、可视化修改器与存档背包
 
-一款轻量、开源、**零游戏原文件分发**的《打造世界（Craft The World）》桌面小工具：
+本项目同时提供：
+- **`CTW-ZHRust`（推荐，`v2.0.0`+）**：纯原生 **Rust + `egui`**（**零 WebView / 零 Python**，运行内存约 **15~25 MB**，单文件约 **5~7 MB `.exe`**，动态调用系统自带中文字体，毫秒级启动）。
+- **Python Tkinter 版（`v1.3.0`，`src/`）**：零第三方依赖源码备用版。
 
 - **自动扫描本机安装目录**：读取 Steam 注册表、`libraryfolders.vdf` 及常见路径；发现多个版本（如 Steam 版 + 独立版）时可自由下拉切换，也支持手动浏览。
 - **兼容散装 `data\` 与打包 `main.pak`**：散装目录直接处理；打包版支持先备份再一键解包。
@@ -43,4 +45,4 @@ Windows 用户也可直接双击 `启动工具.bat`。
 - 本项目与 Dekovir 官方无关，仅供单机学习与个人游戏体验调整使用。
 
 ## License
-MIT
+**MIT + NO CLAUDE License (`MITNC-1.0`)** — SPDX: `LicenseRef-MITNC-1.0`（保留 MIT 对所有普通用户/开发者的宽松授权，仅排除 Anthropic / Claude 相关主体与系统；详见 [LICENSE](LICENSE)）。
