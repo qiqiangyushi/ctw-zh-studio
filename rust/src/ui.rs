@@ -20,7 +20,7 @@ use crate::tweaker::{
 };
 use std::sync::mpsc::Receiver;
 use crate::i18n::{strings, Lang};
-use crate::updater::{build_exe_url, check_latest_async, open_url, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
+use crate::updater::{apply_downloaded_update, build_exe_url, check_latest_async, download_exe_async, open_url, DownloadMsg, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
 use crate::{apply_palette, resolve_palette, save_config, AppConfig, Palette, ThemeMode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,6 +103,10 @@ pub struct CtwApp {
     update_rx: Option<Receiver<UpdateResult>>,
     update_status: Option<UpdateResult>,
     update_checking: bool,
+    dl_rx: Option<Receiver<DownloadMsg>>,
+    dl_progress: Option<(u64, u64)>,
+    dl_ready_path: Option<PathBuf>,
+    dl_error: Option<String>,
 }
 
 impl CtwApp {
@@ -115,7 +119,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.0.1（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.2.0（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -156,6 +160,10 @@ impl CtwApp {
             update_rx: None,
             update_status: None,
             update_checking: false,
+            dl_rx: None,
+            dl_progress: None,
+            dl_ready_path: None,
+            dl_error: None,
         };
         app.rescan_games(false);
         app.refresh_saves();
@@ -249,6 +257,9 @@ impl CtwApp {
     fn get_icon(&mut self, ctx: &egui::Context, item_id: &str) -> Option<egui::TextureId> {
         let idx = *self.catalog_map.get(item_id)?;
         let path = self.catalog[idx].icon_path.clone()?;
+        if !self.textures.contains_key(&path) && self.textures.len() > 180 {
+            self.textures.clear();
+        }
         let entry = self
             .textures
             .entry(path.clone())
@@ -309,6 +320,40 @@ impl CtwApp {
                 self.update_rx = None;
             }
         }
+        let mut clear_dl = false;
+        if let Some(ref rx) = self.dl_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    DownloadMsg::Progress { downloaded, total } => {
+                        self.dl_progress = Some((downloaded, total));
+                    }
+                    DownloadMsg::Done { path } => {
+                        self.dl_ready_path = Some(path);
+                        self.dl_progress = None;
+                        self.dl_error = None;
+                        self.log("新版本静默下载完成！点击「立即重启并安装」即可自动更新。");
+                        clear_dl = true;
+                    }
+                    DownloadMsg::Failed(err) => {
+                        self.dl_error = Some(err.clone());
+                        self.dl_progress = None;
+                        self.log(format!("[下载失败] {err}"));
+                        clear_dl = true;
+                    }
+                }
+            }
+        }
+        if clear_dl {
+            self.dl_rx = None;
+        }
+    }
+
+    fn start_silent_download(&mut self, url: String) {
+        self.dl_error = None;
+        self.dl_ready_path = None;
+        self.dl_progress = Some((0, 0));
+        self.dl_rx = Some(download_exe_async(url));
+        self.log("开始在后台静默下载新版本…");
     }
 
     /// Crisp vector-drawn icon button (no emoji tofu!) for Light / Dark / System.
@@ -409,6 +454,7 @@ impl CtwApp {
 impl eframe::App for CtwApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_update();
+        if self.dl_rx.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
         let tr = strings(self.cfg.lang);
         let has_new_ver = matches!(self.update_status, Some(UpdateResult::Available { .. }));
         // Left Sidebar
@@ -433,7 +479,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.1.0").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.2.0").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -662,7 +708,35 @@ impl CtwApp {
         });
 
         ui.add_space(10.0);
+        ui.columns(2, |cols| {
+            self.card_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("① 一键添加中文注释 + 汉化俄文").strong().color(self.pal.amber_text));
+                ui.label("自动备份原 data 后，为 95+ 玩法 XML 的每个参数加上行下中文说明，并把 600+ 条俄文注释全译成中文。不会改动任何游戏数值。");
+            });
+            self.card_frame().show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("解包 main.pak").strong().color(self.pal.amber_text));
+                ui.label("仅适用于早期把资源打包进 main.pak 的版本（如果顶部显示“散装 data”，就不需要点它）。会自动备份原包再解压。");
+            });
+        });
+        ui.add_space(6.0);
+        ui.columns(2, |cols| {
+            self.card_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("写入 MD 说明").strong().color(self.pal.amber_text));
+                ui.label("在游戏根目录生成两份中文参考文档，解释无法直接加注释的 TXT / CSV 列含义（如升级经验表、难度表、科技树）与其他可改文件。");
+            });
+            self.card_frame().show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("一键还原原版").strong().color(self.pal.amber_text));
+                ui.label("从首次备份的 data_backup_orig 与 extras_backup_orig 完整恢复原文件（不会影响你的游戏存档；存档还原在“存档背包直改”页）。");
+            });
+        });
+
+        ui.add_space(10.0);
         self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(egui::RichText::new(strings(self.cfg.lang).log_title).strong());
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
@@ -681,6 +755,7 @@ impl CtwApp {
         ui.add_space(6.0);
         ui.columns(2, |cols| {
             self.card_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("行为经验 (data/exp.xml)").strong());
                 ui.add_space(6.0);
                 egui::Grid::new("exp_grid").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -712,6 +787,7 @@ impl CtwApp {
                     }
                 });
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
                 if ui.add(self.primary_btn("保存 exp.xml")).clicked() {
                     if let Some(ref p) = self.game_dir.clone() {
                         match save_exp(p, &self.exp_vals) {
@@ -720,6 +796,7 @@ impl CtwApp {
                         }
                     }
                 }
+                });
             });
 
             self.card_frame().show(&mut cols[1], |ui| {
@@ -766,6 +843,7 @@ impl CtwApp {
         ui.add_space(6.0);
         ui.columns(2, |cols| {
             self.card_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("矮人基础属性 (creatures.xml → worker)").strong());
                 ui.add_space(6.0);
                 egui::Grid::new("worker_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -782,6 +860,7 @@ impl CtwApp {
                         .color(egui::Color32::from_rgb(0xB4, 0x53, 0x09)),
                 );
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
                 if ui.add(self.primary_btn("保存矮人属性")).clicked() {
                     if let Some(ref p) = self.game_dir.clone() {
                         match save_worker(p, &self.worker_vals) {
@@ -790,9 +869,11 @@ impl CtwApp {
                         }
                     }
                 }
+                });
             });
 
             self.card_frame().show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("14 项技能倍率 (lang/Chinese/data/skills.xml)").strong());
                 ui.add_space(6.0);
                 egui::Grid::new("skills_grid").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -806,6 +887,7 @@ impl CtwApp {
                     }
                 });
                 ui.add_space(10.0);
+                ui.horizontal(|ui| {
                 if ui.add(self.primary_btn("保存技能倍率")).clicked() {
                     if let Some(ref p) = self.game_dir.clone() {
                         match save_skills(p, &self.skill_vals) {
@@ -814,6 +896,7 @@ impl CtwApp {
                         }
                     }
                 }
+                });
             });
         });
     }
@@ -848,19 +931,21 @@ impl CtwApp {
                 ui.end_row();
             });
             ui.add_space(10.0);
-            if ui.add(self.primary_btn("应用以上倍率到主文件 + 全部 DLC 分文件")).clicked() {
-                if let Some(ref p) = self.game_dir.clone() {
-                    let me = self.mul_extract.parse::<f32>().unwrap_or(1.0).max(0.01);
-                    let mb = self.mul_bdrop.parse::<f32>().unwrap_or(1.0).max(0.01);
-                    let mc = self.mul_cdrop.parse::<f32>().unwrap_or(1.0).max(0.01);
-                    let mr = self.mul_recipe.parse::<f32>().unwrap_or(1.0).max(0.01);
-                    let mut l = Vec::new();
-                    match apply_multipliers(p, me, mb, mc, mr, &mut l) {
-                        Ok(()) => { for m in l { self.log(m); } }
-                        Err(e) => self.log(format!("[错误] {e}")),
+            ui.horizontal(|ui| {
+                if ui.add(self.primary_btn("应用以上倍率到主文件 + 全部 DLC 分文件")).clicked() {
+                    if let Some(ref p) = self.game_dir.clone() {
+                        let me = self.mul_extract.parse::<f32>().unwrap_or(1.0).max(0.01);
+                        let mb = self.mul_bdrop.parse::<f32>().unwrap_or(1.0).max(0.01);
+                        let mc = self.mul_cdrop.parse::<f32>().unwrap_or(1.0).max(0.01);
+                        let mr = self.mul_recipe.parse::<f32>().unwrap_or(1.0).max(0.01);
+                        let mut l = Vec::new();
+                        match apply_multipliers(p, me, mb, mc, mr, &mut l) {
+                            Ok(()) => { for m in l { self.log(m); } }
+                            Err(e) => self.log(format!("[错误] {e}")),
+                        }
                     }
                 }
-            }
+            });
         });
 
         ui.add_space(10.0);
@@ -882,6 +967,7 @@ impl CtwApp {
                 }
             });
             ui.add_space(8.0);
+                ui.horizontal(|ui| {
             if ui.add(self.primary_btn("保存难度倍率")).clicked() {
                 if let Some(ref p) = self.game_dir.clone() {
                     match save_difficulty(p, &self.diff_rows) {
@@ -890,6 +976,7 @@ impl CtwApp {
                     }
                 }
             }
+                });
         });
     }
 
@@ -901,6 +988,7 @@ impl CtwApp {
             egui::ScrollArea::vertical().id_salt("bp_left_scroll").show(&mut cols[0], |ui| {
                 self.card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(egui::RichText::new("开局自带道具（新开档）").strong());
                         if ui.add(self.pill_btn("+9999金币", false)).clicked() {
                             if let Some(x) = self.start_items.iter_mut().find(|(n, _)| n == "money") {
@@ -946,6 +1034,7 @@ impl CtwApp {
 
                 ui.add_space(8.0);
                 self.card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new("常用世界参数 (world.xml)").strong());
                     egui::Grid::new("world_grid").num_columns(4).spacing([6.0, 4.0]).show(ui, |ui| {
                         for (i, (k, lbl)) in WORLD_PARAMS.iter().enumerate() {
@@ -958,6 +1047,7 @@ impl CtwApp {
                         }
                     });
                     ui.add_space(6.0);
+                ui.horizontal(|ui| {
                     if ui.add(self.primary_btn("保存世界参数")).clicked() {
                         if let Some(ref p) = self.game_dir.clone() {
                             match save_world(p, &self.world_vals) {
@@ -966,6 +1056,7 @@ impl CtwApp {
                             }
                         }
                     }
+                });
                 });
             });
 
@@ -1745,6 +1836,31 @@ impl CtwApp {
                         }
                     }
                 }
+                if let Some((done, total)) = self.dl_progress {
+                    ui.add_space(6.0);
+                    let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    let txt = if total > 0 {
+                        format!("静默下载中：{:.2} / {:.2} MB ({:.0}%)", done as f64 / 1_048_576.0, total as f64 / 1_048_576.0, frac * 100.0)
+                    } else {
+                        format!("静默下载中：{:.2} MB", done as f64 / 1_048_576.0)
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(txt).animate(true));
+                }
+                if let Some(ref err) = self.dl_error {
+                    ui.label(egui::RichText::new(format!("下载失败：{err}")).color(egui::Color32::from_rgb(0xDC, 0x26, 0x26)));
+                }
+                if let Some(new_exe) = self.dl_ready_path.clone() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("新版本已下载完成！").color(egui::Color32::from_rgb(0x16, 0xA3, 0x4A)).strong());
+                        if ui.add(self.primary_btn("立即重启并安装更新")).clicked() {
+                            match apply_downloaded_update(&new_exe) {
+                                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                Err(e) => self.log(format!("[安装失败] {e}")),
+                            }
+                        }
+                    });
+                }
             });
 
             ui.add_space(8.0);
@@ -1810,7 +1926,12 @@ impl CtwApp {
                                     save_config(&self.cfg);
                                     self.log(tr.copied_toast);
                                 }
-                                if ui.add(self.primary_btn(tr.btn_open_download)).clicked() {
+                                if ui.add(self.primary_btn("静默下载并更新")).clicked() && self.dl_rx.is_none() {
+                                    self.cfg.mirror_idx = idx;
+                                    save_config(&self.cfg);
+                                    self.start_silent_download(url.clone());
+                                }
+                                if ui.add(self.pill_btn(tr.btn_open_download, false)).clicked() {
                                     self.cfg.mirror_idx = idx;
                                     save_config(&self.cfg);
                                     open_url(&url);

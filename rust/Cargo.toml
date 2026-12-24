@@ -1,6 +1,6 @@
 [package]
 name = "ctw-zh-studio"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 license-file = "../LICENSE"
 description = "Craft The World Chinese Comment, Visual Tweaker & Save Inventory Studio (Pure Native Rust + egui)"

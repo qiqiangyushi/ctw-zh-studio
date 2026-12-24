@@ -1,3 +1,6 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
@@ -15,7 +18,7 @@ pub struct MirrorNode {
     pub recommended: bool,
 }
 
-/// Mirror format matching gh-proxy.org nodes requested by user.
+/// Mirror format matching gh-proxy.org nodes.
 pub const MIRRORS: &[MirrorNode] = &[
     MirrorNode {
         label: "cloudflare (v4)",
@@ -76,6 +79,13 @@ pub enum UpdateResult {
     Error(String),
 }
 
+#[derive(Clone, Debug)]
+pub enum DownloadMsg {
+    Progress { downloaded: u64, total: u64 },
+    Done { path: PathBuf },
+    Failed(String),
+}
+
 pub fn parse_semver(tag: &str) -> (u32, u32, u32) {
     let s = tag.trim().trim_start_matches('v').trim_start_matches('V');
     let mut it = s.split('.').map(|x| {
@@ -121,6 +131,94 @@ pub fn check_latest_async() -> Receiver<UpdateResult> {
         let _ = tx.send(res.unwrap_or_else(UpdateResult::Error));
     });
     rx
+}
+
+/// Silently download CTW-ZHRust.exe to %TEMP% with live progress & PE header verification.
+pub fn download_exe_async(url: String) -> Receiver<DownloadMsg> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = (|| -> Result<PathBuf, String> {
+            let resp = ureq::get(&url)
+                .set("User-Agent", "CTW-ZHRust")
+                .call()
+                .map_err(|e| format!("下载请求失败: {e}"))?;
+            let total = resp
+                .header("content-length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let dst = std::env::temp_dir().join("CTW-ZHRust-update.exe");
+            let mut file = File::create(&dst).map_err(|e| format!("创建临时文件失败: {e}"))?;
+            let mut reader = resp.into_reader();
+            let mut buf = [0u8; 32 * 1024];
+            let mut downloaded = 0u64;
+            let mut first_bytes = [0u8; 2];
+            let mut got_magic = false;
+
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| format!("读取流失败: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                if !got_magic && n >= 2 {
+                    first_bytes.copy_from_slice(&buf[..2]);
+                    got_magic = true;
+                }
+                file.write_all(&buf[..n]).map_err(|e| format!("写入失败: {e}"))?;
+                downloaded += n as u64;
+                let _ = tx.send(DownloadMsg::Progress { downloaded, total });
+            }
+            drop(file);
+
+            if downloaded < 500_000 || first_bytes != *b"MZ" {
+                let _ = fs::remove_file(&dst);
+                return Err("下载到的文件不是有效 EXE（可能镜像节点返回了错误页，请换个节点重试）".to_string());
+            }
+            Ok(dst)
+        })();
+        match res {
+            Ok(path) => {
+                let _ = tx.send(DownloadMsg::Done { path });
+            }
+            Err(e) => {
+                let _ = tx.send(DownloadMsg::Failed(e));
+            }
+        }
+    });
+    rx
+}
+
+/// Replace the running EXE via a tiny detached .cmd helper and relaunch automatically.
+pub fn apply_downloaded_update(new_exe: &PathBuf) -> Result<(), String> {
+    let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let bat_path = std::env::temp_dir().join("ctw_zhrust_apply_update.cmd");
+    let script = format!(
+        "@echo off\r\n\
+        ping -n 3 127.0.0.1 >nul\r\n\
+        move /Y \"{}\" \"{}\"\r\n\
+        if errorlevel 1 (\r\n\
+          ping -n 3 127.0.0.1 >nul\r\n\
+          move /Y \"{}\" \"{}\"\r\n\
+        )\r\n\
+        start \"\" \"{}\"\r\n\
+        del \"%~f0\"\r\n",
+        new_exe.display(),
+        cur_exe.display(),
+        new_exe.display(),
+        cur_exe.display(),
+        cur_exe.display(),
+    );
+    fs::write(&bat_path, script).map_err(|e| format!("写入更新脚本失败: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", &bat_path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动更新器失败: {e}"))?;
+    }
+    Ok(())
 }
 
 pub fn open_url(url: &str) {

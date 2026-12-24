@@ -81,8 +81,8 @@ impl Palette {
             sidebar: egui::Color32::from_rgb(0x20, 0x20, 0x25),
             card: egui::Color32::from_rgb(0x24, 0x24, 0x2A),
             border: egui::Color32::from_rgb(0x35, 0x35, 0x40),
-            ink: egui::Color32::from_rgb(0xF3, 0xF0, 0xEC),
-            muted: egui::Color32::from_rgb(0x9A, 0x94, 0x8E),
+            ink: egui::Color32::from_rgb(0xF5, 0xF3, 0xF0),
+            muted: egui::Color32::from_rgb(0xB5, 0xAE, 0xA6),
             amber: egui::Color32::from_rgb(0xF9, 0x73, 0x16),
             amber_soft: egui::Color32::from_rgb(0x43, 0x2A, 0x18),
             amber_text: egui::Color32::from_rgb(0xFD, 0xBA, 0x74),
@@ -256,44 +256,64 @@ pub fn apply_palette(ctx: &egui::Context, p: Palette) {
     };
     let amber_mid = egui::Color32::from_rgb(0xFB, 0x92, 0x3C);
 
+    visuals.dark_mode = p.is_dark;
     visuals.panel_fill = p.bg;
     visuals.window_fill = p.card;
     visuals.extreme_bg_color = if p.is_dark {
-        egui::Color32::from_rgb(0x18, 0x18, 0x1D)
+        egui::Color32::from_rgb(0x14, 0x14, 0x19)
     } else {
         egui::Color32::from_rgb(0xFF, 0xFC, 0xF8)
     };
+    visuals.faint_bg_color = p.card;
     visuals.override_text_color = Some(p.ink);
+    visuals.weak_text_alpha = 0.85;
     visuals.selection.bg_fill = p.amber_soft;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.amber);
 
     visuals.widgets.noninteractive.bg_fill = p.card;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
     visuals.widgets.noninteractive.rounding = egui::Rounding::same(8.0);
 
     visuals.widgets.inactive.bg_fill = p.pill_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.pill_bg;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
     visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
 
     visuals.widgets.hovered.bg_fill = p.amber_soft;
+    visuals.widgets.hovered.weak_bg_fill = p.amber_soft;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, amber_mid);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
     visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
 
     visuals.widgets.active.bg_fill = p.amber_soft;
+    visuals.widgets.active.weak_bg_fill = p.amber_soft;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.amber);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
     visuals.widgets.active.rounding = egui::Rounding::same(8.0);
 
-    let mut style = (*ctx.style()).clone();
-    style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    ctx.set_style(style);
+    visuals.widgets.open.bg_fill = p.card;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.amber);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
+    visuals.widgets.open.rounding = egui::Rounding::same(8.0);
+
+    ctx.set_theme(if p.is_dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    });
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("CTW-ZHRust · v2.1.0")
+            .with_title("CTW-ZHRust · v2.2.0")
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
