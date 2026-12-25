@@ -141,15 +141,15 @@ pub const PAGES: &[PageMeta] = &[
     PageMeta {
         ref_id: "@p9",
         page_key: "Extras",
-        title: "组件与 Lua 脚本",
+        title: "全能 XML / 组件与脚本",
         ui_loc: "rust/src/ui_extra.rs::draw_extras_page",
-        logic_loc: "rust/src/extras.rs::parse_component_fields/save_component_fields/save_lua_script",
-        data_files: "data/Components/**/*.xml (142个), scripts/*.lua (9个)",
-        what: "可视化编辑游戏高级组件 XML 参数（如火焰塔、魔法树、英雄商店、血月）和 Lua 脚本。",
-        controls: "组件页默认显示「可视化表单」，每项下方带中文注释；切「XML 原文」可直接手改。",
+        logic_loc: "rust/src/xml_browser.rs / rust/src/extras.rs",
+        data_files: "data/*.xml (162+), data/Components/**/*.xml (142+), scripts/*.lua (9)",
+        what: "小白三栏全能 XML 浏览器（带文件中文用途、lang 条目中文名与 ≈ 近似推断、原文注释、properties 逐项中文翻译、撤销/重做、回读校验与历史备份还原），并保留高级组件表单与 Lua 脚本。",
+        controls: "① 左栏按中文用途挑文件（可勾含子目录 Components）；② 中栏搜中文/ID 点条目；③ 右栏直接改值（Ctrl+Z/Y 撤销重做），点「保存并校验」自动在 APPDATA/_xml_backup/ 留时间戳备份并回读校验。",
         examples: &[
-            "调整英雄商店解锁等级：选 HeroShop.xml，改 start_level 后点保存。",
-            "看/改宝箱或怪物脚本：切「Lua 脚本」，如 rat_drop.lua、skeleton_drop.lua。",
+            "改任何冷门 XML：直接在左栏搜「事件/任务/边界/音效」，右边改数字保存并校验。",
+            "改坏了想退回：点「历史备份还原」选时间点一键还原，不污染游戏目录。",
         ],
     },
     PageMeta {

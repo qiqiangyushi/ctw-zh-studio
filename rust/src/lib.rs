@@ -10,6 +10,7 @@ pub mod profile;
 pub mod save_ed;
 pub mod scanner;
 pub mod tweaker;
+pub mod xml_browser;
 
 use std::fs;
 use std::path::PathBuf;

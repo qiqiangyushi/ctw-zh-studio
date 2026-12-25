@@ -321,7 +321,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CTW-ZHRust · v2.5.13")
+        .with_title("CTW-ZHRust · v2.5.14")
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([960.0, 620.0]);
     if let Some(icon) = load_app_icon() {

@@ -35,6 +35,9 @@ use ctw_core::tweaker::{
 };
 use std::sync::mpsc::Receiver;
 use ctw_core::i18n::{strings, Lang};
+use ctw_core::xml_browser::{
+    list_data_xml_files, parse_xml_doc, read_xml_raw, XmlBackupInfo, XmlDoc, XmlFileInfo,
+};
 use crate::bridge::BridgeHandle;
 use crate::updater::{apply_downloaded_update, build_exe_url, check_latest_async, download_exe_async, open_url, DownloadMsg, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
 use crate::{
@@ -141,6 +144,24 @@ pub struct CtwApp {
     pub(crate) lua_files: Vec<String>,
     pub(crate) lua_selected: usize,
     pub(crate) lua_content: String,
+
+    // Beginner-friendly all-XML browser (@p9 tab 0)
+    pub(crate) xml_files: Vec<XmlFileInfo>,
+    pub(crate) xml_include_subdirs: bool,
+    pub(crate) xml_file_search: String,
+    pub(crate) xml_selected_file: usize,
+    pub(crate) xml_doc: Option<XmlDoc>,
+    pub(crate) xml_entry_search: String,
+    pub(crate) xml_selected_entry: usize,
+    pub(crate) xml_attr_search: String,
+    pub(crate) xml_selected_attr: usize,
+    pub(crate) xml_show_cn_labels: bool,
+    pub(crate) xml_only_common: bool,
+    pub(crate) xml_dirty: bool,
+    pub(crate) xml_undo_stack: Vec<String>,
+    pub(crate) xml_redo_stack: Vec<String>,
+    pub(crate) xml_backup_modal: bool,
+    pub(crate) xml_backups: Vec<XmlBackupInfo>,
     worker_vals: HashMap<String, String>,
     worker_orig: HashMap<String, String>,
     skill_vals: HashMap<String, String>,
@@ -208,7 +229,7 @@ impl CtwApp {
         let bridge_log = bridge.as_ref().map(|b| {
             format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.13（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.14（纯原生 Rust + egui，零 WebView）！".to_string()];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -279,6 +300,22 @@ impl CtwApp {
             lua_files: Vec::new(),
             lua_selected: 0,
             lua_content: String::new(),
+            xml_files: Vec::new(),
+            xml_include_subdirs: false,
+            xml_file_search: String::new(),
+            xml_selected_file: 0,
+            xml_doc: None,
+            xml_entry_search: String::new(),
+            xml_selected_entry: 0,
+            xml_attr_search: String::new(),
+            xml_selected_attr: 0,
+            xml_show_cn_labels: true,
+            xml_only_common: false,
+            xml_dirty: false,
+            xml_undo_stack: Vec::new(),
+            xml_redo_stack: Vec::new(),
+            xml_backup_modal: false,
+            xml_backups: Vec::new(),
             worker_vals: HashMap::new(),
             worker_orig: HashMap::new(),
             skill_vals: HashMap::new(),
@@ -557,11 +594,68 @@ impl CtwApp {
         self.lua_selected = 0;
         self.load_selected_component();
         self.load_selected_lua();
+        self.reload_xml_browser();
         self.log(format!(
-            "已加载 Components XML {} 个，Lua 脚本 {} 个。",
+            "已加载全部 XML {} 个、Components {} 个、Lua 脚本 {} 个。",
+            self.xml_files.len(),
             self.comp_files.len(),
             self.lua_files.len()
         ));
+    }
+
+    pub(crate) fn reload_xml_browser(&mut self) {
+        let Some(ref d) = self.game_dir.clone() else {
+            return;
+        };
+        self.xml_files = list_data_xml_files(d, self.xml_include_subdirs);
+        if self.xml_selected_file >= self.xml_files.len() {
+            self.xml_selected_file = 0;
+        }
+        self.load_selected_xml_doc();
+    }
+
+    pub(crate) fn load_selected_xml_doc(&mut self) {
+        let Some(ref d) = self.game_dir.clone() else {
+            self.xml_doc = None;
+            return;
+        };
+        if self.xml_files.is_empty() {
+            self.xml_doc = None;
+            return;
+        }
+        let rel = self.xml_files[self.xml_selected_file.min(self.xml_files.len() - 1)]
+            .rel_path
+            .clone();
+        match read_xml_raw(d, &rel) {
+            Ok(raw) => {
+                let dicts = ctw_core::catalog::LocaleDicts::load_with_col(
+                    &d.join("lang"),
+                    self.cfg.lang.csv_column(),
+                );
+                let doc = parse_xml_doc(&rel, raw, &self.catalog, &dicts);
+                self.xml_doc = Some(doc);
+                self.xml_selected_entry = 0;
+                self.xml_selected_attr = 0;
+                self.xml_dirty = false;
+                self.xml_undo_stack.clear();
+                self.xml_redo_stack.clear();
+            }
+            Err(e) => {
+                self.xml_doc = None;
+                self.log(format!("[XML 读取失败] {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn reparse_xml_raw(&mut self, rel: &str, raw: String) {
+        let Some(ref d) = self.game_dir.clone() else {
+            return;
+        };
+        let dicts = ctw_core::catalog::LocaleDicts::load_with_col(
+            &d.join("lang"),
+            self.cfg.lang.csv_column(),
+        );
+        self.xml_doc = Some(parse_xml_doc(rel, raw, &self.catalog, &dicts));
     }
 
     pub(crate) fn get_path_icon(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Option<egui::TextureId> {
@@ -825,7 +919,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.13").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.14").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1155,12 +1249,19 @@ impl CtwApp {
                 )
             }
             Page::Extras => {
-                if self.extra_tab == 0 {
-                    let f = self.comp_files.get(self.comp_selected).map(|s| s.as_str()).unwrap_or("none");
-                    format!("tab=components, file={f}")
-                } else {
-                    let f = self.lua_files.get(self.lua_selected).map(|s| s.as_str()).unwrap_or("none");
-                    format!("tab=lua, file={f}")
+                match self.extra_tab {
+                    0 => {
+                        let f = self.xml_files.get(self.xml_selected_file).map(|x| x.rel_path.as_str()).unwrap_or("none");
+                        format!("tab=xml_browser, file={f}, entries={}", self.xml_doc.as_ref().map(|d| d.entries.len()).unwrap_or(0))
+                    }
+                    1 => {
+                        let f = self.comp_files.get(self.comp_selected).map(|s| s.as_str()).unwrap_or("none");
+                        format!("tab=components, file={f}")
+                    }
+                    _ => {
+                        let f = self.lua_files.get(self.lua_selected).map(|s| s.as_str()).unwrap_or("none");
+                        format!("tab=lua, file={f}")
+                    }
                 }
             }
             Page::SaveEditor | Page::Dwarves => {
@@ -1224,7 +1325,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.13", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.14", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
