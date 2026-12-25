@@ -336,10 +336,25 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let is_qa = args.iter().any(|a| a == "--qa");
+    let offscreen = args.iter().any(|a| a == "--offscreen");
+
+    let title = if is_qa {
+        "CTW-ZHRust · v2.5.19 [AI后台检测空间]"
+    } else {
+        "CTW-ZHRust · v2.5.19"
+    };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CTW-ZHRust · v2.5.18")
+        .with_title(title)
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([960.0, 620.0]);
+    if is_qa {
+        viewport = viewport.with_active(false);
+        if offscreen {
+            viewport = viewport.with_position([-2600.0, 60.0]);
+        }
+    }
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -351,16 +366,18 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "CTW-ZHRust",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let cfg = load_config();
             setup_system_cjk_font(&cc.egui_ctx);
             apply_palette(&cc.egui_ctx, resolve_palette(cfg.theme_mode));
-            let bridge_opt = if cfg.enable_mcp_bridge {
-                bridge::start_bridge(cfg.bridge_port, cc.egui_ctx.clone()).ok()
+            let bridge_opt = if is_qa {
+                bridge::start_bridge(0, "qa", true, cc.egui_ctx.clone()).ok()
+            } else if cfg.enable_mcp_bridge {
+                bridge::start_bridge(cfg.bridge_port, "user", false, cc.egui_ctx.clone()).ok()
             } else {
                 None
             };
-            Ok(Box::new(ui::CtwApp::new(cfg, bridge_opt)))
+            Ok(Box::new(ui::CtwApp::new(cfg, bridge_opt, is_qa)))
         }),
     )
 }

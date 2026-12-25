@@ -27,7 +27,7 @@ use ctw_core::tweaker::{
     restore_magic_from_backup, save_exp, save_levels, save_magic_spells, save_skills,
     save_worker, save_world, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
-use ctw_core::{load_config, read_bridge_info};
+use ctw_core::{load_config, read_bridge_info_for};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,13 +90,24 @@ fn write_message(stdout: &mut io::Stdout, framing: Framing, msg: &Value) -> io::
     stdout.flush()
 }
 
-fn http_bridge_request(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
-    let info = read_bridge_info().ok_or_else(|| "CTW-ZHRust 界面未运行或桥接未开启".to_string())?;
+fn http_bridge_request_space(
+    space: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    let info = read_bridge_info_for(space).ok_or_else(|| {
+        if space == "qa" {
+            "AI 后台检测空间未启动（请先调 action=\"start_qa\"）".to_string()
+        } else {
+            "CTW-ZHRust 界面未运行或桥接未开启".to_string()
+        }
+    })?;
     let addr: SocketAddr = format!("127.0.0.1:{}", info.port)
         .parse()
         .map_err(|e| format!("无效桥接地址: {e}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(450))
-        .map_err(|e| format!("无法连接 CTW-ZHRust 本地桥接 (127.0.0.1:{}): {e}", info.port))?;
+        .map_err(|e| format!("无法连接 CTW-ZHRust [{space}] 桥接 (127.0.0.1:{}): {e}", info.port))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
@@ -124,6 +135,42 @@ fn http_bridge_request(method: &str, path: &str, body: Option<&Value>) -> Result
         .ok_or_else(|| "桥接响应格式无效".to_string())?;
     serde_json::from_str::<Value>(body_txt.trim())
         .map_err(|e| format!("解析桥接 JSON 失败: {e}"))
+}
+
+fn http_bridge_request(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    http_bridge_request_space("user", method, path, body)
+}
+
+fn start_qa_instance(offscreen: bool) -> Result<Value, String> {
+    if let Ok(h) = http_bridge_request_space("qa", "GET", "/health", None) {
+        return Ok(json!({ "ok": true, "already_running": true, "bridge": h }));
+    }
+    let cur = std::env::current_exe().map_err(|e| format!("无法获取 ctw-mcp 路径: {e}"))?;
+    let dir = cur.parent().ok_or_else(|| "无效程序目录".to_string())?;
+    let gui_exe = dir.join(if cfg!(windows) { "CTW-ZHRust.exe" } else { "CTW-ZHRust" });
+    if !gui_exe.is_file() {
+        return Err(format!("未在同目录找到 CTW-ZHRust.exe: {}", gui_exe.display()));
+    }
+    let mut cmd = std::process::Command::new(&gui_exe);
+    cmd.current_dir(dir).arg("--qa");
+    if offscreen {
+        cmd.arg("--offscreen");
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 AI 后台检测空间失败: {e}"))?;
+    let target_pid = child.id();
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Some(info) = read_bridge_info_for("qa") {
+            if info.pid == target_pid {
+                if let Ok(h) = http_bridge_request_space("qa", "GET", "/health", None) {
+                    return Ok(json!({ "ok": true, "started": true, "pid": target_pid, "bridge": h }));
+                }
+            }
+        }
+    }
+    Err("等待 AI 后台检测空间就绪超时".to_string())
 }
 
 fn notify_gui_reload(scope: &str, msg: &str) {
@@ -448,17 +495,32 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ctw_ui_control",
-            "description": "联动正在运行的 CTW-ZHRust 窗口（类 ego-browser）：读取当前页面/选中项状态、切换页面、定位物品、触发热刷新、弹出提示，或直接抓取满血 DPI 窗口截图用于 UI 自检。",
+            "description": "联动 CTW-ZHRust 窗口或独立 AI 后台检测空间（space=\"qa\"，不抢焦点、不动真实鼠标键盘）：支持 start_qa / close_qa / state / navigate / focus_item / click / hover / scroll(上下左右滑) / drag / type / resize / screenshot / reload / notify。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["state", "navigate", "focus_item", "reload", "notify", "screenshot"], "default": "state" },
-                    "page": { "type": "string", "description": "navigate: @p1..@p12 或 Overview/ItemsMod/DropsEditor/Settings 等" },
+                    "space": { "type": "string", "enum": ["user", "qa"], "default": "user", "description": "user=用户当前窗口，qa=独立AI后台检测空间（互不干扰）" },
+                    "action": { "type": "string", "enum": ["start_qa", "close_qa", "state", "navigate", "focus_item", "click", "hover", "scroll", "drag", "type", "resize", "screenshot", "reload", "notify"], "default": "state" },
+                    "offscreen": { "type": "boolean", "default": false, "description": "start_qa 时是否放到屏幕外" },
+                    "page": { "type": "string", "description": "navigate: @p1..@p12 或 Overview/TechTree/ItemsMod/DropsEditor/Extras/Settings 等" },
                     "item_id": { "type": "string", "description": "focus_item: 物品/方块/怪物 ID" },
                     "kind": { "type": "string", "enum": ["item", "block", "creature", "bind"], "default": "item" },
+                    "x": { "type": "number", "description": "click/hover/scroll 逻辑 X 坐标" },
+                    "y": { "type": "number", "description": "click/hover/scroll 逻辑 Y 坐标" },
+                    "dx": { "type": "number", "description": "scroll 横向像素（正右/负左，如 -400 向右翻）" },
+                    "dy": { "type": "number", "description": "scroll 纵向像素（负向下滚，正向上滚，如 -500）" },
+                    "x1": { "type": "number", "description": "drag 起点 X" },
+                    "y1": { "type": "number", "description": "drag 起点 Y" },
+                    "x2": { "type": "number", "description": "drag 终点 X" },
+                    "y2": { "type": "number", "description": "drag 终点 Y" },
+                    "steps": { "type": "integer", "default": 8, "description": "drag 分步数" },
+                    "double": { "type": "boolean", "default": false },
+                    "text": { "type": "string", "description": "type: 输入文字" },
+                    "width": { "type": "number", "description": "resize: 窗口宽" },
+                    "height": { "type": "number", "description": "resize: 窗口高" },
                     "scope": { "type": "string", "enum": ["all", "items", "drops", "tweaker", "saves", "profile"], "default": "all" },
                     "message": { "type": "string" },
-                    "path": { "type": "string", "description": "screenshot: 可选 PNG 保存路径（默认 %APPDATA%/CTW-ZHRust/last_screenshot.png）" }
+                    "path": { "type": "string", "description": "screenshot: 可选 PNG 保存路径" }
                 }
             }
         }
@@ -1145,10 +1207,15 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
         "ctw_ui_control" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("state");
-            if action == "state" {
-                http_bridge_request("GET", "/state", None)
-            } else {
-                http_bridge_request("POST", "/rpc", Some(args))
+            let space = args.get("space").and_then(|v| v.as_str()).unwrap_or("user");
+            match action {
+                "start_qa" => {
+                    let off = args.get("offscreen").and_then(|v| v.as_bool()).unwrap_or(false);
+                    start_qa_instance(off)
+                }
+                "close_qa" => http_bridge_request_space("qa", "POST", "/rpc", Some(&json!({ "action": "close" }))),
+                "state" => http_bridge_request_space(space, "GET", "/state", None),
+                _ => http_bridge_request_space(space, "POST", "/rpc", Some(args)),
             }
         }
         _ => Err(format!("未知工具: {name}")),

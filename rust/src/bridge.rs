@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ctw_core::{bridge_info_path, BridgeInfo, DEFAULT_BRIDGE_PORT};
+use ctw_core::{bridge_info_path_for, BridgeInfo, DEFAULT_BRIDGE_PORT};
 use eframe::egui;
 use serde_json::{json, Value};
 
@@ -18,6 +18,7 @@ pub struct BridgeCmd {
 pub struct BridgeHandle {
     pub port: u16,
     pub token: String,
+    pub space: String,
     pub rx: mpsc::Receiver<BridgeCmd>,
     pub state: Arc<Mutex<Value>>,
     stop: Arc<AtomicBool>,
@@ -35,7 +36,7 @@ impl BridgeHandle {
 impl Drop for BridgeHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(p) = bridge_info_path() {
+        if let Some(p) = bridge_info_path_for(&self.space) {
             if let Ok(txt) = fs::read_to_string(&p) {
                 if let Ok(info) = serde_json::from_str::<BridgeInfo>(&txt) {
                     if info.pid == self.pid {
@@ -67,15 +68,24 @@ fn gen_token(pid: u32, port: u16) -> String {
     format!("{a:016x}{b:016x}")
 }
 
-pub fn start_bridge(preferred_port: u16, ctx: egui::Context) -> Result<BridgeHandle, String> {
-    let target_port = if preferred_port == 0 {
-        DEFAULT_BRIDGE_PORT
+pub fn start_bridge(
+    preferred_port: u16,
+    space: &str,
+    read_only: bool,
+    ctx: egui::Context,
+) -> Result<BridgeHandle, String> {
+    let listener = if space == "qa" {
+        TcpListener::bind(("127.0.0.1", 0))
     } else {
-        preferred_port
-    };
-    let listener = TcpListener::bind(("127.0.0.1", target_port))
-        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
-        .map_err(|e| format!("绑定本地桥接端口失败: {e}"))?;
+        let target_port = if preferred_port == 0 {
+            DEFAULT_BRIDGE_PORT
+        } else {
+            preferred_port
+        };
+        TcpListener::bind(("127.0.0.1", target_port))
+            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+    }
+    .map_err(|e| format!("绑定本地桥接端口失败: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("读取本地桥接端口失败: {e}"))?
@@ -87,8 +97,9 @@ pub fn start_bridge(preferred_port: u16, ctx: egui::Context) -> Result<BridgeHan
     let pid = std::process::id();
     let token = gen_token(pid, port);
     let version = env!("CARGO_PKG_VERSION").to_string();
+    let space_s = space.to_string();
 
-    if let Some(p) = bridge_info_path() {
+    if let Some(p) = bridge_info_path_for(&space_s) {
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -97,6 +108,8 @@ pub fn start_bridge(preferred_port: u16, ctx: egui::Context) -> Result<BridgeHan
             token: token.clone(),
             pid,
             version: version.clone(),
+            space: space_s.clone(),
+            read_only,
         };
         if let Ok(s) = serde_json::to_string_pretty(&info) {
             let _ = fs::write(&p, s);
@@ -110,6 +123,8 @@ pub fn start_bridge(preferred_port: u16, ctx: egui::Context) -> Result<BridgeHan
         "version": version,
         "pid": pid,
         "port": port,
+        "space": space_s,
+        "read_only": read_only,
     })));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -117,6 +132,7 @@ pub fn start_bridge(preferred_port: u16, ctx: egui::Context) -> Result<BridgeHan
     let stop_bg = Arc::clone(&stop);
     let tok_bg = token.clone();
     let ver_bg = version;
+    let sp_bg = space_s.clone();
 
     thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
@@ -127,8 +143,9 @@ pub fn start_bridge(preferred_port: u16, ctx: egui::Context) -> Result<BridgeHan
                     let tok_c = tok_bg.clone();
                     let ctx_c = ctx.clone();
                     let ver_c = ver_bg.clone();
+                    let sp_c = sp_bg.clone();
                     thread::spawn(move || {
-                        handle_conn(stream, tx_c, st_c, tok_c, ctx_c, ver_c, pid, port);
+                        handle_conn(stream, tx_c, st_c, tok_c, ctx_c, ver_c, sp_c, read_only, pid, port);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -144,6 +161,7 @@ pub fn start_bridge(preferred_port: u16, ctx: egui::Context) -> Result<BridgeHan
     Ok(BridgeHandle {
         port,
         token,
+        space: space_s,
         rx,
         state,
         stop,
@@ -180,6 +198,8 @@ fn handle_conn(
     expected_token: String,
     ctx: egui::Context,
     version: String,
+    space: String,
+    read_only: bool,
     pid: u32,
     port: u16,
 ) {
@@ -238,6 +258,8 @@ fn handle_conn(
                 "ok": true,
                 "app": "CTW-ZHRust",
                 "version": version,
+                "space": space,
+                "read_only": read_only,
                 "pid": pid,
                 "port": port
             }),

@@ -84,7 +84,16 @@ pub fn config_path() -> Option<PathBuf> {
 }
 
 pub fn bridge_info_path() -> Option<PathBuf> {
-    Some(app_data_dir()?.join("bridge.json"))
+    bridge_info_path_for("user")
+}
+
+pub fn bridge_info_path_for(space: &str) -> Option<PathBuf> {
+    let fname = if space == "qa" {
+        "bridge_qa.json"
+    } else {
+        "bridge.json"
+    };
+    Some(app_data_dir()?.join(fname))
 }
 
 pub fn load_config() -> AppConfig {
@@ -115,10 +124,18 @@ pub struct BridgeInfo {
     pub token: String,
     pub pid: u32,
     pub version: String,
+    #[serde(default)]
+    pub space: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 pub fn read_bridge_info() -> Option<BridgeInfo> {
-    let p = bridge_info_path()?;
+    read_bridge_info_for("user")
+}
+
+pub fn read_bridge_info_for(space: &str) -> Option<BridgeInfo> {
+    let p = bridge_info_path_for(space)?;
     let txt = fs::read_to_string(p).ok()?;
     serde_json::from_str::<BridgeInfo>(&txt).ok()
 }

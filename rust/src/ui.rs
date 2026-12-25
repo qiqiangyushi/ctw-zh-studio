@@ -218,20 +218,32 @@ pub struct CtwApp {
     dl_error: Option<String>,
     last_titlebar_dark: Option<bool>,
 
-    // Local MCP / AI bridge
+    // Local MCP / AI bridge & headless QA input injection
     bridge: Option<BridgeHandle>,
     last_bridge_sync: Option<std::time::Instant>,
     mcp_show_real_path: bool,
     last_hwnd: isize,
+    is_qa: bool,
+    synthetic_input_queue: std::collections::VecDeque<Vec<egui::Event>>,
+    pending_viewport_size: Option<egui::Vec2>,
+    pending_close: bool,
+    last_viewport_size: [f32; 2],
 }
 
 impl CtwApp {
-    pub fn new(cfg: AppConfig, bridge: Option<BridgeHandle>) -> Self {
+    pub fn new(cfg: AppConfig, bridge: Option<BridgeHandle>, is_qa: bool) -> Self {
         let pal = resolve_palette(cfg.theme_mode);
         let bridge_log = bridge.as_ref().map(|b| {
-            format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
+            format!(
+                "已启用 AI & MCP 本地桥接 [{}]：127.0.0.1:{}（仅本机 Token 访问）",
+                b.space, b.port
+            )
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.18（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec![if is_qa {
+            "CTW-ZHRust v2.5.19 [AI后台检测空间] 已启动（不抢焦点、与主窗口隔离）。".to_string()
+        } else {
+            "欢迎使用 CTW-ZHRust v2.5.19（纯原生 Rust + egui，零 WebView）！".to_string()
+        }];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -367,6 +379,11 @@ impl CtwApp {
             last_bridge_sync: None,
             mcp_show_real_path: false,
             last_hwnd: 0,
+            is_qa,
+            synthetic_input_queue: std::collections::VecDeque::new(),
+            pending_viewport_size: None,
+            pending_close: false,
+            last_viewport_size: [1200.0, 760.0],
         };
         app.rescan_games(false);
         app.refresh_saves();
@@ -932,9 +949,26 @@ impl CtwApp {
 }
 
 impl eframe::App for CtwApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(batch) = self.synthetic_input_queue.pop_front() {
+            raw_input.events.extend(batch);
+            ctx.request_repaint();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.last_hwnd == 0 {
             self.last_hwnd = get_window_hwnd(frame);
+        }
+        let sr = ctx.screen_rect();
+        self.last_viewport_size = [sr.width(), sr.height()];
+        if let Some(sz) = self.pending_viewport_size.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
+        }
+        if self.pending_close {
+            self.pending_close = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         if self.last_titlebar_dark != Some(self.pal.is_dark) {
             apply_windows_titlebar(frame, self.pal.is_dark);
@@ -942,8 +976,11 @@ impl eframe::App for CtwApp {
         }
         self.poll_update();
         self.poll_bridge();
+        if !self.synthetic_input_queue.is_empty() {
+            ctx.request_repaint();
+        }
         if self.dl_rx.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
-        if self.bridge.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
+        if self.bridge.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(if self.is_qa { 80 } else { 500 })); }
         let tr = strings(self.cfg.lang);
         let has_new_ver = matches!(self.update_status, Some(UpdateResult::Available { .. }));
         // Left Sidebar (compact & grouped)
@@ -969,7 +1006,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.18").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.19").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1375,7 +1412,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.18", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.19", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -3629,6 +3666,9 @@ impl CtwApp {
             "ok": true,
             "app": "CTW-ZHRust",
             "version": env!("CARGO_PKG_VERSION"),
+            "space": if self.is_qa { "qa" } else { "user" },
+            "read_only": self.is_qa,
+            "window_size": self.last_viewport_size,
             "page_ref": meta.ref_id,
             "page_key": meta.page_key,
             "page_title": meta.title,
@@ -3811,6 +3851,90 @@ impl CtwApp {
                     self.log(format!("AI 桥接已刷新数据 ({scope})。"));
                 }
                 serde_json::json!({ "ok": true, "scope": scope })
+            }
+            "click" => {
+                let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let is_double = req.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
+                let button = match req.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
+                    "right" | "secondary" => egui::PointerButton::Secondary,
+                    "middle" => egui::PointerButton::Middle,
+                    _ => egui::PointerButton::Primary,
+                };
+                let pos = egui::pos2(x, y);
+                let mods = egui::Modifiers::NONE;
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(pos)]);
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos, button, pressed: true, modifiers: mods }]);
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers: mods }]);
+                if is_double {
+                    self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos, button, pressed: true, modifiers: mods }]);
+                    self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers: mods }]);
+                }
+                serde_json::json!({ "ok": true, "queued": "click", "x": x, "y": y, "double": is_double })
+            }
+            "hover" => {
+                let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let pos = egui::pos2(x, y);
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(pos)]);
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(pos)]);
+                serde_json::json!({ "ok": true, "queued": "hover", "x": x, "y": y })
+            }
+            "scroll" => {
+                let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or((self.last_viewport_size[0] * 0.6) as f64) as f32;
+                let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or((self.last_viewport_size[1] * 0.5) as f64) as f32;
+                let dx = req.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let dy = req.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let pos = egui::pos2(x, y);
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(pos)]);
+                // Split large scroll into smooth steps so ScrollArea inertia & clamping behave naturally
+                let steps = ((dx.abs().max(dy.abs()) / 120.0).ceil() as usize).clamp(1, 12);
+                let step_delta = egui::vec2(dx / steps as f32, dy / steps as f32);
+                for _ in 0..steps {
+                    self.synthetic_input_queue.push_back(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: step_delta,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                serde_json::json!({ "ok": true, "queued": "scroll", "x": x, "y": y, "dx": dx, "dy": dy, "steps": steps })
+            }
+            "drag" => {
+                let x1 = req.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y1 = req.get("y1").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let x2 = req.get("x2").and_then(|v| v.as_f64()).unwrap_or(x1 as f64) as f32;
+                let y2 = req.get("y2").and_then(|v| v.as_f64()).unwrap_or(y1 as f64) as f32;
+                let steps = req.get("steps").and_then(|v| v.as_u64()).unwrap_or(8).clamp(2, 30) as usize;
+                let mods = egui::Modifiers::NONE;
+                let p1 = egui::pos2(x1, y1);
+                let p2 = egui::pos2(x2, y2);
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(p1)]);
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos: p1, button: egui::PointerButton::Primary, pressed: true, modifiers: mods }]);
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let cur = egui::pos2(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+                    self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(cur)]);
+                }
+                self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos: p2, button: egui::PointerButton::Primary, pressed: false, modifiers: mods }]);
+                serde_json::json!({ "ok": true, "queued": "drag", "steps": steps })
+            }
+            "type" => {
+                let txt = req.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                self.synthetic_input_queue.push_back(vec![egui::Event::Text(txt.clone())]);
+                serde_json::json!({ "ok": true, "queued": "type", "text": txt })
+            }
+            "resize" => {
+                let w = req.get("width").and_then(|v| v.as_f64()).unwrap_or(1200.0).clamp(960.0, 2560.0) as f32;
+                let h = req.get("height").and_then(|v| v.as_f64()).unwrap_or(760.0).clamp(620.0, 1600.0) as f32;
+                self.pending_viewport_size = Some(egui::vec2(w, h));
+                serde_json::json!({ "ok": true, "width": w, "height": h })
+            }
+            "close" => {
+                self.pending_close = true;
+                serde_json::json!({ "ok": true, "closing": true })
             }
             "notify" => {
                 let msg = req.get("message").and_then(|v| v.as_str()).unwrap_or("");
