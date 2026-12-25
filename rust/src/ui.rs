@@ -32,7 +32,7 @@ use ctw_core::tweaker::{
     read_starting_items, read_worker, read_worker_backup, read_world, restore_craft_speed,
     restore_magic_from_backup, save_difficulty, save_exp, save_levels, save_magic_spells,
     save_mportal_decrease_time, save_quest_award, save_skills, save_starting_items,
-    save_worker, save_world, scale_levels_strict, validate_levels_strict, MagicSpellEntry,
+    save_heroes, save_worker, save_world, scale_levels_strict, validate_levels_strict, MagicSpellEntry,
     DIFF_LABELS, EXP_ITEMS, FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
 use std::sync::mpsc::Receiver;
@@ -2437,7 +2437,7 @@ impl CtwApp {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("提示：行走/爬墙/爬梯速度建议 <= 原版 2 倍，过高易卡墙；保存时同步修改男矮人(worker)与女矮人(worker_female，Sisters in Arms DLC)。")
+                    egui::RichText::new("提示：行走/爬墙/爬梯速度建议 <= 原版 2 倍，过高易卡墙；保存时同步修改男矮人(worker)与女矮人(worker_female)。蛙仙人/美猴王等 10 位英雄在 creatures_5.xml，可点下方按钮一键同步。")
                         .color(self.pal.amber_text),
                 );
                 ui.add_space(8.0);
@@ -2451,6 +2451,20 @@ impl CtwApp {
                                     self.log("已保存 creatures.xml 的 worker 与 worker_female 属性（男/女矮人同步，并自动保存到我的方案快照）。");
                                 }
                                 Err(e) => self.log(format!("[错误] {e}")),
+                            }
+                        }
+                    }
+                    let bh = ui
+                        .add(self.pill_btn("同步到全部英雄 (DLC)", false))
+                        .on_hover_text("将左侧属性一键同步到 data/creatures_5.xml 中全部 10 位英雄（蛙仙人 hero_frog、美猴王 hero_monkey_king 等）。已召唤的旧英雄建议收起雕像重放或新开档生效。");
+                    self.reg_ref("@b_sync_heroes", "button", "同步到全部英雄(DLC)", bh.rect);
+                    if bh.clicked() {
+                        if let Some(ref p) = self.game_dir.clone() {
+                            match save_heroes(p, &self.worker_vals) {
+                                Ok(n) => {
+                                    self.log(format!("已将当前矮人属性同步到 creatures_5.xml 中全部 {n} 位英雄（含蛙仙人、美猴王等；旧存档建议重放雕像或新开档生效）。"));
+                                }
+                                Err(e) => self.log(format!("[同步英雄失败] {e}")),
                             }
                         }
                     }
@@ -3242,7 +3256,12 @@ impl CtwApp {
             })
             .collect();
 
-        let page_size = 66usize;
+        let gap_x = 4.0_f32;
+        let base_tile_w = 72.0_f32;
+        let inner_avail = (ui.available_width() - 30.0).max(460.0);
+        let cols_n = (inner_avail / (base_tile_w + gap_x)).floor().max(6.0) as usize;
+        let tile_w = ((inner_avail - gap_x * (cols_n as f32 - 1.0)) / cols_n as f32 - 3.0).max(62.0);
+        let page_size = cols_n * 5;
         let total_pages = ((filtered.len() + page_size - 1) / page_size).max(1);
         if self.sav_page >= total_pages {
             self.sav_page = total_pages - 1;
@@ -3260,9 +3279,7 @@ impl CtwApp {
                     .rounding(egui::Rounding::same(10.0))
                     .inner_margin(egui::Margin::same(6.0))
                     .show(ui, |ui| {
-                        let tile_w = 72.0_f32;
-                        let gap_x = 4.0_f32;
-                        let cols_n = ((ui.available_width() - 4.0) / (tile_w + gap_x)).floor().max(6.0) as usize;
+                        ui.set_width(ui.available_width());
                         let mut clicked = None;
                         for chunk in page_items.chunks(cols_n) {
                             ui.horizontal(|ui| {

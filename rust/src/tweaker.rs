@@ -554,6 +554,39 @@ pub fn save_worker(game_dir: &Path, vals: &HashMap<String, String>) -> Result<()
     write_utf8_norm(&p, &out)
 }
 
+/// Sync dwarf stat overrides to all Heroes DLC heroes (`hero_*`) in `data/creatures_5.xml`.
+pub fn save_heroes(game_dir: &Path, vals: &HashMap<String, String>) -> Result<usize, String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir.join("data").join("creatures_5.xml");
+    if !p.is_file() {
+        return Err("未找到 data/creatures_5.xml（需要 Heroes 英雄 DLC）".to_string());
+    }
+    let txt = read_utf8(&p)?;
+    let cranges = spell_comment_ranges(&txt);
+    let open_re = Regex::new(r#"<creature\s+name="hero_[^"]+"[^>]*>"#).unwrap();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for m in open_re.find_iter(&txt) {
+        if spell_in_comment(m.start(), &cranges) {
+            continue;
+        }
+        if let Some(rel) = txt[m.end()..].find("</creature>") {
+            spans.push((m.start(), m.end() + rel));
+        }
+    }
+    if spans.is_empty() {
+        return Ok(0);
+    }
+    let mut out = txt;
+    let count = spans.len();
+    for (s, e) in spans.into_iter().rev() {
+        let blk = apply_worker_vals_to_block(out[s..e].to_string(), vals);
+        out.replace_range(s..e, &blk);
+    }
+    write_utf8_norm(&p, &out)?;
+    Ok(count)
+}
+
 // ---------- skills.xml ----------
 pub fn read_skills_backup(game_dir: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
