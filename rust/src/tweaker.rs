@@ -457,17 +457,37 @@ pub fn append_levels_strict(
     }
 }
 
-// ---------- creatures.xml -> worker ----------
-fn worker_span(txt: &str) -> Result<(usize, usize), String> {
-    let re = Regex::new(r#"<creature\s+name="worker"\s*>"#).unwrap();
+// ---------- creatures.xml -> worker & worker_female (Sisters in Arms DLC) ----------
+fn creature_span(txt: &str, creature_name: &str) -> Result<(usize, usize), String> {
+    let re = Regex::new(&format!(
+        r#"<creature\s+name="{}"\s*>"#,
+        regex::escape(creature_name)
+    ))
+    .unwrap();
     let m = re
         .find(txt)
-        .ok_or_else(|| "未在 creatures.xml 找到 worker 定义".to_string())?;
+        .ok_or_else(|| format!("未在 creatures.xml 找到 {creature_name} 定义"))?;
     let end = txt[m.end()..]
         .find("</creature>")
         .map(|i| m.end() + i)
-        .ok_or_else(|| "worker 标签未闭合".to_string())?;
+        .ok_or_else(|| format!("{creature_name} 标签未闭合"))?;
     Ok((m.start(), end))
+}
+
+fn worker_span(txt: &str) -> Result<(usize, usize), String> {
+    creature_span(txt, "worker")
+}
+
+fn apply_worker_vals_to_block(mut blk: String, vals: &HashMap<String, String>) -> String {
+    for (k, v) in vals {
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(r#"(<{}\s+value=")[^"]*("\s*/>)"#, regex::escape(k))).unwrap();
+        blk = re.replace(&blk, format!("${{1}}{v}${{2}}")).to_string();
+    }
+    blk
 }
 
 pub fn read_worker_backup(game_dir: &Path) -> HashMap<String, String> {
@@ -524,16 +544,14 @@ pub fn save_worker(game_dir: &Path, vals: &HashMap<String, String>) -> Result<()
     let p = game_dir.join("data").join("creatures.xml");
     let txt = read_utf8(&p)?;
     let (s, e) = worker_span(&txt)?;
-    let mut blk = txt[s..e].to_string();
-    for (k, v) in vals {
-        let v = v.trim();
-        if v.is_empty() {
-            continue;
-        }
-        let re = Regex::new(&format!(r#"(<{}\s+value=")[^"]*("\s*/>)"#, regex::escape(k))).unwrap();
-        blk = re.replace(&blk, format!("${{1}}{v}${{2}}")).to_string();
+    let blk = apply_worker_vals_to_block(txt[s..e].to_string(), vals);
+    let mut out = format!("{}{}{}", &txt[..s], blk, &txt[e..]);
+    // Sync Sisters in Arms DLC female dwarf template (`worker_female`) when present
+    if let Ok((fs, fe)) = creature_span(&out, "worker_female") {
+        let fblk = apply_worker_vals_to_block(out[fs..fe].to_string(), vals);
+        out = format!("{}{}{}", &out[..fs], fblk, &out[fe..]);
     }
-    write_utf8_norm(&p, &format!("{}{}{}", &txt[..s], blk, &txt[e..]))
+    write_utf8_norm(&p, &out)
 }
 
 // ---------- skills.xml ----------
@@ -960,7 +978,7 @@ pub fn apply_multipliers(
     }
 
     logs.push(format!(
-        "全局倍率已应用（基于备份重算并保留中文注释与矮人属性）：方块={nb}，生物={nc}，配方={nr}。"
+        "全局倍率已应用（基于备份重算并保留中文注释与男/女矮人属性）：方块={nb}，生物={nc}，配方={nr}。"
     ));
     Ok(())
 }

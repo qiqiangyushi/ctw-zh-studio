@@ -2273,7 +2273,7 @@ impl CtwApp {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("提示：行走/爬墙/爬梯速度建议 <= 原版 2 倍，过高易卡墙或卡梯子。")
+                    egui::RichText::new("提示：行走/爬墙/爬梯速度建议 <= 原版 2 倍，过高易卡墙；保存时同步修改男矮人(worker)与女矮人(worker_female，Sisters in Arms DLC)。")
                         .color(self.pal.amber_text),
                 );
                 ui.add_space(8.0);
@@ -2284,7 +2284,7 @@ impl CtwApp {
                                 Ok(()) => {
                                     self.mod_profile.worker = self.worker_vals.clone();
                                     let _ = save_profile(&self.mod_profile);
-                                    self.log("已保存 creatures.xml 的 worker 属性（并自动同步到我的方案快照）。");
+                                    self.log("已保存 creatures.xml 的 worker 与 worker_female 属性（男/女矮人同步，并自动保存到我的方案快照）。");
                                 }
                                 Err(e) => self.log(format!("[错误] {e}")),
                             }
