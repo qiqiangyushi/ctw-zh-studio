@@ -129,13 +129,13 @@ pub const PAGES: &[PageMeta] = &[
         page_key: "BackpackRewards",
         title: "背包与奖励 / 世界",
         ui_loc: "rust/src/ui.rs::draw_backpack_rewards",
-        logic_loc: "rust/src/tweaker.rs::save_starting_items/save_quest_award/save_world",
+        logic_loc: "rust/src/tweaker.rs::save_starting_items/save_quest_award/save_world/save_magic_spells",
         data_files: "data/world.xml, data/items*.xml, data/quest_awards*.xml",
-        what: "配置新开档初始背包、任务奖励和世界全局参数（如商店刷出间隔、地图尺寸等）。",
-        controls: "左侧切换编辑「任务奖励」或「开局初始背包」，右侧点图标快速添加物品和数量。",
+        what: "配置新开档初始背包、任务奖励、世界全局参数（回蓝耗时/传送门时长等）以及 16 个魔法法术的蓝耗与效果。",
+        controls: "左侧上下滚动可同时改「任务奖励 / 开局背包」「常用世界参数 (ManaRestoreTime / DefaultMagicPortalTime)」和「魔法与回蓝 (items*.xml)」；右侧点图标快速添加物品。",
         examples: &[
-            "新开档自带火把和面包：切到「开局背包」，双击添加火把 20 个、苹果 20 个。",
-            "改世界规则：直接改 world.xml 参数（如人口/魔法/刷新时间）后点保存。",
+            "让魔法几乎秒回 + 全法术免费：在「魔法与回蓝」点「回蓝 1 秒」「全部法术 0 蓝耗」并点保存。",
+            "改法师装备自动回蓝 / 药水回蓝量：去 @p7 物品与属性页修改 generate_mana 或 mana 字段。",
         ],
     },
     PageMeta {

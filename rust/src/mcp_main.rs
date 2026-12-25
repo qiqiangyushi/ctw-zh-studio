@@ -22,9 +22,10 @@ use ctw_core::save_ed::{
 };
 use ctw_core::scanner::{restore_all_backups, scan_game_installs};
 use ctw_core::tweaker::{
-    append_levels_strict, read_exp, read_levels, read_skills, read_skills_backup, read_worker,
-    read_worker_backup, read_world, save_exp, save_levels, save_skills, save_worker, save_world,
-    SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
+    append_levels_strict, read_exp, read_levels, read_magic_spells, read_magic_spells_backup,
+    read_skills, read_skills_backup, read_worker, read_worker_backup, read_world,
+    restore_magic_from_backup, save_exp, save_levels, save_magic_spells, save_skills,
+    save_worker, save_world, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
 use ctw_core::{load_config, read_bridge_info};
 use serde_json::{json, Value};
@@ -281,6 +282,8 @@ fn tool_definitions() -> Value {
                     "build": { "type": "string", "description": "如 x2 / x99" },
                     "get_healt": { "type": "string", "description": "攻击吸血百分比，如 20%" },
                     "regen_healt": { "type": "string", "description": "饰品回血百分比，如 15%" },
+                    "generate_mana": { "type": "string", "description": "穿戴自动回蓝速率，如 0.004 / 0.05" },
+                    "mana": { "type": "string", "description": "法力药水回蓝量，如 5 / 30 / 99" },
                     "armor": { "type": "string", "description": "护甲加成" },
                     "shop_count": { "type": "string", "description": "商店单次购买数量" },
                     "shop_cost": { "type": "string", "description": "商店价格" },
@@ -409,6 +412,36 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["get", "capture", "apply", "restore_all"], "default": "get" },
+                    "game_dir": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ctw_magic",
+            "description": "读取或修改《打造世界》魔法与回蓝：ManaRestoreTime（回1点蓝耗时秒）、DefaultMagicPortalTime（传送门时长）以及 items*.xml 中全部 16 个法术的蓝耗/范围/时长/威力（自动备份）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "set", "restore_orig"], "default": "read" },
+                    "mana_restore_time": { "type": "string", "description": "可选：world.xml ManaRestoreTime（默认180，改1几乎秒回）" },
+                    "portal_time": { "type": "string", "description": "可选：world.xml DefaultMagicPortalTime（默认300）" },
+                    "all_cost": { "type": "string", "description": "可选：一键将全部法术 use_mana 设为该值（如 0 或 1）" },
+                    "spells": {
+                        "type": "array",
+                        "description": "可选：逐个更新法术 {name, use_mana, radius, time, count, power_val}",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "use_mana": { "type": "string" },
+                                "radius": { "type": "string" },
+                                "time": { "type": "string" },
+                                "count": { "type": "string" },
+                                "power_val": { "type": "string" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
                     "game_dir": { "type": "string" }
                 }
             }
@@ -633,6 +666,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 "build": m.prop_get("build"),
                 "get_healt": m.prop_get("get_healt"),
                 "regen_healt": m.prop_get("regen_healt"),
+                "generate_mana": m.prop_get("generate_mana"),
+                "mana": m.prop_get("mana"),
                 "armor": m.prop_get("armor"),
                 "shop_count": m.shop_count,
                 "shop_cost": m.shop_cost,
@@ -661,7 +696,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 }));
             }
 
-            for key in ["attack", "speed", "build", "get_healt", "regen_healt", "armor"] {
+            for key in ["attack", "speed", "build", "get_healt", "regen_healt", "generate_mana", "mana", "armor"] {
                 if let Some(v) = args.get(key) {
                     m.set_prop_kv(key, &json_val_to_string(v));
                 }
@@ -687,6 +722,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 "build": m.prop_get("build"),
                 "get_healt": m.prop_get("get_healt"),
                 "regen_healt": m.prop_get("regen_healt"),
+                "generate_mana": m.prop_get("generate_mana"),
+                "mana": m.prop_get("mana"),
                 "armor": m.prop_get("armor"),
                 "shop_count": m.shop_count,
                 "shop_cost": m.shop_cost,
@@ -1051,6 +1088,59 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     }))
                 }
             }
+        }
+        "ctw_magic" => {
+            let gdir = resolve_game_dir(args)?;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+            if action == "restore_orig" {
+                let (n, wvals) = restore_magic_from_backup(&gdir)?;
+                notify_gui_reload("tweaker", &format!("MCP 已恢复魔法原版（{n} 项法术）"));
+                return Ok(json!({ "ok": true, "restored_spells": n, "world": wvals }));
+            }
+            if action == "set" {
+                let mut w_sub = HashMap::new();
+                if let Some(v) = args.get("mana_restore_time") {
+                    w_sub.insert("ManaRestoreTime".to_string(), json_val_to_string(v));
+                }
+                if let Some(v) = args.get("portal_time") {
+                    w_sub.insert("DefaultMagicPortalTime".to_string(), json_val_to_string(v));
+                }
+                if !w_sub.is_empty() {
+                    save_world(&gdir, &w_sub)?;
+                }
+                let mut spells = read_magic_spells(&gdir);
+                let mut touch = false;
+                if let Some(ac) = args.get("all_cost") {
+                    let cost = json_val_to_string(ac);
+                    for s in &mut spells {
+                        s.use_mana = cost.clone();
+                    }
+                    touch = true;
+                }
+                if let Some(arr) = args.get("spells").and_then(|v| v.as_array()) {
+                    for obj in arr {
+                        let Some(nm) = obj.get("name").and_then(|v| v.as_str()) else { continue };
+                        if let Some(sp) = spells.iter_mut().find(|s| s.name.eq_ignore_ascii_case(nm) || s.cn_name == nm) {
+                            if let Some(v) = obj.get("use_mana") { sp.use_mana = json_val_to_string(v); }
+                            if let Some(v) = obj.get("radius") { sp.radius = json_val_to_string(v); }
+                            if let Some(v) = obj.get("time") { sp.time = json_val_to_string(v); }
+                            if let Some(v) = obj.get("count") { sp.count = json_val_to_string(v); }
+                            if let Some(v) = obj.get("power_val") { sp.power_val = json_val_to_string(v); }
+                            touch = true;
+                        }
+                    }
+                }
+                let updated = if touch { save_magic_spells(&gdir, &spells)? } else { 0 };
+                notify_gui_reload("tweaker", &format!("MCP 已更新魔法与回蓝（{updated} 项法术）"));
+            }
+            let w = read_world(&gdir);
+            Ok(json!({
+                "ok": true,
+                "mana_restore_time": w.get("ManaRestoreTime"),
+                "portal_time": w.get("DefaultMagicPortalTime"),
+                "spells": read_magic_spells(&gdir),
+                "spells_orig": read_magic_spells_backup(&gdir)
+            }))
         }
         "ctw_ui_control" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("state");

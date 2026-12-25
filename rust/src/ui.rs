@@ -26,10 +26,11 @@ use ctw_core::scanner::{
 use ctw_core::tweaker::{
     append_levels_strict, apply_comfort_preset_all, apply_multipliers, fix_levels_strict,
     generate_increasing_curve, read_difficulty, read_exp, read_levels, read_levels_backup,
-    read_quest_award, read_skills, read_skills_backup, read_starting_items, read_worker,
-    read_worker_backup, read_world, save_difficulty,
-    save_exp, save_levels, save_quest_award, save_skills, save_starting_items, save_worker,
-    save_world, scale_levels_strict, validate_levels_strict, DIFF_LABELS, EXP_ITEMS,
+    read_magic_spells, read_magic_spells_backup, read_quest_award, read_skills,
+    read_skills_backup, read_starting_items, read_worker, read_worker_backup, read_world,
+    restore_magic_from_backup, save_difficulty, save_exp, save_levels, save_magic_spells,
+    save_quest_award, save_skills, save_starting_items, save_worker, save_world,
+    scale_levels_strict, validate_levels_strict, MagicSpellEntry, DIFF_LABELS, EXP_ITEMS,
     FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
 use std::sync::mpsc::Receiver;
@@ -147,6 +148,8 @@ pub struct CtwApp {
     mod_profile: ModProfile,
     diff_rows: Vec<(String, String)>,
     world_vals: HashMap<String, String>,
+    magic_spells: Vec<MagicSpellEntry>,
+    magic_orig: Vec<MagicSpellEntry>,
 
     mul_extract: String,
     mul_bdrop: String,
@@ -205,7 +208,7 @@ impl CtwApp {
         let bridge_log = bridge.as_ref().map(|b| {
             format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.12（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.13（纯原生 Rust + egui，零 WebView）！".to_string()];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -283,6 +286,8 @@ impl CtwApp {
             mod_profile: load_profile(),
             diff_rows: Vec::new(),
             world_vals: HashMap::new(),
+            magic_spells: Vec::new(),
+            magic_orig: Vec::new(),
             mul_extract: "1".to_string(),
             mul_bdrop: "1".to_string(),
             mul_cdrop: "1".to_string(),
@@ -466,6 +471,8 @@ impl CtwApp {
         self.skill_orig = read_skills_backup(d);
         self.diff_rows = read_difficulty(d);
         self.world_vals = read_world(d);
+        self.magic_spells = read_magic_spells(d);
+        self.magic_orig = read_magic_spells_backup(d);
         self.start_items = read_starting_items(d);
         let (qe, qx, qi) = read_quest_award(d);
         self.qa_enabled = qe;
@@ -818,7 +825,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.12").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.13").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1217,7 +1224,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.12", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.13", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -2246,6 +2253,143 @@ impl CtwApp {
                         }
                     }
                 });
+                });
+
+                ui.add_space(8.0);
+                self.card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new("魔法与回蓝 (items*.xml + world.xml)").strong());
+                    ui.label(
+                        egui::RichText::new("回蓝速度在 world.xml 的 ManaRestoreTime（默认 180 秒，改 1 几乎秒回）；法术蓝耗与范围/时间在 items.xml / items_4.xml。法师装备自动回蓝 generate_mana 与药水回蓝 mana 可去「物品与属性」页改。")
+                            .size(11.0)
+                            .color(self.pal.muted),
+                    );
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let mr = self.world_vals.entry("ManaRestoreTime".to_string()).or_default();
+                        ui.label("回蓝耗时(秒):");
+                        ui.add(egui::TextEdit::singleline(mr).desired_width(48.0));
+                        let pt = self.world_vals.entry("DefaultMagicPortalTime".to_string()).or_default();
+                        ui.label("传送门时长(秒):");
+                        ui.add(egui::TextEdit::singleline(pt).desired_width(54.0));
+                        if ui.add(self.pill_btn("回蓝1秒", false)).clicked() {
+                            self.world_vals.insert("ManaRestoreTime".to_string(), "1".to_string());
+                        }
+                        if ui.add(self.pill_btn("全法术0蓝耗", false)).clicked() {
+                            for sp in &mut self.magic_spells {
+                                sp.use_mana = "0".to_string();
+                            }
+                        }
+                        if ui.add(self.pill_btn("全法术1蓝耗", false)).clicked() {
+                            for sp in &mut self.magic_spells {
+                                sp.use_mana = "1".to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(self.primary_btn("保存魔法与回蓝")).clicked() {
+                            if let Some(ref p) = self.game_dir.clone() {
+                                let mut w_sub = HashMap::new();
+                                for k in ["ManaRestoreTime", "DefaultMagicPortalTime"] {
+                                    if let Some(v) = self.world_vals.get(k) {
+                                        w_sub.insert(k.to_string(), v.clone());
+                                    }
+                                }
+                                let r1 = save_world(p, &w_sub);
+                                let r2 = save_magic_spells(p, &self.magic_spells);
+                                match (r1, r2) {
+                                    (Ok(()), Ok(n)) => {
+                                        self.log(format!("已保存回蓝与传送门时长，并更新 {n} 项法术参数（已自动备份）。"));
+                                    }
+                                    (Err(e), _) | (_, Err(e)) => self.log(format!("[保存魔法失败] {e}")),
+                                }
+                            }
+                        }
+                        if ui.add(self.pill_btn("恢复魔法原版", false)).clicked() {
+                            if let Some(ref p) = self.game_dir.clone() {
+                                match restore_magic_from_backup(p) {
+                                    Ok((n, wvals)) => {
+                                        self.magic_spells = read_magic_spells(p);
+                                        for (k, v) in wvals {
+                                            self.world_vals.insert(k, v);
+                                        }
+                                        self.log(format!("已从备份恢复魔法原版（更新 {n} 项法术与回蓝速度）。"));
+                                    }
+                                    Err(e) => self.log(format!("[恢复魔法失败] {e}")),
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let orig_map: HashMap<String, String> = self
+                        .magic_orig
+                        .iter()
+                        .map(|o| (o.name.clone(), o.use_mana.clone()))
+                        .collect();
+                    let mod_col = if self.pal.is_dark {
+                        egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
+                    } else {
+                        egui::Color32::from_rgb(0x15, 0x80, 0x3D)
+                    };
+                    egui::Grid::new("magic_spells_grid")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([6.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("法术").strong().size(11.5));
+                            ui.label(egui::RichText::new("蓝耗").strong().size(11.5));
+                            ui.label(egui::RichText::new("范围").strong().size(11.5));
+                            ui.label(egui::RichText::new("时长").strong().size(11.5));
+                            ui.label(egui::RichText::new("威力/数量").strong().size(11.5));
+                            ui.end_row();
+
+                            for sp in &mut self.magic_spells {
+                                let orig_mana = orig_map.get(&sp.name).map(|s| s.as_str()).unwrap_or("");
+                                let modified = !orig_mana.is_empty() && orig_mana != sp.use_mana;
+                                let title = format!("{}", sp.cn_name);
+                                let lbl = if modified {
+                                    egui::RichText::new(title).size(11.5).color(mod_col).strong()
+                                } else {
+                                    egui::RichText::new(title).size(11.5)
+                                };
+                                ui.label(lbl).on_hover_text(format!(
+                                    "{} ({})\n文件: data/{}\n原版蓝耗: {}",
+                                    sp.cn_name,
+                                    sp.name,
+                                    sp.file_name,
+                                    if orig_mana.is_empty() { "?" } else { orig_mana }
+                                ));
+                                ui.add(egui::TextEdit::singleline(&mut sp.use_mana).desired_width(36.0));
+                                if sp.has_radius {
+                                    ui.add(egui::TextEdit::singleline(&mut sp.radius).desired_width(36.0));
+                                } else {
+                                    ui.label(egui::RichText::new("-").color(self.pal.muted));
+                                }
+                                if sp.has_time {
+                                    ui.add(egui::TextEdit::singleline(&mut sp.time).desired_width(42.0));
+                                } else {
+                                    ui.label(egui::RichText::new("-").color(self.pal.muted));
+                                }
+                                if !sp.power_key.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        ui.label(egui::RichText::new(if sp.power_key == "attack" { "攻" } else { "血" }).size(10.5).color(self.pal.muted));
+                                        ui.add(egui::TextEdit::singleline(&mut sp.power_val).desired_width(40.0));
+                                    });
+                                } else if sp.has_count {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        ui.label(egui::RichText::new("数").size(10.5).color(self.pal.muted));
+                                        ui.add(egui::TextEdit::singleline(&mut sp.count).desired_width(36.0));
+                                    });
+                                } else {
+                                    ui.label(egui::RichText::new("-").color(self.pal.muted));
+                                }
+                                ui.end_row();
+                            }
+                        });
                 });
             });
 

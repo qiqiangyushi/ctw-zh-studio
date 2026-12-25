@@ -1845,6 +1845,8 @@ impl CtwApp {
                     let mut v_bld = self.imod_items[idx].prop_get("build").unwrap_or_default();
                     let mut v_gh = self.imod_items[idx].prop_get("get_healt").unwrap_or_default();
                     let mut v_rh = self.imod_items[idx].prop_get("regen_healt").unwrap_or_default();
+                    let mut v_gm = self.imod_items[idx].prop_get("generate_mana").unwrap_or_default();
+                    let mut v_mn = self.imod_items[idx].prop_get("mana").unwrap_or_default();
                     let mut v_arm = self.imod_items[idx].prop_get("armor").unwrap_or_default();
                     let mut in_shop = !self.imod_items[idx].is_no_shop();
 
@@ -1892,6 +1894,20 @@ impl CtwApp {
                                 self.imod_items[idx].set_prop_kv("armor", &v_arm);
                             }
                             ui.label(egui::RichText::new("留空则移除该字段").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("generate_mana (回蓝速率)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_gm)).changed() {
+                                self.imod_items[idx].set_prop_kv("generate_mana", &v_gm);
+                            }
+                            ui.label(egui::RichText::new("法师装备/护符，例: 0.004 / 0.05").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("mana (药水回蓝量)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_mn)).changed() {
+                                self.imod_items[idx].set_prop_kv("mana", &v_mn);
+                            }
+                            ui.label(egui::RichText::new("法力药水，例: 5 / 30 / 99").size(11.0).color(self.pal.muted));
                             ui.end_row();
 
                             ui.label("商店数量 (shop_count)");

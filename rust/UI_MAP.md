@@ -11,7 +11,7 @@
 | `@p5` | `Multipliers` | 采集/掉落/合成 | `rust/src/ui.rs::draw_multipliers` | `tweaker.rs` | `blocks*.xml`, `creatures*.xml`, `craft_recipes*.xml`, `difficulty.csv` |
 | `@p6` | `DropsEditor` | 掉落编辑器 | `rust/src/ui_extra.rs::draw_drops_editor` | `drops.rs` | `data/blocks*.xml`, `data/creatures*.xml` |
 | `@p7` | `ItemsMod` | 物品与属性 | `rust/src/ui_extra.rs::draw_items_mod_page` | `items_mod.rs` | `data/craft_resources*.xml`, `data/resource_bind.xml` |
-| `@p8` | `BackpackRewards` | 背包与奖励/世界 | `rust/src/ui.rs::draw_backpack_rewards` | `tweaker.rs` | `world.xml`, `items*.xml`, `quest_awards*.xml` |
+| `@p8` | `BackpackRewards` | 背包与奖励/世界 | `rust/src/ui.rs::draw_backpack_rewards` | `tweaker.rs` | `world.xml`, `items*.xml` (魔法/回蓝), `quest_awards*.xml` |
 | `@p9` | `Extras` | 组件与 Lua 脚本 | `rust/src/ui_extra.rs::draw_extras_page` | `extras.rs` | `data/Components/**/*.xml`, `scripts/*.lua` |
 | `@p10` | `SaveEditor` | 存档背包直改 | `rust/src/ui.rs::draw_save_editor` | `save_ed.rs` | `saves/slot1/*.sav` |
 | `@p11` | `Dwarves` | 矮人装备面板 | `rust/src/ui.rs::draw_dwarves` | `save_ed.rs` | `saves/slot1/*.sav` |

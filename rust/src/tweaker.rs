@@ -33,6 +33,7 @@ pub const WORLD_PARAMS: &[(&str, &str)] = &[
     ("DayTime", "白天时长(秒)"),
     ("NightTime", "夜晚时长(秒)"),
     ("ManaRestoreTime", "回1点法力耗时(秒)"),
+    ("DefaultMagicPortalTime", "魔法传送门时长(秒)"),
     ("HealtRestoreTime", "回1点生命耗时(秒)"),
     ("SatietyDecrement", "空闲饱食衰减(秒)"),
     ("SatietyDecrementRun", "工作饱食衰减(秒)"),
@@ -962,4 +963,272 @@ pub fn apply_multipliers(
         "全局倍率已应用（基于备份重算并保留中文注释与矮人属性）：方块={nb}，生物={nc}，配方={nr}。"
     ));
     Ok(())
+}
+
+// ---------- Magic spells (items*.xml with use_mana=) ----------
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MagicSpellEntry {
+    pub file_name: String,
+    pub name: String,
+    pub cn_name: String,
+    pub use_mana: String,
+    pub time: String,
+    pub radius: String,
+    pub count: String,
+    pub power_key: String, // "attack" or "healt" or ""
+    pub power_val: String,
+    pub has_time: bool,
+    pub has_radius: bool,
+    pub has_count: bool,
+}
+
+pub fn spell_cn(name: &str) -> &'static str {
+    match name {
+        "mportal" => "传送门",
+        "portal_biome" => "跨群系传送门(橙)",
+        "portal_biome_green" => "跨群系传送门(绿)",
+        "mlight" => "魔法光",
+        "mlight_green" => "绿魔法光",
+        "mforest" => "魔法森林",
+        "mcompas" => "指南针(寻宝)",
+        "mhorn" => "集结号角",
+        "mimp" => "召唤小鬼",
+        "mfireball" => "火球术",
+        "micearrow" => "冰箭术",
+        "mrain" => "降雨术",
+        "mcollect" => "魔法收集",
+        "mexplosion" => "大爆炸",
+        "mana_generator" => "法力生成器",
+        "static_portal" => "固定传送门",
+        _ => "魔法法术",
+    }
+}
+
+fn spell_comment_ranges(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    while let Some(rel) = s[cur..].find("<!--") {
+        let start = cur + rel;
+        let end = s[start + 4..]
+            .find("-->")
+            .map(|i| start + 4 + i + 3)
+            .unwrap_or(s.len());
+        out.push((start, end));
+        cur = end;
+    }
+    out
+}
+
+fn spell_in_comment(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
+fn prop_kv_get(props: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    for tok in props.split(',') {
+        let t = tok.trim();
+        if let Some(rest) = t.strip_prefix(&prefix) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn prop_kv_set(props: &str, key: &str, val: &str) -> String {
+    let val = val.trim();
+    if val.is_empty() {
+        return props.to_string();
+    }
+    let prefix = format!("{key}=");
+    let mut parts: Vec<String> = props.split(',').map(|s| s.trim().to_string()).collect();
+    let mut replaced = false;
+    for p in &mut parts {
+        if p.starts_with(&prefix) {
+            *p = format!("{key}={val}");
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        parts.push(format!("{key}={val}"));
+    }
+    parts.join(",")
+}
+
+fn list_items_xmls(data_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(rd) = fs::read_dir(data_dir) {
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().to_string();
+            let low = fname.to_ascii_lowercase();
+            if low.starts_with("items") && low.ends_with(".xml") && e.path().is_file() {
+                names.push(fname);
+            }
+        }
+    }
+    names.sort_by(|a, b| {
+        if a == "items.xml" {
+            std::cmp::Ordering::Less
+        } else if b == "items.xml" {
+            std::cmp::Ordering::Greater
+        } else {
+            a.cmp(b)
+        }
+    });
+    names
+}
+
+fn read_magic_spells_from_data(data_dir: &Path) -> Vec<MagicSpellEntry> {
+    let mut out = Vec::new();
+    let item_re = Regex::new(r#"<item\s+[^>]*>"#).unwrap();
+    let name_re = Regex::new(r#"name="([^"]+)""#).unwrap();
+    let prop_re = Regex::new(r#"properties="([^"]+)""#).unwrap();
+
+    for fname in list_items_xmls(data_dir) {
+        let Ok(txt) = read_utf8(&data_dir.join(&fname)) else {
+            continue;
+        };
+        let cranges = spell_comment_ranges(&txt);
+        for m in item_re.find_iter(&txt) {
+            if spell_in_comment(m.start(), &cranges) {
+                continue;
+            }
+            let tag = m.as_str();
+            let Some(pc) = prop_re.captures(tag) else {
+                continue;
+            };
+            let props = &pc[1];
+            let Some(um) = prop_kv_get(props, "use_mana") else {
+                continue;
+            };
+            let Some(nc) = name_re.captures(tag) else {
+                continue;
+            };
+            let nm = nc[1].to_string();
+            let t_opt = prop_kv_get(props, "time");
+            let r_opt = prop_kv_get(props, "radius");
+            let c_opt = prop_kv_get(props, "count");
+            let (pk, pv) = if let Some(av) = prop_kv_get(props, "attack") {
+                ("attack".to_string(), av)
+            } else if let Some(hv) = prop_kv_get(props, "healt") {
+                ("healt".to_string(), hv)
+            } else {
+                (String::new(), String::new())
+            };
+            out.push(MagicSpellEntry {
+                file_name: fname.clone(),
+                cn_name: spell_cn(&nm).to_string(),
+                name: nm,
+                use_mana: um,
+                has_time: t_opt.is_some(),
+                time: t_opt.unwrap_or_default(),
+                has_radius: r_opt.is_some(),
+                radius: r_opt.unwrap_or_default(),
+                has_count: c_opt.is_some(),
+                count: c_opt.unwrap_or_default(),
+                power_key: pk,
+                power_val: pv,
+            });
+        }
+    }
+    out
+}
+
+pub fn read_magic_spells(game_dir: &Path) -> Vec<MagicSpellEntry> {
+    read_magic_spells_from_data(&game_dir.join("data"))
+}
+
+pub fn read_magic_spells_backup(game_dir: &Path) -> Vec<MagicSpellEntry> {
+    let bak = game_dir.join("data_backup_orig");
+    if bak.is_dir() {
+        read_magic_spells_from_data(&bak)
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn save_magic_spells(game_dir: &Path, spells: &[MagicSpellEntry]) -> Result<usize, String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let mut by_file: HashMap<String, Vec<&MagicSpellEntry>> = HashMap::new();
+    for s in spells {
+        by_file.entry(s.file_name.clone()).or_default().push(s);
+    }
+
+    let prop_re = Regex::new(r#"(properties=")([^"]+)(")"#).unwrap();
+    let mut total_updated = 0usize;
+
+    for (fname, list) in by_file {
+        let p = game_dir.join("data").join(&fname);
+        if !p.is_file() {
+            continue;
+        }
+        let mut txt = read_utf8(&p)?;
+        let mut changed_file = false;
+        for sp in list {
+            let pat = format!(r#"<item\s+[^>]*?name="{}"[^>]*>"#, regex::escape(&sp.name));
+            let item_re = Regex::new(&pat).unwrap();
+            let cranges = spell_comment_ranges(&txt);
+            let mut hit_span: Option<(usize, usize)> = None;
+            for m in item_re.find_iter(&txt) {
+                if !spell_in_comment(m.start(), &cranges) {
+                    hit_span = Some((m.start(), m.end()));
+                    break;
+                }
+            }
+            let Some((st, ed)) = hit_span else {
+                continue;
+            };
+            let old_tag = txt[st..ed].to_string();
+            let Some(pc) = prop_re.captures(&old_tag) else {
+                continue;
+            };
+            let mut np = prop_kv_set(&pc[2], "use_mana", &sp.use_mana);
+            if sp.has_time {
+                np = prop_kv_set(&np, "time", &sp.time);
+            }
+            if sp.has_radius {
+                np = prop_kv_set(&np, "radius", &sp.radius);
+            }
+            if sp.has_count {
+                np = prop_kv_set(&np, "count", &sp.count);
+            }
+            if !sp.power_key.is_empty() && !sp.power_val.trim().is_empty() {
+                np = prop_kv_set(&np, &sp.power_key, &sp.power_val);
+            }
+            let new_tag = prop_re
+                .replace(&old_tag, format!("${{1}}{np}${{3}}"))
+                .to_string();
+            if new_tag != old_tag {
+                txt.replace_range(st..ed, &new_tag);
+                total_updated += 1;
+                changed_file = true;
+            }
+        }
+        if changed_file {
+            write_utf8_norm(&p, &txt)?;
+        }
+    }
+    Ok(total_updated)
+}
+
+pub fn restore_magic_from_backup(game_dir: &Path) -> Result<(usize, HashMap<String, String>), String> {
+    let bak = game_dir.join("data_backup_orig");
+    if !bak.is_dir() {
+        return Err("未找到 data_backup_orig 备份目录".to_string());
+    }
+    let orig_spells = read_magic_spells_from_data(&bak);
+    let updated = save_magic_spells(game_dir, &orig_spells)?;
+
+    let mut wvals = HashMap::new();
+    if let Ok(wt) = read_utf8(&bak.join("world.xml")) {
+        let re = Regex::new(r#"(?m)^[ \t]*<param\s+name="(ManaRestoreTime|DefaultMagicPortalTime)"\s+value="([^"]*)"\s*/>"#).unwrap();
+        for cap in re.captures_iter(&wt) {
+            wvals.insert(cap[1].to_string(), cap[2].to_string());
+        }
+    }
+    if !wvals.is_empty() {
+        save_world(game_dir, &wvals)?;
+    }
+    Ok((updated, wvals))
 }
