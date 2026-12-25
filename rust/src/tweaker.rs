@@ -1358,6 +1358,70 @@ pub fn save_mportal_decrease_time(game_dir: &Path, val: &str) -> Result<bool, St
     Ok(true)
 }
 
+/// Set every uncommented `use_mana=...` and `<param name="use_mana" value="..."/>`
+/// across `data/items*.xml` and `data/craft_resources*.xml` to `0`.
+pub fn zero_all_spell_mana(game_dir: &Path) -> Result<usize, String> {
+    let data = game_dir.join("data");
+    if !data.is_dir() {
+        return Err("未找到 data 目录".to_string());
+    }
+    let prop_re = Regex::new(r#"\buse_mana=[0-9]+(?:\.[0-9]+)?"#).unwrap();
+    let param_re = Regex::new(r#"(<param\s+name="use_mana"\s+value=")[0-9]+(?:\.[0-9]+)?(")"#).unwrap();
+    let mut updated = 0usize;
+    let Ok(rd) = fs::read_dir(&data) else {
+        return Ok(0);
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = fname.to_ascii_lowercase();
+        let is_target = (low.starts_with("items") || low.starts_with("craft_resources"))
+            && low.ends_with(".xml");
+        if !is_target {
+            continue;
+        }
+        let Ok(raw) = read_utf8(&p) else {
+            continue;
+        };
+        let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut out_lines = Vec::new();
+        let mut changed = 0usize;
+        let mut in_comment = false;
+        for ln in raw.split('\n') {
+            let ln = ln.strip_suffix('\r').unwrap_or(ln);
+            let was = in_comment;
+            if ln.contains("<!--") && !ln.contains("-->") {
+                in_comment = true;
+            }
+            if ln.contains("-->") {
+                in_comment = false;
+            }
+            if was || ln.trim_start().starts_with("<!--") {
+                out_lines.push(ln.to_string());
+                continue;
+            }
+            let s1 = prop_re.replace_all(ln, "use_mana=0");
+            let s2 = param_re.replace_all(&s1, "${1}0${2}");
+            if s2 != ln {
+                changed += 1;
+                out_lines.push(s2.into_owned());
+            } else {
+                out_lines.push(ln.to_string());
+            }
+        }
+        if changed > 0 {
+            write_utf8_norm(&p, &out_lines.join(eol))?;
+            updated += changed;
+        }
+    }
+    Ok(updated)
+}
+
 pub fn restore_magic_from_backup(game_dir: &Path) -> Result<(usize, HashMap<String, String>), String> {
     let bak = game_dir.join("data_backup_orig");
     if !bak.is_dir() {

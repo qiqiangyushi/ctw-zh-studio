@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::tweaker::{
     apply_craft_speed, apply_multipliers, save_mportal_decrease_time, save_skills, save_worker,
-    save_world,
+    save_world, zero_all_spell_mana,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,20 +128,18 @@ fn preset_descriptions(preset: WorkshopPreset) -> (&'static str, &'static str) {
              Open-source editor CTW-ZHRust: https://github.com/qiqiangyushi/ctw-zh-studio",
         ),
         WorkshopPreset::Turbo => (
-            "《打造世界》爽玩增强与中文注释包：\n\
-             1. 挖矿速度 2 倍、方块/怪物掉落 2 倍、合成产出 2 倍（覆盖本体及全部 DLC）。\n\
-             2. 工作台大幅加速：材料 craft_time=x1，工作台效率 efficiency=10，合成基准计时 1/1。\n\
-             3. 魔法与传送门：回蓝 18 秒（原版 180 秒），传送门时长 900 秒，穿过传送门不扣时间（decrease_time=0）。\n\
-             4. 男/女矮人同步增强：生命 50 / 饱食 50 / 容量 20 / 移速 200 / 摔落 30 / 空手攻击 30。\n\
-             5. 技能倍率提升（skills.xml）及完整 XML 中文注释。\n\
-             开源自定义工具 CTW-ZHRust：https://github.com/qiqiangyushi/ctw-zh-studio",
-            "Craft The World Turbo & Fast Progress Pack:\n\
-             1. 2x mining speed, block drops, creature drops, and recipe output across main game & DLCs.\n\
-             2. Fast crafting: craft_time=x1, workstation efficiency=10, freetoplay timers 1/1.\n\
-             3. Magic & portal QoL: ManaRestoreTime=18s, DefaultMagicPortalTime=900s, portal decrease_time=0.\n\
-             4. Synced male & female dwarf (worker/worker_female) boost: HP 50, satiety 50, capacity 20, speed 200, fall 30, attack 30.\n\
-             5. Skill multiplier boost (skills.xml) + Chinese inline XML comments.\n\
-             Open-source editor CTW-ZHRust: https://github.com/qiqiangyushi/ctw-zh-studio",
+            "1. 挖矿/掉落/合成 2 倍（本体+DLC）\n\
+             2. 打造加速：craft_time=x1，工作台效率 10\n\
+             3. 全部法术与守卫魔法 0 耗蓝，回蓝 18s，门不扣秒\n\
+             4. 男/女矮人同步增强（老档需重招生效）\n\
+             5. 技能倍率提升 + XML 中文注释\n\
+             自定义工具：github.com/qiqiangyushi/ctw-zh-studio",
+            "1. 2x mining, drops & recipe output (base + DLCs).\n\
+             2. Fast craft: craft_time=x1, bench efficiency=10.\n\
+             3. All spells 0 mana; mana 18s; portal decrease_time=0.\n\
+             4. Synced worker & worker_female boost.\n\
+             5. Skill boost + Chinese inline XML comments.\n\
+             Custom editor: github.com/qiqiangyushi/ctw-zh-studio",
         ),
     }
 }
@@ -450,6 +448,7 @@ fn stage_preset_dir(game_dir: &Path, preset: WorkshopPreset) -> Result<PathBuf, 
             let _ = save_worker(&stage, &w);
             let _ = apply_craft_speed(&stage, "1", "10", "1", "1");
             let _ = save_mportal_decrease_time(&stage, "0");
+            let _ = zero_all_spell_mana(&stage);
             let mut wd = HashMap::new();
             wd.insert("ManaRestoreTime".to_string(), "18".to_string());
             wd.insert("DefaultMagicPortalTime".to_string(), "900".to_string());

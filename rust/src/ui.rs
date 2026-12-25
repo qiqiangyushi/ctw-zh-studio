@@ -32,7 +32,7 @@ use ctw_core::tweaker::{
     read_starting_items, read_worker, read_worker_backup, read_world, restore_craft_speed,
     restore_magic_from_backup, save_difficulty, save_exp, save_levels, save_magic_spells,
     save_mportal_decrease_time, save_quest_award, save_skills, save_starting_items,
-    save_heroes, save_worker, save_world, scale_levels_strict, validate_levels_strict, MagicSpellEntry,
+    save_heroes, save_worker, save_world, scale_levels_strict, validate_levels_strict, zero_all_spell_mana, MagicSpellEntry,
     DIFF_LABELS, EXP_ITEMS, FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
 use std::sync::mpsc::Receiver;
@@ -3001,6 +3001,11 @@ impl CtwApp {
                                 let r1 = save_world(p, &w_sub);
                                 let r2 = save_magic_spells(p, &self.magic_spells);
                                 let r3 = save_mportal_decrease_time(p, &self.magic_portal_dec);
+                                let all_zero = !self.magic_spells.is_empty()
+                                    && self.magic_spells.iter().all(|s| s.use_mana.trim() == "0");
+                                if all_zero {
+                                    let _ = zero_all_spell_mana(p);
+                                }
                                 match (r1, r2, r3) {
                                     (Ok(()), Ok(n), Ok(_)) => {
                                         self.log(format!(
