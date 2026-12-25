@@ -41,9 +41,18 @@ use ctw_core::xml_browser::{
 use crate::bridge::BridgeHandle;
 use crate::updater::{apply_downloaded_update, build_exe_url, check_latest_async, download_exe_async, open_url, DownloadMsg, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
 use crate::{
-    apply_palette, apply_windows_titlebar, get_window_hwnd, resolve_palette, save_config,
-    AppConfig, Palette, ThemeMode,
+    apply_palette, apply_qa_stealth_window, apply_windows_titlebar, get_window_hwnd,
+    resolve_palette, save_config, AppConfig, Palette, ThemeMode,
 };
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct UiRefEntry {
+    pub r: String,
+    pub kind: String,
+    pub label: String,
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -228,6 +237,8 @@ pub struct CtwApp {
     pending_viewport_size: Option<egui::Vec2>,
     pending_close: bool,
     last_viewport_size: [f32; 2],
+    qa_stealth_applied: bool,
+    pub(crate) ui_refs: Vec<UiRefEntry>,
 }
 
 impl CtwApp {
@@ -240,9 +251,9 @@ impl CtwApp {
             )
         });
         let mut logs = vec![if is_qa {
-            "CTW-ZHRust v2.5.19 [AI后台检测空间] 已启动（不抢焦点、与主窗口隔离）。".to_string()
+            "CTW-ZHRust v2.5.20 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
         } else {
-            "欢迎使用 CTW-ZHRust v2.5.19（纯原生 Rust + egui，零 WebView）！".to_string()
+            "欢迎使用 CTW-ZHRust v2.5.20（纯原生 Rust + egui，零 WebView）！".to_string()
         }];
         if let Some(bl) = bridge_log {
             logs.push(bl);
@@ -384,6 +395,8 @@ impl CtwApp {
             pending_viewport_size: None,
             pending_close: false,
             last_viewport_size: [1200.0, 760.0],
+            qa_stealth_applied: false,
+            ui_refs: Vec::new(),
         };
         app.rescan_games(false);
         app.refresh_saves();
@@ -391,6 +404,32 @@ impl CtwApp {
             app.trigger_update_check();
         }
         app
+    }
+
+    pub(crate) fn reg_ref(&mut self, r: &str, kind: &str, label: &str, rect: egui::Rect) {
+        let c = rect.center();
+        self.ui_refs.push(UiRefEntry {
+            r: r.to_string(),
+            kind: kind.to_string(),
+            label: label.to_string(),
+            center: [c.x.round(), c.y.round()],
+            size: [rect.width().round(), rect.height().round()],
+        });
+    }
+
+    fn resolve_target_pos(&self, req: &serde_json::Value) -> Result<(f32, f32, Option<String>), String> {
+        if let Some(rf) = req.get("ref").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(ent) = self.ui_refs.iter().find(|e| e.r.eq_ignore_ascii_case(rf)) {
+                return Ok((ent.center[0], ent.center[1], Some(ent.r.clone())));
+            }
+            if let Some(ent) = self.ui_refs.iter().find(|e| e.label == rf || e.label.contains(rf)) {
+                return Ok((ent.center[0], ent.center[1], Some(ent.r.clone())));
+            }
+            return Err(format!("未找到语义控件 ref='{rf}'（请先调 action=\"snapshot\" 查看当前可用 ref）"));
+        }
+        let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or((self.last_viewport_size[0] * 0.6) as f64) as f32;
+        let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or((self.last_viewport_size[1] * 0.5) as f64) as f32;
+        Ok((x, y, None))
     }
 
     pub(crate) fn log(&mut self, msg: impl Into<String>) {
@@ -957,8 +996,13 @@ impl eframe::App for CtwApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.ui_refs.clear();
         if self.last_hwnd == 0 {
             self.last_hwnd = get_window_hwnd(frame);
+        }
+        if self.is_qa && !self.qa_stealth_applied && self.last_hwnd != 0 {
+            apply_qa_stealth_window(frame);
+            self.qa_stealth_applied = true;
         }
         let sr = ctx.screen_rect();
         self.last_viewport_size = [sr.width(), sr.height()];
@@ -1006,7 +1050,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.19").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.20").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1070,7 +1114,10 @@ impl eframe::App for CtwApp {
                             .stroke(egui::Stroke::NONE)
                             .rounding(egui::Rounding::same(8.0))
                             .min_size(egui::vec2(ui.available_width(), 29.0));
-                        if ui.add(btn).clicked() {
+                        let btn_resp = ui.add(btn);
+                        let nav_idx = Self::page_index(p) + 1;
+                        self.reg_ref(&format!("@n{nav_idx}"), "nav", label, btn_resp.rect);
+                        if btn_resp.clicked() {
                             self.page = p;
                         }
                         ui.add_space(2.0);
@@ -1412,7 +1459,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.19", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.20", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -3714,6 +3761,18 @@ impl CtwApp {
         let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("state");
         match action {
             "state" => self.build_bridge_state_json(),
+            "snapshot" => {
+                let p_idx = Self::page_index(self.page);
+                let meta = page_meta(p_idx);
+                serde_json::json!({
+                    "ok": true,
+                    "page_ref": meta.ref_id,
+                    "page_title": meta.title,
+                    "window_size": self.last_viewport_size,
+                    "count": self.ui_refs.len(),
+                    "refs": self.ui_refs,
+                })
+            }
             "navigate" => {
                 let target = req.get("page").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(p) = Self::resolve_page_token(target) {
@@ -3853,8 +3912,10 @@ impl CtwApp {
                 serde_json::json!({ "ok": true, "scope": scope })
             }
             "click" => {
-                let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let (x, y, used_ref) = match self.resolve_target_pos(req) {
+                    Ok(v) => v,
+                    Err(e) => return serde_json::json!({ "ok": false, "error": e }),
+                };
                 let is_double = req.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
                 let button = match req.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
                     "right" | "secondary" => egui::PointerButton::Secondary,
@@ -3870,19 +3931,23 @@ impl CtwApp {
                     self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos, button, pressed: true, modifiers: mods }]);
                     self.synthetic_input_queue.push_back(vec![egui::Event::PointerButton { pos, button, pressed: false, modifiers: mods }]);
                 }
-                serde_json::json!({ "ok": true, "queued": "click", "x": x, "y": y, "double": is_double })
+                serde_json::json!({ "ok": true, "queued": "click", "ref": used_ref, "x": x, "y": y, "double": is_double })
             }
             "hover" => {
-                let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let (x, y, used_ref) = match self.resolve_target_pos(req) {
+                    Ok(v) => v,
+                    Err(e) => return serde_json::json!({ "ok": false, "error": e }),
+                };
                 let pos = egui::pos2(x, y);
                 self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(pos)]);
                 self.synthetic_input_queue.push_back(vec![egui::Event::PointerMoved(pos)]);
-                serde_json::json!({ "ok": true, "queued": "hover", "x": x, "y": y })
+                serde_json::json!({ "ok": true, "queued": "hover", "ref": used_ref, "x": x, "y": y })
             }
             "scroll" => {
-                let x = req.get("x").and_then(|v| v.as_f64()).unwrap_or((self.last_viewport_size[0] * 0.6) as f64) as f32;
-                let y = req.get("y").and_then(|v| v.as_f64()).unwrap_or((self.last_viewport_size[1] * 0.5) as f64) as f32;
+                let (x, y, used_ref) = match self.resolve_target_pos(req) {
+                    Ok(v) => v,
+                    Err(e) => return serde_json::json!({ "ok": false, "error": e }),
+                };
                 let dx = req.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let dy = req.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let pos = egui::pos2(x, y);
@@ -3900,7 +3965,7 @@ impl CtwApp {
                         },
                     ]);
                 }
-                serde_json::json!({ "ok": true, "queued": "scroll", "x": x, "y": y, "dx": dx, "dy": dy, "steps": steps })
+                serde_json::json!({ "ok": true, "queued": "scroll", "ref": used_ref, "x": x, "y": y, "dx": dx, "dy": dy, "steps": steps })
             }
             "drag" => {
                 let x1 = req.get("x1").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;

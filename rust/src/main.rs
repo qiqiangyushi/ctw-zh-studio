@@ -316,6 +316,45 @@ pub fn get_window_hwnd(frame: &eframe::Frame) -> isize {
     0
 }
 
+#[cfg(windows)]
+pub fn apply_qa_stealth_window(frame: &eframe::Frame) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
+        fn SetWindowLongW(hwnd: isize, n_index: i32, dw_new_long: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+        fn SetWindowPos(hwnd: isize, hwnd_after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+    const WS_EX_APPWINDOW: i32 = 0x0004_0000;
+    const WS_EX_TRANSPARENT: i32 = 0x0000_0020;
+    const WS_EX_LAYERED: i32 = 0x0008_0000;
+    const WS_EX_NOACTIVATE: i32 = 0x0800_0000;
+    const LWA_ALPHA: u32 = 0x02;
+    const HWND_BOTTOM: isize = 1;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    let hwnd = get_window_hwnd(frame);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let next = (cur & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+        // Alpha=1 keeps OpenGL swapchain actively rendering on-screen while invisible & click-through!
+        let _ = SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_qa_stealth_window(_frame: &eframe::Frame) {}
+
 #[cfg(not(windows))]
 pub fn get_window_hwnd(_frame: &eframe::Frame) -> isize {
     0
@@ -341,9 +380,9 @@ fn main() -> eframe::Result<()> {
     let offscreen = args.iter().any(|a| a == "--offscreen");
 
     let title = if is_qa {
-        "CTW-ZHRust · v2.5.19 [AI后台检测空间]"
+        "CTW-ZHRust · v2.5.20 [AI后台检测空间]"
     } else {
-        "CTW-ZHRust · v2.5.19"
+        "CTW-ZHRust · v2.5.20"
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)

@@ -89,15 +89,16 @@ impl CtwApp {
                     .map(|id| self.get_icon(ctx, id))
                     .collect();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("科技学习书倍率 (tech_ratio=xN, 默认3):").size(12.0));
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(egui::RichText::new("科技学习书倍率 (默认3):").size(12.0));
                     for (idx, (_, book_id, ratio)) in self.tech_params.book_ratios.iter_mut().enumerate() {
                         let short = book_id.replace("technology_learning_books_", "书#");
                         if let Some(tid) = book_tids.get(idx).and_then(|t| *t) {
-                            ui.add(egui::Image::new((tid, egui::vec2(22.0, 22.0))));
+                            ui.add(egui::Image::new((tid, egui::vec2(20.0, 20.0))));
                         }
-                        ui.label(egui::RichText::new(short).size(12.0));
-                        ui.add_sized([44.0, 22.0], egui::TextEdit::singleline(ratio));
-                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(short).size(11.5));
+                        ui.add_sized([34.0, 22.0], egui::TextEdit::singleline(ratio));
+                        ui.add_space(3.0);
                     }
                 });
             }
@@ -282,7 +283,7 @@ impl CtwApp {
 
             let mut clicked_node: Option<String> = None;
 
-            egui::ScrollArea::both()
+            let tech_sa = egui::ScrollArea::both()
                 .id_salt("tech_graph_scroll")
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
@@ -582,6 +583,7 @@ impl CtwApp {
                         }
                     }
                 });
+            self.reg_ref("@s_tech", "scroll", "科技树画布", tech_sa.inner_rect);
 
             if let Some(nid) = clicked_node {
                 if self.tech_selected_node.as_deref() == Some(nid.as_str()) {
@@ -1463,7 +1465,7 @@ impl CtwApp {
                             .collect();
                         let mut pick: Option<usize> = None;
                         let scroll_h = (inner_h - 76.0).max(160.0);
-                        egui::ScrollArea::vertical()
+                        let sa_files_out = egui::ScrollArea::vertical()
                             .id_salt("xml_file_list")
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
@@ -1505,6 +1507,7 @@ impl CtwApp {
                                     ui.add_space(1.5);
                                 }
                             });
+                        self.reg_ref("@s_xml_files", "scroll", "XML文件列表", sa_files_out.inner_rect);
                         ui.label(egui::RichText::new(format!("共 {} 个文件", list.len())).size(10.5).color(self.pal.muted));
                         if let Some(i) = pick {
                             self.xml_selected_file = i;
@@ -1556,7 +1559,7 @@ impl CtwApp {
                             .unwrap_or_default();
                         let mut pick_ent: Option<usize> = None;
                         let scroll_h = (inner_h - 76.0).max(160.0);
-                        egui::ScrollArea::vertical()
+                        let sa_ent_out = egui::ScrollArea::vertical()
                             .id_salt("xml_entry_list")
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
@@ -1627,6 +1630,7 @@ impl CtwApp {
                                     ui.add_space(1.5);
                                 }
                             });
+                        self.reg_ref("@s_xml_entries", "scroll", "XML条目列表", sa_ent_out.inner_rect);
                         ui.label(egui::RichText::new(format!("共 {} 条目", entries_snap.len())).size(10.5).color(self.pal.muted));
                         if let Some(i) = pick_ent {
                             self.xml_selected_entry = i;
@@ -1777,7 +1781,7 @@ impl CtwApp {
                         ui.separator();
 
                         let list_h = (inner_h - 195.0).max(140.0);
-                        egui::ScrollArea::vertical()
+                        let sa_xml_out = egui::ScrollArea::vertical()
                             .id_salt("xml_attr_scroll")
                             .max_height(list_h)
                             .auto_shrink([false, false])
@@ -1888,6 +1892,7 @@ impl CtwApp {
                                         });
                                 }
                             });
+                        self.reg_ref("@s_xml_attrs", "scroll", "XML属性列表", sa_xml_out.inner_rect);
 
                         if let Some((vs, ve, nv)) = pending_edit {
                             match replace_attr_in_place(&doc.raw, vs, ve, &nv) {

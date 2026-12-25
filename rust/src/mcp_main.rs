@@ -154,7 +154,11 @@ fn start_qa_instance(offscreen: bool) -> Result<Value, String> {
         return Err(format!("未在同目录找到 CTW-ZHRust.exe: {}", gui_exe.display()));
     }
     let mut cmd = std::process::Command::new(&gui_exe);
-    cmd.current_dir(dir).arg("--qa");
+    cmd.current_dir(dir)
+        .arg("--qa")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     if offscreen {
         cmd.arg("--offscreen");
     }
@@ -497,29 +501,30 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ctw_ui_control",
-            "description": "联动 CTW-ZHRust 窗口或独立 AI 后台检测空间（space=\"qa\"，不抢焦点、不动真实鼠标键盘）：支持 start_qa / close_qa / state / navigate / focus_item / click / hover / scroll(上下左右滑) / drag / type / resize / screenshot / reload / notify。",
+            "description": "联动 CTW-ZHRust 窗口或隐形穿透的 AI 后台检测空间（space=\"qa\"，无任务栏、不抢焦点、鼠标穿透、不动真实鼠标键盘）。推荐先 action=\"snapshot\" 拿到语义 @ref，再用 click/hover/scroll(ref=\"@...\") 精准操作，无需猜 x/y 坐标。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space": { "type": "string", "enum": ["user", "qa"], "default": "user", "description": "user=用户当前窗口，qa=独立AI后台检测空间（互不干扰）" },
-                    "action": { "type": "string", "enum": ["start_qa", "close_qa", "state", "navigate", "focus_item", "click", "hover", "scroll", "drag", "type", "resize", "screenshot", "reload", "notify"], "default": "state" },
-                    "offscreen": { "type": "boolean", "default": false, "description": "start_qa 时是否放到屏幕外" },
-                    "page": { "type": "string", "description": "navigate: @p1..@p12 或 Overview/TechTree/ItemsMod/DropsEditor/Extras/Settings 等" },
+                    "space": { "type": "string", "enum": ["user", "qa"], "default": "user" },
+                    "action": { "type": "string", "enum": ["start_qa", "close_qa", "state", "snapshot", "navigate", "focus_item", "click", "hover", "scroll", "drag", "type", "resize", "screenshot", "reload", "notify"], "default": "state" },
+                    "ref": { "type": "string", "description": "推荐：语义控件 ref（来自 snapshot，如 @n3 / @s_tech / @s_xml_attrs / @b_save_xml）" },
+                    "page": { "type": "string", "description": "navigate: @p1..@p12 或页面名" },
                     "item_id": { "type": "string", "description": "focus_item: 物品/方块/怪物 ID" },
                     "kind": { "type": "string", "enum": ["item", "block", "creature", "bind"], "default": "item" },
-                    "x": { "type": "number", "description": "click/hover/scroll 逻辑 X 坐标" },
-                    "y": { "type": "number", "description": "click/hover/scroll 逻辑 Y 坐标" },
-                    "dx": { "type": "number", "description": "scroll 横向像素（正右/负左，如 -400 向右翻）" },
-                    "dy": { "type": "number", "description": "scroll 纵向像素（负向下滚，正向上滚，如 -500）" },
-                    "x1": { "type": "number", "description": "drag 起点 X" },
-                    "y1": { "type": "number", "description": "drag 起点 Y" },
-                    "x2": { "type": "number", "description": "drag 终点 X" },
-                    "y2": { "type": "number", "description": "drag 终点 Y" },
-                    "steps": { "type": "integer", "default": 8, "description": "drag 分步数" },
+                    "dx": { "type": "number", "description": "scroll 横向像素（负向右翻，正向左）" },
+                    "dy": { "type": "number", "description": "scroll 纵向像素（负向下滚，正向上滚）" },
                     "double": { "type": "boolean", "default": false },
                     "text": { "type": "string", "description": "type: 输入文字" },
                     "width": { "type": "number", "description": "resize: 窗口宽" },
                     "height": { "type": "number", "description": "resize: 窗口高" },
+                    "x": { "type": "number", "description": "可选兜底：逻辑 X 坐标" },
+                    "y": { "type": "number", "description": "可选兜底：逻辑 Y 坐标" },
+                    "x1": { "type": "number", "description": "drag 起点 X（可选兜底）" },
+                    "y1": { "type": "number", "description": "drag 起点 Y（可选兜底）" },
+                    "x2": { "type": "number", "description": "drag 终点 X（可选兜底）" },
+                    "y2": { "type": "number", "description": "drag 终点 Y（可选兜底）" },
+                    "steps": { "type": "integer", "default": 8 },
+                    "offscreen": { "type": "boolean", "default": false },
                     "scope": { "type": "string", "enum": ["all", "items", "drops", "tweaker", "saves", "profile"], "default": "all" },
                     "message": { "type": "string" },
                     "path": { "type": "string", "description": "screenshot: 可选 PNG 保存路径" }
