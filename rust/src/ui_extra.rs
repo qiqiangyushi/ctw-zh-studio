@@ -13,8 +13,8 @@ use ctw_core::extras::{
     save_lua_script, save_tech_params,
 };
 use ctw_core::xml_browser::{
-    list_xml_backups, replace_attr_in_place, restore_xml_from_backup,
-    save_xml_with_backup_verify, tag_cn, translate_properties_cn,
+    is_tech_or_media_attr, list_xml_backups, replace_attr_in_place, restore_xml_from_backup,
+    save_xml_with_backup_verify, tag_cn, translate_drops_cn, translate_properties_cn,
 };
 use crate::ui::CtwApp;
 
@@ -1361,7 +1361,7 @@ impl CtwApp {
                     self.reload_xml_browser();
                 }
                 ui.checkbox(&mut self.xml_show_cn_labels, "中文标签");
-                ui.checkbox(&mut self.xml_only_common, "只看常用参数");
+                ui.checkbox(&mut self.xml_only_common, "隐藏动画/音效/内部代号");
             });
         });
 
@@ -1677,21 +1677,13 @@ impl CtwApp {
                         ui.add_space(4.0);
 
                         let aq = self.xml_attr_search.trim().to_lowercase();
-                        let common_keys = [
-                            "value", "attack", "healt", "satiety", "walk_speed", "climbs_speed",
-                            "climbs_ladder_speed", "capacity", "fall_height", "base_armor",
-                            "radius", "shot_time", "extract", "resources", "shop_count",
-                            "shop_cost", "properties", "ingredients", "produce", "require",
-                            "light", "chance", "prob", "count", "all",
-                        ];
                         let visible_attrs: Vec<usize> = ent
                             .attrs
                             .iter()
                             .enumerate()
                             .filter(|(_, a)| {
                                 (!self.xml_only_common
-                                    || common_keys.contains(&a.attr_name.as_str())
-                                    || common_keys.contains(&a.node_tag.as_str()))
+                                    || !is_tech_or_media_attr(&a.node_tag, &a.attr_name))
                                     && (aq.is_empty()
                                         || a.attr_name.to_lowercase().contains(&aq)
                                         || a.node_tag.to_lowercase().contains(&aq)
@@ -1704,22 +1696,39 @@ impl CtwApp {
 
                         let mut pending_edit: Option<(usize, usize, String)> = None;
                         let mut live_props_text: Option<String> = None;
+                        let mut live_drops_text: Option<String> = None;
 
-                        // Explicit column widths so description NEVER gets clipped off-screen!
-                        let p_col_w = (content_w * 0.30).clamp(138.0, 185.0);
-                        let v_col_w = 96.0_f32;
-                        let d_col_w = (content_w - p_col_w - v_col_w - 28.0).max(110.0);
+                        // Explicit column widths so description NEVER gets clipped and header aligns 1:1 with rows!
+                        let p_col_w = (content_w * 0.29).clamp(138.0, 185.0);
+                        let v_col_w = 140.0_f32;
+                        let d_col_w = (content_w - p_col_w - v_col_w - 30.0).max(110.0);
 
-                        // Header bar
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add_sized([p_col_w, 18.0], egui::Label::new(egui::RichText::new("参数").strong().size(11.5)));
-                            ui.add_sized([v_col_w, 18.0], egui::Label::new(egui::RichText::new("值").strong().size(11.5)));
-                            ui.add_sized([d_col_w, 18.0], egui::Label::new(egui::RichText::new("新手说明").strong().size(11.5)));
-                        });
+                        // Header bar (same inner margin + strict left alignment as data rows!)
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(4.0, 2.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(p_col_w - 4.0, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| { ui.label(egui::RichText::new("参数").strong().size(11.5)); },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(v_col_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| { ui.label(egui::RichText::new("值").strong().size(11.5)); },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(d_col_w - 6.0, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| { ui.label(egui::RichText::new("新手说明").strong().size(11.5)); },
+                                    );
+                                });
+                            });
                         ui.separator();
 
-                        let list_h = (inner_h - 190.0).max(140.0);
+                        let list_h = (inner_h - 195.0).max(140.0);
                         egui::ScrollArea::vertical()
                             .id_salt("xml_attr_scroll")
                             .max_height(list_h)
@@ -1729,6 +1738,9 @@ impl CtwApp {
                                     let a = &ent.attrs[*aidx];
                                     if a.attr_name == "properties" {
                                         live_props_text = Some(a.value.clone());
+                                    }
+                                    if a.node_tag == "resources" || a.attr_name == "resources" {
+                                        live_drops_text = Some(a.value.clone());
                                     }
                                     let sel = self.xml_selected_attr == *aidx;
                                     let row_bg = if sel {
@@ -1744,7 +1756,11 @@ impl CtwApp {
                                     };
                                     let key_txt = if self.xml_show_cn_labels {
                                         if a.node_tag != ent.tag {
-                                            format!("{} · {}（{}）", a.node_tag, a.attr_name, a.cn_label)
+                                            if a.attr_name == "value" {
+                                                format!("{}（{}）", a.node_tag, a.cn_label)
+                                            } else {
+                                                format!("{} · {}（{}）", a.node_tag, a.attr_name, a.cn_label)
+                                            }
                                         } else {
                                             format!("{}（{}）", a.attr_name, a.cn_label)
                                         }
@@ -1762,15 +1778,21 @@ impl CtwApp {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
                                                 let kresp = ui
-                                                    .add_sized(
-                                                        [p_col_w - 4.0, 22.0],
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&key_txt)
-                                                                .size(11.0)
-                                                                .color(if sel { self.pal.amber_text } else { self.pal.ink }),
-                                                        )
-                                                        .truncate(),
+                                                    .allocate_ui_with_layout(
+                                                        egui::vec2(p_col_w - 4.0, 22.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&key_txt)
+                                                                        .size(11.0)
+                                                                        .color(if sel { self.pal.amber_text } else { self.pal.ink }),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                        },
                                                     )
+                                                    .inner
                                                     .interact(egui::Sense::click());
                                                 if kresp.clicked() {
                                                     self.xml_selected_attr = *aidx;
@@ -1790,15 +1812,21 @@ impl CtwApp {
                                                 }
 
                                                 let dresp = ui
-                                                    .add_sized(
-                                                        [d_col_w - 6.0, 22.0],
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&a.desc)
-                                                                .size(10.5)
-                                                                .color(self.pal.muted),
-                                                        )
-                                                        .truncate(),
+                                                    .allocate_ui_with_layout(
+                                                        egui::vec2(d_col_w - 6.0, 22.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&a.desc)
+                                                                        .size(10.5)
+                                                                        .color(self.pal.muted),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                        },
                                                     )
+                                                    .inner
                                                     .interact(egui::Sense::click());
                                                 if dresp.clicked() {
                                                     self.xml_selected_attr = *aidx;
@@ -1826,6 +1854,36 @@ impl CtwApp {
                                     self.xml_dirty = true;
                                 }
                                 Err(e) => self.log(format!("[替换失败] {e}")),
+                            }
+                        }
+
+                        // Live drops CN breakdown inside @p9 if present
+                        if let Some(dtxt) = live_drops_text {
+                            let pairs = translate_drops_cn(&dtxt, &self.catalog);
+                            if !pairs.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new("掉落串中文翻译（resources）：").strong().size(11.0));
+                                egui::ScrollArea::vertical()
+                                    .id_salt("xml_drops_cn_scroll")
+                                    .max_height(56.0)
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                            for (tok, dsc) in pairs {
+                                                egui::Frame::none()
+                                                    .fill(self.pal.amber_soft)
+                                                    .rounding(egui::Rounding::same(5.0))
+                                                    .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!("{tok} → {dsc}"))
+                                                                .size(10.5)
+                                                                .color(self.pal.amber_text),
+                                                        );
+                                                    });
+                                            }
+                                        });
+                                    });
                             }
                         }
 

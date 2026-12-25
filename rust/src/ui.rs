@@ -229,7 +229,7 @@ impl CtwApp {
         let bridge_log = bridge.as_ref().map(|b| {
             format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.15（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.16（纯原生 Rust + egui，零 WebView）！".to_string()];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -310,7 +310,7 @@ impl CtwApp {
             xml_attr_search: String::new(),
             xml_selected_attr: 0,
             xml_show_cn_labels: true,
-            xml_only_common: false,
+            xml_only_common: true,
             xml_dirty: false,
             xml_undo_stack: Vec::new(),
             xml_redo_stack: Vec::new(),
@@ -919,7 +919,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.15").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.16").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1325,7 +1325,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.15", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.16", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }

@@ -228,11 +228,88 @@ pub fn xml_file_cn(rel_path: &str) -> String {
     format!("{desc}{dlc_tag}")
 }
 
+pub fn translate_drops_cn(raw: &str, catalog: &[ItemEntry]) -> Vec<(String, String)> {
+    let mut name_map: HashMap<&str, &str> = HashMap::new();
+    for e in catalog {
+        if !e.cn_name.is_empty() && e.cn_name != e.item_id {
+            name_map.insert(e.item_id.as_str(), e.cn_name.as_str());
+        }
+    }
+    let mut out = Vec::new();
+    for tok in raw.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = t.split('-').collect();
+        let id = parts[0].trim();
+        let cn = name_map
+            .get(id)
+            .copied()
+            .or_else(|| creature_fallback_cn(id))
+            .unwrap_or(id);
+        let desc = match parts.len() {
+            1 => format!("{cn} ×1（100%）"),
+            2 => format!("{cn} ×{}（100%）", parts[1].trim()),
+            _ => format!("{cn} ×{}（概率 {}%）", parts[1].trim(), parts[2].trim()),
+        };
+        out.push((t.to_string(), desc));
+    }
+    out
+}
+
+pub fn is_tech_or_media_attr(node_tag: &str, attr_name: &str) -> bool {
+    if matches!(
+        node_tag,
+        "ani"
+            | "hit"
+            | "step"
+            | "ambient"
+            | "die"
+            | "skins"
+            | "sound"
+            | "path_code"
+            | "magic_stuff_end_bone"
+            | "ai"
+            | "die_sound"
+            | "attack_sound"
+            | "move_sound"
+            | "hurt_sound"
+            | "voice"
+            | "spine"
+            | "effect"
+            | "particles"
+    ) {
+        return true;
+    }
+    matches!(
+        attr_name,
+        "file"
+            | "spine"
+            | "spine_ani"
+            | "spine_skin"
+            | "effect"
+            | "effect_scale"
+            | "offsety"
+            | "offsetx"
+            | "align"
+            | "layout"
+            | "crack"
+            | "dskin"
+            | "ani_items"
+            | "pak"
+            | "order"
+            | "title"
+            | "desc"
+            | "bone"
+    )
+}
+
 pub fn tag_cn(tag: &str) -> &'static str {
     match tag {
         "resource" => "物品/资源",
         "block" => "方块/矿石",
-        "creature" => "生物/矮人",
+        "creature" => "生物",
         "item" => "物体/法术",
         "recipe" => "合成配方",
         "param" => "世界参数",
@@ -287,53 +364,76 @@ pub fn attr_cn_and_desc_with_name(tag: &str, attr: &str, name_hint: &str) -> (&'
         "name" => ("名称/ID", "唯一编号，其它文件按它引用，慎改！（改了会导致引用失效）"),
         "id" => ("编号 ID", "唯一标识，慎改！"),
         "value" => {
-            let d = match name_hint {
-                "ManaRestoreTime" => "恢复 1 点法力所需秒数（默认 180，改 1 几乎秒回）",
-                "DefaultMagicPortalTime" => "魔法传送门默认持续秒数（默认 300）",
-                "HealtRestoreTime" => "恢复 1 点生命所需秒数（改小回血更快）",
-                "DayTime" => "白天时长（秒）",
-                "NightTime" => "夜晚时长（秒）",
-                "SatietyDecrement" => "空闲时饱食衰减间隔（秒，改大更耐饿）",
-                "SatietyDecrementRun" => "工作时饱食衰减间隔（秒，改大更耐饿）",
-                "DirectControlSpeedRatio" => "直控矮人时的移动速度倍率",
-                "HouseMinArea" => "判定为房屋的最小面积（格）",
-                "HouseTotemRadius" => "图腾庇护作用半径（格）",
-                "AutoSaveTime" => "自动存档间隔（秒）",
-                "MaxInSeqDigCount" => "连续挖掘最大格数",
-                "LiftCapacity" => "电梯最大载重/人数",
-                "TechTreeV2BaseProcent" => "科技树完成门槛比例（默认 0.7，改小解锁更快）",
+            let (lbl, d) = match name_hint {
+                "ManaRestoreTime" => ("回蓝耗时", "恢复 1 点法力所需秒数（默认 180，改 1 几乎秒回）"),
+                "DefaultMagicPortalTime" => ("传送门时长", "魔法传送门默认持续秒数（默认 300）"),
+                "HealtRestoreTime" => ("回血耗时", "恢复 1 点生命所需秒数（改小回血更快）"),
+                "DayTime" => ("白天时长", "白天时长（秒）"),
+                "NightTime" => ("夜晚时长", "夜晚时长（秒）"),
+                "SatietyDecrement" => ("空闲饱食衰减", "空闲时饱食衰减间隔（秒，改大更耐饿）"),
+                "SatietyDecrementRun" => ("工作饱食衰减", "工作时饱食衰减间隔（秒，改大更耐饿）"),
+                "DirectControlSpeedRatio" => ("直控移速倍率", "直控矮人时的移动速度倍率"),
+                "HouseMinArea" => ("房屋最小面积", "判定为房屋的最小面积（格）"),
+                "HouseTotemRadius" => ("图腾半径", "图腾庇护作用半径（格）"),
+                "AutoSaveTime" => ("自动存档间隔", "自动存档间隔（秒）"),
+                "MaxInSeqDigCount" => ("连挖上限", "连续挖掘最大格数"),
+                "LiftCapacity" => ("电梯载重", "电梯最大载重/人数"),
+                "TechTreeV2BaseProcent" => ("科技门槛", "科技树完成门槛比例（默认 0.7，改小解锁更快）"),
                 _ => match tag {
-                    "ai" => "行为 AI 类型（决定生物怎么移动、攻击与干活，勿乱改）",
-                    "path_code" => "寻路标记编号（勿乱改）",
-                    "height" => "角色/物体高度（像素）",
-                    "width" => "角色/物体宽度（像素）",
-                    "scale" => "整体动画缩放倍率（1 为原大小）",
-                    "healt" => "最大生命值（游戏里少拼一个 h）",
-                    "satiety" => "最大饱食度，越高越抗饿",
-                    "walk_speed" => "移动速度（矮人建议 ≤ 原版 2 倍，过高易卡墙）",
-                    "climbs_speed" => "爬墙速度（建议 ≤ 原版 2 倍）",
-                    "climbs_ladder_speed" => "爬梯子速度（建议 ≤ 原版 2 倍）",
-                    "capacity" => "背包与单次搬运上限",
-                    "attack" => "空手/基础攻击力",
-                    "fall_height" => "无伤摔落高度（格），调大摔不死",
-                    "base_armor" => "基础护甲系数",
-                    "radius" => "视野/索敌/作用半径（格）",
-                    "shot_time" => "攻击间隔时间，改小打得更快",
-                    "rest_healt" => "低于该生命比例时回去休息回血",
-                    "attack_healt" => "高于该生命比例才主动迎敌",
-                    "fatal_attack_healt" => "敌人跑得更快时死战的生命比例",
-                    "escape_alone_healt" => "单挑时逃跑的生命比例",
-                    "escape_most_healt" => "群战时逃跑的生命比例",
-                    "water_die_time" => "水下憋气溺亡时长（秒）",
-                    "call_help_radius" => "受袭呼救同伴半径（格）",
-                    "retreat" => "使用投掷/远程武器时后撤距离",
-                    "magic_stuff_end_bone" => "法杖末端特效骨骼挂点（慎改）",
-                    "tech_cost" => "科技树钻石解锁系数，改小更便宜",
-                    _ => "此参数的当前数值，直接修改后点「保存并校验」生效",
+                    "ai" => ("AI代号", "行为程序名（决定怎么移动/打架/干活，勿乱改）"),
+                    "path_code" => ("寻路码", "内部寻路编号（勿乱改）"),
+                    "height" => ("高度", "角色/物体高度（像素）"),
+                    "width" => ("宽度", "角色/物体宽度（像素）"),
+                    "scale" => ("缩放", "整体动画缩放倍率（1 为原大小）"),
+                    "healt" => ("生命值", "最大生命值（游戏里少拼一个 h）"),
+                    "satiety" => ("饱食度", "最大饱食度，越高越抗饿"),
+                    "walk_speed" => ("行走速度", "移动速度（矮人建议 ≤ 原版 2 倍，过高易卡墙）"),
+                    "climbs_speed" => ("爬墙速度", "爬墙速度（建议 ≤ 原版 2 倍）"),
+                    "climbs_ladder_speed" => ("爬梯速度", "爬梯子速度（建议 ≤ 原版 2 倍）"),
+                    "capacity" => ("背包容量", "矮人背包与单次搬运上限"),
+                    "attack" => ("攻击力", "空手/基础攻击力"),
+                    "fall_height" => ("抗摔高度", "无伤摔落高度（格），调大摔不死"),
+                    "base_armor" => ("基础护甲", "基础护甲减伤系数"),
+                    "radius" => ("视野半径", "视野/索敌/作用半径（格）"),
+                    "shot_time" => ("攻击间隔", "攻击间隔时间，改小打得更快"),
+                    "rest_healt" => ("休息血线", "低于该生命比例时回去休息回血"),
+                    "attack_healt" => ("迎敌血线", "高于该生命比例才主动迎敌"),
+                    "fatal_attack_healt" => ("死战血线", "敌人跑得更快时死战的生命比例"),
+                    "escape_alone_healt" => ("单挑逃跑", "单挑时逃跑的生命比例"),
+                    "escape_most_healt" => ("群战逃跑", "群战时逃跑的生命比例"),
+                    "water_die_time" => ("溺水时间", "水下憋气溺亡时长（秒）"),
+                    "call_help_radius" => ("呼救半径", "受袭呼救同伴半径（格）"),
+                    "retreat" => ("后撤距离", "使用投掷/远程武器时后撤距离"),
+                    "magic_stuff_end_bone" => ("骨骼挂点", "法杖末端特效挂点名（勿乱改）"),
+                    "tech_cost" => ("钻石系数", "科技树钻石解锁系数，改小更便宜"),
+                    "resources" => ("掉落列表", "死亡掉落串（物品ID-数量-概率%，下方已自动翻译中文）"),
+                    "hit" => ("受击音效", "挨打时播放的音频文件名（英文代号，勿乱改）"),
+                    "step" => ("脚步音效", "移动时播放的音频文件名（英文代号，勿乱改）"),
+                    "ambient" => ("待机音效", "平时播放的背景音频名（英文代号，勿乱改）"),
+                    "die" => ("死亡音效", "死亡时播放的音频文件名（英文代号，勿乱改）"),
+                    "skins" => ("皮肤代号", "生物贴图/外观资源名（英文代号，勿乱改）"),
+                    "vulnerability_mithril" => ("秘银弱点", "受秘银武器攻击的伤害倍率（越大越怕秘银）"),
+                    "vulnerability_short_range" => ("近战弱点", "受近战武器攻击的伤害倍率（越大越怕近战）"),
+                    "vulnerability_fire" => ("火焰弱点", "受火焰攻击的伤害倍率"),
+                    "vulnerability_ice" => ("冰霜弱点", "受冰霜攻击的伤害倍率"),
+                    "vulnerability_water" => ("水流弱点", "受水系攻击的伤害倍率"),
+                    "vulnerability_poison" => ("毒素弱点", "受毒素攻击的伤害倍率"),
+                    "vulnerability_magic" => ("魔法弱点", "受魔法攻击的伤害倍率"),
+                    "vulnerability_bow" | "vulnerability_arrow" => ("弓箭弱点", "受远程弓箭攻击的伤害倍率"),
+                    "vulnerability_silver" => ("银器弱点", "受银质武器攻击的伤害倍率"),
+                    "vulnerability_iron" => ("铁器弱点", "受铁质武器攻击的伤害倍率"),
+                    "vulnerability_gold" => ("金器弱点", "受金质武器攻击的伤害倍率"),
+                    "vulnerability_axe" => ("斧头弱点", "受斧类武器攻击的伤害倍率"),
+                    "vulnerability_hammer" => ("锤子弱点", "受锤类武器攻击的伤害倍率"),
+                    "vulnerability_sword" => ("剑类弱点", "受剑类武器攻击的伤害倍率"),
+                    t if t.starts_with("vulnerability_") => ("武器弱点", "受对应武器/属性攻击的伤害倍率（数字越大越容易被打疼）"),
+                    _ => ("参数值", "当前参数值，改后点「保存并校验」生效"),
                 },
             };
-            ("数值", d)
+            (lbl, d)
         }
+        "ani" if tag == "ani" => ("动画路径", "骨骼/动作帧文件路径（英文代号，改乱会卡动作或隐身）"),
+        "name" if tag == "ani" => ("动作名", "动画状态名，如 idle 待机 / move 移动 / stop 停止（勿改）"),
         "title" => ("标题键", "游戏内显示名对应的语言包键（如 %StoneT），真正中文在 lang/ 里"),
         "desc" => ("说明键", "物品说明对应的语言包键（如 %StoneD）"),
         "file" => ("图标/贴图", "图片资源路径（一般勿动）"),
