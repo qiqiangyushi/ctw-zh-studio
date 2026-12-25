@@ -1,3 +1,4 @@
+mod game_api;
 mod pdb;
 
 use std::ffi::{c_int, c_void};
@@ -16,6 +17,10 @@ use hudhook::windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use hudhook::{Hudhook, ImguiRenderLoop, MessageFilter, RenderContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
 
+use crate::game_api::{
+    add_exp, install_game_hooks, note_render_tick, read_daytime, set_day_or_night, set_mana,
+    FREEZE_DAYTIME, LOCK_PORTALS, PORTAL_BLOCK_COUNT,
+};
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 
 static MODULE_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -47,7 +52,12 @@ struct OverlayApp {
     pdb_report: PdbScanReport,
     filter_text: String,
     show_core_only: bool,
+    exp_input: String,
+    mana_input: String,
+    freeze_daytime: bool,
+    lock_portals: bool,
     status_line: String,
+    hook_status: String,
 }
 
 impl OverlayApp {
@@ -61,12 +71,17 @@ impl OverlayApp {
                 scanned: false,
                 main_pdb_exists: main_pdb,
                 engine_pdb_exists: eng_pdb,
-                status: "尚未扫描（点击上方按钮用 dbghelp 探测符号）".to_string(),
+                status: "尚未扫描（需要排查新符号时点击下方按钮）".to_string(),
                 ..Default::default()
             },
             filter_text: String::new(),
             show_core_only: true,
-            status_line: "v0.2.0 就绪 · 按 F8 显示/隐藏 · 悬停面板时已拦截滚轮与点击".to_string(),
+            exp_input: "1000".to_string(),
+            mana_input: "999".to_string(),
+            freeze_daytime: false,
+            lock_portals: false,
+            status_line: "v0.2.1 就绪 · 按 F8 显示/隐藏".to_string(),
+            hook_status: "等待挂载 Hook...".to_string(),
         }
     }
 
@@ -91,7 +106,7 @@ impl OverlayApp {
                 return;
             }
         }
-        log_line("Warning: no Chinese system font found, falling back to default ImGui font.");
+        log_line("Warning: no Chinese system font found.");
     }
 
     fn apply_warm_dark_style(ctx: &mut Context) {
@@ -120,6 +135,19 @@ impl OverlayApp {
         }
         self.f8_was_down = down;
     }
+
+    fn report(&mut self, res: Result<String, String>) {
+        match res {
+            Ok(msg) => {
+                self.status_line = msg.clone();
+                log_line(&msg);
+            }
+            Err(err) => {
+                self.status_line = format!("错误：{err}");
+                log_line(&self.status_line);
+            }
+        }
+    }
 }
 
 impl ImguiRenderLoop for OverlayApp {
@@ -130,11 +158,22 @@ impl ImguiRenderLoop for OverlayApp {
     ) {
         Self::load_chinese_font(ctx);
         Self::apply_warm_dark_style(ctx);
-        log_line("D3D11 ImGui overlay v0.2.0 initialized.");
+        match install_game_hooks() {
+            Ok(msg) => {
+                self.hook_status = msg.clone();
+                log_line(&msg);
+            }
+            Err(e) => {
+                self.hook_status = format!("Hook 异常：{e}");
+                log_line(&self.hook_status);
+            }
+        }
+        log_line("D3D11 ImGui overlay v0.2.1 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
         self.frame_count = self.frame_count.saturating_add(1);
+        note_render_tick();
         self.poll_hotkey();
 
         if !self.visible {
@@ -142,92 +181,175 @@ impl ImguiRenderLoop for OverlayApp {
         }
 
         let mut open = self.visible;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.0")
+        ui.window("CTW-ZH 游戏内实时控制台 v0.2.1")
             .opened(&mut open)
             .position([90.0, 90.0], Condition::FirstUseEver)
             .size([820.0, 620.0], Condition::FirstUseEver)
             .build(|| {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
-                ui.separator();
-
-                ui.text(format!(
-                    "架构：x86 32位  |  D3D11 渲染帧数：{}",
-                    self.frame_count
-                ));
-                ui.text(format!(
-                    "PDB 检测：CraftWorld_steam.pdb={}  |  Engine2.pdb={}",
-                    if self.pdb_report.main_pdb_exists { "有" } else { "无" },
-                    if self.pdb_report.engine_pdb_exists { "有" } else { "无" }
+                ui.text_disabled(format!(
+                    "x86 32位 | 渲染帧: {} | {} | F8 显示/隐藏",
+                    self.frame_count, self.hook_status
                 ));
                 ui.separator();
 
-                if ui.button("1. 扫描游戏 PDB 符号 (去噪)") {
-                    self.pdb_report = scan_game_symbols();
-                    self.status_line = format!(
-                        "扫描完成：核心 M2 目标 {} 条（过滤后总计 {} 条）",
-                        self.pdb_report.core_matched, self.pdb_report.total_matched
-                    );
-                    log_line(&self.pdb_report.status);
+                // 1. Live Experience
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "① 实时加经验 (CharLevels::AddExp)");
+                for amt in [100i32, 500, 2000, 10000] {
+                    if ui.button(format!("+{amt}")) {
+                        let r = add_exp(amt);
+                        self.report(r);
+                    }
+                    ui.same_line();
+                }
+                let _w1 = ui.push_item_width(110.0);
+                ui.input_text("##exp_in", &mut self.exp_input).build();
+                drop(_w1);
+                ui.same_line();
+                if ui.button("增加经验") {
+                    let r = self
+                        .exp_input
+                        .trim()
+                        .parse::<i32>()
+                        .map_err(|_| "请输入正整数经验".to_string())
+                        .and_then(add_exp);
+                    self.report(r);
+                }
+
+                ui.separator();
+
+                // 2. Live Mana
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "② 实时法力 / 回满蓝 (Game::SetMana)");
+                if ui.button("补满蓝 (999)") {
+                    let r = set_mana(999.0);
+                    self.report(r);
                 }
                 ui.same_line();
-                if ui.button("2. 导出 M2 核心符号表") {
-                    if !self.pdb_report.scanned {
+                let _w2 = ui.push_item_width(110.0);
+                ui.input_text("##mana_in", &mut self.mana_input).build();
+                drop(_w2);
+                ui.same_line();
+                if ui.button("设置法力") {
+                    let r = self
+                        .mana_input
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| "请输入有效数字".to_string())
+                        .and_then(set_mana);
+                    self.report(r);
+                }
+
+                ui.separator();
+
+                // 3. Live Day / Night
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "③ 昼夜切换与冻结 (DayTime)");
+                if let Some(dt) = read_daytime() {
+                    let phase = if dt.state == 0 { "白天" } else { "黑夜/过渡" };
+                    ui.text(format!(
+                        "当前：{phase}  |  {:.1}s / {:.1}s（state={}）",
+                        dt.current, dt.cycle, dt.state
+                    ));
+                } else {
+                    ui.text_disabled("请先进入存档以捕获实时 DayTime 实例");
+                }
+                if ui.button("切换白天") {
+                    let r = set_day_or_night(false);
+                    self.report(r);
+                }
+                ui.same_line();
+                if ui.button("切换黑夜") {
+                    let r = set_day_or_night(true);
+                    self.report(r);
+                }
+                ui.same_line();
+                if ui.checkbox("冻结昼夜时间", &mut self.freeze_daytime) {
+                    FREEZE_DAYTIME.store(self.freeze_daytime, Ordering::Relaxed);
+                    self.status_line = if self.freeze_daytime {
+                        "已冻结昼夜时间流逝".to_string()
+                    } else {
+                        "已恢复昼夜时间流逝".to_string()
+                    };
+                }
+
+                ui.separator();
+
+                // 4. Portal Auto-Close Lock
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "④ 魔法传送门永不自动关闭 (MPortal::Close)");
+                if ui.checkbox("锁定传送门不关闭（阻止到期消失）", &mut self.lock_portals) {
+                    LOCK_PORTALS.store(self.lock_portals, Ordering::Relaxed);
+                    self.status_line = if self.lock_portals {
+                        "已锁定魔法传送门不自动关闭".to_string()
+                    } else {
+                        "已解除魔法传送门锁定".to_string()
+                    };
+                }
+                ui.same_line();
+                ui.text_disabled(format!(
+                    "已拦截自动关闭：{} 次",
+                    PORTAL_BLOCK_COUNT.load(Ordering::Relaxed)
+                ));
+
+                ui.separator();
+                ui.text_disabled("⑤ 实时刷物品：将在下一版 v0.2.2 接入（避免误猜 C++ 字符串 ABI 导致崩溃；当前可先用 CTW-ZHRust @p10 直改存档背包）");
+
+                ui.separator();
+                if ui.collapsing_header("高级：PDB 符号扫描与 M2 核心符号导出", imgui::TreeNodeFlags::empty()) {
+                    if ui.button("扫描游戏 PDB 符号 (去噪)") {
                         self.pdb_report = scan_game_symbols();
+                        self.status_line = format!(
+                            "扫描完成：核心 {} 条（过滤后总计 {} 条）",
+                            self.pdb_report.core_matched, self.pdb_report.total_matched
+                        );
+                        log_line(&self.pdb_report.status);
                     }
-                    match write_m2_targets_file(&self.pdb_report) {
-                        Ok(p) => {
-                            self.status_line = format!(
-                                "已导出 {} 条核心符号到 {}",
-                                self.pdb_report.core_symbols.len(),
-                                p.file_name().unwrap_or_default().to_string_lossy()
-                            );
-                            log_line(&self.status_line);
+                    ui.same_line();
+                    if ui.button("导出 M2 核心符号表") {
+                        if !self.pdb_report.scanned {
+                            self.pdb_report = scan_game_symbols();
                         }
-                        Err(e) => {
-                            self.status_line = format!("导出失败：{e}");
-                            log_line(&self.status_line);
+                        match write_m2_targets_file(&self.pdb_report) {
+                            Ok(p) => {
+                                self.status_line = format!(
+                                    "已导出 {} 条核心符号到 {}",
+                                    self.pdb_report.core_symbols.len(),
+                                    p.file_name().unwrap_or_default().to_string_lossy()
+                                );
+                                log_line(&self.status_line);
+                            }
+                            Err(e) => {
+                                self.status_line = format!("导出失败：{e}");
+                                log_line(&self.status_line);
+                            }
                         }
                     }
+                    ui.checkbox("仅看核心 M2 符号", &mut self.show_core_only);
+                    ui.input_text("关键词过滤", &mut self.filter_text)
+                        .hint("例如: Creature / World / Healt")
+                        .build();
+                    let src = if self.show_core_only {
+                        &self.pdb_report.core_symbols
+                    } else {
+                        &self.pdb_report.sample_symbols
+                    };
+                    let kw = self.filter_text.trim().to_ascii_lowercase();
+                    let filtered: Vec<&String> = src
+                        .iter()
+                        .filter(|s| kw.is_empty() || s.to_ascii_lowercase().contains(&kw))
+                        .collect();
+                    ui.child_window("sym_list")
+                        .size([0.0, 200.0])
+                        .border(true)
+                        .build(|| {
+                            for s in filtered.iter().take(400) {
+                                ui.text(*s);
+                            }
+                        });
                 }
-                ui.same_line();
+
+                ui.separator();
                 if ui.button("隐藏面板 (F8)") {
                     self.visible = false;
                 }
-
-                ui.separator();
-                ui.text_wrapped(&self.pdb_report.status);
-
-                ui.checkbox("仅看核心 M2 符号 (World/Creature/Worker/Hero/Healt)", &mut self.show_core_only);
-                ui.input_text("关键词过滤", &mut self.filter_text)
-                    .hint("例如: Creature / World / Healt / Frog")
-                    .build();
-
-                let src = if self.show_core_only {
-                    &self.pdb_report.core_symbols
-                } else {
-                    &self.pdb_report.sample_symbols
-                };
-                let kw = self.filter_text.trim().to_ascii_lowercase();
-                let filtered: Vec<&String> = src
-                    .iter()
-                    .filter(|s| kw.is_empty() || s.to_ascii_lowercase().contains(&kw))
-                    .collect();
-
-                ui.text(format!("当前显示 {} 条（滚轮仅在面板内生效，不再缩放游戏）", filtered.len()));
-                ui.child_window("sym_list")
-                    .size([0.0, 290.0])
-                    .border(true)
-                    .build(|| {
-                        for s in filtered.iter().take(400) {
-                            ui.text(*s);
-                        }
-                    });
-
-                ui.separator();
-                ui.text_colored(
-                    [0.65, 0.80, 0.95, 1.0],
-                    "点击上方「2. 导出 M2 核心符号表」后，即可接入 v0.3 实时改蛙仙人 / 美猴王 / 矮人血量与属性！",
-                );
             });
         self.visible = open;
     }
@@ -252,7 +374,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.0)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.1)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
