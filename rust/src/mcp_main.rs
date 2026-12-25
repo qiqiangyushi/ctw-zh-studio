@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};

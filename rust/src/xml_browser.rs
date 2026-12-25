@@ -368,6 +368,7 @@ pub fn attr_cn_and_desc(tag: &str, attr: &str) -> (&'static str, &'static str) {
 
 pub fn attr_cn_and_desc_with_name(tag: &str, attr: &str, name_hint: &str) -> (&'static str, &'static str) {
     match attr {
+        "name" if tag == "ani" => ("动作名", "动画状态名，如 idle 待机 / move 移动 / stop 停止（勿改）"),
         "name" => ("名称/ID", "唯一编号，其它文件按它引用，慎改！（改了会导致引用失效）"),
         "id" => ("编号 ID", "唯一标识，慎改！"),
         "value" => {
@@ -440,7 +441,6 @@ pub fn attr_cn_and_desc_with_name(tag: &str, attr: &str, name_hint: &str) -> (&'
             (lbl, d)
         }
         "ani" if tag == "ani" => ("动画路径", "骨骼/动作帧文件路径（英文代号，改乱会卡动作或隐身）"),
-        "name" if tag == "ani" => ("动作名", "动画状态名，如 idle 待机 / move 移动 / stop 停止（勿改）"),
         "title" => ("标题键", "游戏内显示名对应的语言包键（如 %StoneT），真正中文在 lang/ 里"),
         "desc" => ("说明键", "物品说明对应的语言包键（如 %StoneD）"),
         "file" => ("图标/贴图", "图片资源路径（一般勿动）"),
