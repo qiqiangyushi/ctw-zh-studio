@@ -19,7 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
 
 use crate::game_api::{
     add_exp, install_game_hooks, note_render_tick, read_daytime, set_day_or_night, set_mana,
-    FREEZE_DAYTIME, LOCK_PORTALS, PORTAL_BLOCK_COUNT,
+    FREEZE_DAYTIME, GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
+    PORTAL_BLOCK_COUNT,
 };
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 
@@ -56,6 +57,8 @@ struct OverlayApp {
     mana_input: String,
     freeze_daytime: bool,
     lock_portals: bool,
+    god_mode_dwarves: bool,
+    one_hit_kill: bool,
     status_line: String,
     hook_status: String,
 }
@@ -80,7 +83,9 @@ impl OverlayApp {
             mana_input: "999".to_string(),
             freeze_daytime: false,
             lock_portals: false,
-            status_line: "v0.2.1 就绪 · 按 F8 显示/隐藏".to_string(),
+            god_mode_dwarves: false,
+            one_hit_kill: false,
+            status_line: "v0.2.2 就绪 · 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -181,10 +186,10 @@ impl ImguiRenderLoop for OverlayApp {
         }
 
         let mut open = self.visible;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.1")
+        ui.window("CTW-ZH 游戏内实时控制台 v0.2.2")
             .opened(&mut open)
             .position([90.0, 90.0], Condition::FirstUseEver)
-            .size([820.0, 620.0], Condition::FirstUseEver)
+            .size([840.0, 680.0], Condition::FirstUseEver)
             .build(|| {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
                 ui.text_disabled(format!(
@@ -290,7 +295,38 @@ impl ImguiRenderLoop for OverlayApp {
                 ));
 
                 ui.separator();
-                ui.text_disabled("⑤ 实时刷物品：将在下一版 v0.2.2 接入（避免误猜 C++ 字符串 ABI 导致崩溃；当前可先用 CTW-ZHRust @p10 直改存档背包）");
+
+                // 5. Dwarf / Hero God Mode & One-Hit Kill
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑤ 矮人/英雄无敌锁血 & 一击秒怪 (实时生效)");
+                if ui.checkbox("矮人/蛙仙人/美猴王无敌 (受击0伤害)", &mut self.god_mode_dwarves) {
+                    GOD_MODE_DWARVES.store(self.god_mode_dwarves, Ordering::Relaxed);
+                    self.status_line = if self.god_mode_dwarves {
+                        "已开启矮人/全部英雄无敌锁血".to_string()
+                    } else {
+                        "已关闭矮人/英雄无敌锁血".to_string()
+                    };
+                }
+                ui.same_line();
+                ui.text_disabled(format!(
+                    "已拦截受击：{} 次",
+                    GOD_BLOCK_COUNT.load(Ordering::Relaxed)
+                ));
+                if ui.checkbox("一击秒怪 (慎用：部分非矮人单位也走此函数)", &mut self.one_hit_kill) {
+                    ONE_HIT_KILL.store(self.one_hit_kill, Ordering::Relaxed);
+                    self.status_line = if self.one_hit_kill {
+                        "已开启一击秒怪".to_string()
+                    } else {
+                        "已关闭一击秒怪".to_string()
+                    };
+                }
+                ui.same_line();
+                ui.text_disabled(format!(
+                    "已触发秒杀：{} 次",
+                    OHK_HIT_COUNT.load(Ordering::Relaxed)
+                ));
+
+                ui.separator();
+                ui.text_disabled("⑥ 挖掘机 (dig_machine_crystal) 改速/扩容/0耗蓝：在 CTW-ZHRust @p9 选 items_1.xml；实时刷物品留到 v0.2.3 接入。");
 
                 ui.separator();
                 if ui.collapsing_header("高级：PDB 符号扫描与 M2 核心符号导出", imgui::TreeNodeFlags::empty()) {

@@ -12,6 +12,8 @@ const RVA_CHAR_LEVELS_ADD_EXP: usize = 0x0033_A0E0;
 const RVA_DAYTIME_UPDATE: usize = 0x0037_E620;
 const RVA_DAYTIME_SET_TIME: usize = 0x0037_EB30;
 const RVA_MPORTAL_CLOSE: usize = 0x005E_B1E0;
+const RVA_WORKER_ON_ATTACK: usize = 0x0085_7960;
+const RVA_BATTLE_ON_ATTACK: usize = 0x002C_4F30;
 
 // Verified offsets inside DayTime (from DayTime::Update / SetCurrentDayTime)
 const OFF_DT_CURRENT_TIME: usize = 0xC0;
@@ -25,6 +27,7 @@ type AddExpFn = unsafe extern "thiscall" fn(*mut c_void, i32);
 type DayTimeUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type DayTimeSetTimeFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type MPortalCloseFn = unsafe extern "thiscall" fn(*mut c_void, u32);
+type OnAttackFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void, f32, u32);
 
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_OK: AtomicBool = AtomicBool::new(false);
@@ -36,9 +39,15 @@ static RENDER_TICK: AtomicU32 = AtomicU32::new(0);
 pub static FREEZE_DAYTIME: AtomicBool = AtomicBool::new(false);
 pub static LOCK_PORTALS: AtomicBool = AtomicBool::new(false);
 pub static PORTAL_BLOCK_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static GOD_MODE_DWARVES: AtomicBool = AtomicBool::new(false);
+pub static GOD_BLOCK_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static ONE_HIT_KILL: AtomicBool = AtomicBool::new(false);
+pub static OHK_HIT_COUNT: AtomicU32 = AtomicU32::new(0);
 
 static mut ORIG_DAYTIME_UPDATE: Option<DayTimeUpdateFn> = None;
 static mut ORIG_MPORTAL_CLOSE: Option<MPortalCloseFn> = None;
+static mut ORIG_WORKER_ON_ATTACK: Option<OnAttackFn> = None;
+static mut ORIG_BATTLE_ON_ATTACK: Option<OnAttackFn> = None;
 
 pub fn note_render_tick() {
     RENDER_TICK.fetch_add(1, Ordering::Relaxed);
@@ -79,6 +88,38 @@ unsafe extern "thiscall" fn hk_mportal_close(this: *mut c_void, flag: u32) {
     }
 }
 
+unsafe extern "thiscall" fn hk_worker_on_attack(
+    this: *mut c_void,
+    attacker: *mut c_void,
+    damage: f32,
+    flags: u32,
+) {
+    if GOD_MODE_DWARVES.load(Ordering::Relaxed) {
+        GOD_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(orig) = ORIG_WORKER_ON_ATTACK {
+        orig(this, attacker, damage, flags);
+    }
+}
+
+unsafe extern "thiscall" fn hk_battle_on_attack(
+    this: *mut c_void,
+    attacker: *mut c_void,
+    damage: f32,
+    flags: u32,
+) {
+    let dmg = if ONE_HIT_KILL.load(Ordering::Relaxed) && damage > 0.0 {
+        OHK_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        99_999.0
+    } else {
+        damage
+    };
+    if let Some(orig) = ORIG_BATTLE_ON_ATTACK {
+        orig(this, attacker, dmg, flags);
+    }
+}
+
 pub fn install_game_hooks() -> Result<String, String> {
     if HOOKS_OK.load(Ordering::SeqCst) {
         return Ok("游戏 Hook 已就绪".to_string());
@@ -115,9 +156,37 @@ pub fn install_game_hooks() -> Result<String, String> {
         if e2 != MH_STATUS::MH_OK && e2 != MH_STATUS::MH_ERROR_ENABLED {
             return Err(format!("启用 MPortal::Close Hook 失败: {e2:?}"));
         }
+
+        let wo_target = (base + RVA_WORKER_ON_ATTACK) as *mut c_void;
+        let mut wo_orig: *mut c_void = std::ptr::null_mut();
+        let s3 = MH_CreateHook(wo_target, hk_worker_on_attack as *mut c_void, &mut wo_orig);
+        if s3 != MH_STATUS::MH_OK && s3 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
+            return Err(format!("Worker::OnAttack Hook 失败: {s3:?}"));
+        }
+        if !wo_orig.is_null() {
+            ORIG_WORKER_ON_ATTACK = Some(std::mem::transmute::<*mut c_void, OnAttackFn>(wo_orig));
+        }
+        let e3 = MH_EnableHook(wo_target);
+        if e3 != MH_STATUS::MH_OK && e3 != MH_STATUS::MH_ERROR_ENABLED {
+            return Err(format!("启用 Worker::OnAttack Hook 失败: {e3:?}"));
+        }
+
+        let bo_target = (base + RVA_BATTLE_ON_ATTACK) as *mut c_void;
+        let mut bo_orig: *mut c_void = std::ptr::null_mut();
+        let s4 = MH_CreateHook(bo_target, hk_battle_on_attack as *mut c_void, &mut bo_orig);
+        if s4 != MH_STATUS::MH_OK && s4 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
+            return Err(format!("BattleEntity::OnAttack Hook 失败: {s4:?}"));
+        }
+        if !bo_orig.is_null() {
+            ORIG_BATTLE_ON_ATTACK = Some(std::mem::transmute::<*mut c_void, OnAttackFn>(bo_orig));
+        }
+        let e4 = MH_EnableHook(bo_target);
+        if e4 != MH_STATUS::MH_OK && e4 != MH_STATUS::MH_ERROR_ENABLED {
+            return Err(format!("启用 BattleEntity::OnAttack Hook 失败: {e4:?}"));
+        }
     }
     HOOKS_OK.store(true, Ordering::SeqCst);
-    Ok(format!("已挂载 DayTime / MPortal Hook（基址 0x{base:08X}）"))
+    Ok(format!("已挂载 4 组实时 Hook（基址 0x{base:08X}）"))
 }
 
 fn live_daytime_ptr() -> Option<*mut c_void> {
