@@ -7,6 +7,55 @@ use regex::Regex;
 use crate::catalog::ItemEntry;
 use crate::scanner::ensure_backups;
 
+/// DLC filter options matching actual `dlc="..."` attributes in `craft_resources*.xml`.
+pub const DLC_FILTERS: &[(&str, &str)] = &[
+    ("all_dlc", "全部 DLC"),
+    ("base", "本体 / 免费更新"),
+    ("temples", "东方神庙 (temples)"),
+    ("highland_dlc", "孤山 / 高地 (highland)"),
+    ("two_fortress_dlc", "双子要塞 (two_fortress)"),
+    ("primalcraft_dlc", "原始工艺 (primalcraft)"),
+    ("wonderwood_dlc", "奇幻森林 (wonderwood)"),
+    ("ufo_dlc", "外星入侵 (ufo)"),
+    ("monsters_dlc", "怪物来袭 (monsters)"),
+    ("rooms_dlc", "废弃密室 (rooms)"),
+    ("grottoes_dlc", "地下岩洞 (grottoes)"),
+    ("heroes_dlc", "英雄 (heroes)"),
+    ("magic_mirror_dlc", "魔镜 (magic_mirror)"),
+];
+
+/// Map / biome filter options matching actual attributes in `resource_bind.xml`.
+pub const MAP_FILTERS: &[(&str, &str)] = &[
+    ("all_map", "全部地图"),
+    ("usual_medium", "森林 / 平原"),
+    ("usual_desert", "沙漠"),
+    ("usual_cold", "雪地"),
+    ("underground", "地下世界"),
+    ("lonely_mountain", "孤山"),
+    ("dlc_temples", "东方神庙"),
+    ("biome1", "冰封 / 特殊群系"),
+    ("primalcraft", "原始工艺"),
+    ("two_fortress", "双子要塞"),
+    ("all", "通用 (all=true)"),
+    ("unbound", "未受限（无绑定限制）"),
+];
+
+pub fn dlc_label(key: &str) -> &'static str {
+    DLC_FILTERS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, l)| *l)
+        .unwrap_or("本体 / 免费更新")
+}
+
+pub fn map_label(key: &str) -> &'static str {
+    MAP_FILTERS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, l)| *l)
+        .unwrap_or("未知地图")
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemModEntry {
     pub file_name: String,
@@ -18,9 +67,28 @@ pub struct ItemModEntry {
     pub shop_cost: String,
     pub properties: String,
     pub icon_path: Option<PathBuf>,
+    pub dlc: String,            // "" = base game, else e.g. "highland_dlc"
+    pub map_tags: Vec<String>,  // resource_bind true keys; empty = not restricted by resource_bind
+    pub in_bind_file: bool,     // whether `res` appears in resource_bind.xml
 }
 
 impl ItemModEntry {
+    pub fn matches_dlc(&self, filter: &str) -> bool {
+        match filter {
+            "all_dlc" => true,
+            "base" => self.dlc.is_empty(),
+            k => self.dlc == k,
+        }
+    }
+
+    pub fn matches_map(&self, filter: &str) -> bool {
+        match filter {
+            "all_map" => true,
+            "unbound" => !self.in_bind_file,
+            "all" => self.map_tags.iter().any(|t| t == "all"),
+            k => self.map_tags.iter().any(|t| t == k),
+        }
+    }
     pub fn category_key(&self) -> &'static str {
         let app = self.application.to_lowercase();
         let cls = self.class_name.to_lowercase();
@@ -225,6 +293,28 @@ pub fn load_item_mods(game_dir: &Path, catalog: &[ItemEntry]) -> Vec<ItemModEntr
         cat_map.insert(it.item_id.to_lowercase(), (&it.cn_name, it.icon_path.clone()));
     }
 
+    // Cross-reference `resource_bind.xml` for per-map availability badges & filters.
+    let binds = load_bind_entries(game_dir, catalog);
+    let mut bind_map: HashMap<String, Vec<String>> = HashMap::with_capacity(binds.len());
+    for b in &binds {
+        let true_keys: Vec<String> = b
+            .attrs
+            .iter()
+            .filter(|(_, v)| *v)
+            .map(|(k, _)| k.clone())
+            .collect();
+        bind_map
+            .entry(b.res.to_lowercase())
+            .and_modify(|existing| {
+                for k in &true_keys {
+                    if !existing.contains(k) {
+                        existing.push(k.clone());
+                    }
+                }
+            })
+            .or_insert(true_keys);
+    }
+
     let re_res = Regex::new(r#"(?s)<resource\s+[^>]*?/?>"#).unwrap();
     let re_name = Regex::new(r#"name="([^"]+)""#).unwrap();
     let re_app = Regex::new(r#"application="([^"]*)""#).unwrap();
@@ -232,6 +322,7 @@ pub fn load_item_mods(game_dir: &Path, catalog: &[ItemEntry]) -> Vec<ItemModEntr
     let re_sc = Regex::new(r#"shop_count="([^"]*)""#).unwrap();
     let re_sp = Regex::new(r#"shop_cost="([^"]*)""#).unwrap();
     let re_pr = Regex::new(r#"properties="([^"]*)""#).unwrap();
+    let re_dlc = Regex::new(r#"dlc="([^"]*)""#).unwrap();
 
     let mut out = Vec::new();
     for fname in files {
@@ -249,10 +340,14 @@ pub fn load_item_mods(game_dir: &Path, catalog: &[ItemEntry]) -> Vec<ItemModEntr
             if name.is_empty() {
                 continue;
             }
+            let low = name.to_lowercase();
             let (cn_name, icon_path) = cat_map
-                .get(&name.to_lowercase())
+                .get(&low)
                 .map(|(cn, ip)| (cn.to_string(), ip.clone()))
                 .unwrap_or_else(|| (name.clone(), None));
+            let in_bind_file = bind_map.contains_key(&low);
+            let map_tags = bind_map.get(&low).cloned().unwrap_or_default();
+            let dlc = attr_val(&re_dlc, tag).trim().to_lowercase();
             out.push(ItemModEntry {
                 file_name: fname.clone(),
                 name,
@@ -263,6 +358,9 @@ pub fn load_item_mods(game_dir: &Path, catalog: &[ItemEntry]) -> Vec<ItemModEntr
                 shop_cost: attr_val(&re_sp, tag),
                 properties: attr_val(&re_pr, tag),
                 icon_path,
+                dlc,
+                map_tags,
+                in_bind_file,
             });
         }
     }
@@ -423,6 +521,32 @@ pub fn safe_unlock_binds(entries: &mut [BindEntry]) -> (usize, usize) {
         }
     }
     (unlocked_rows, skipped_conflict)
+}
+
+pub fn unlock_binds_for_map(entries: &mut [BindEntry], map_key: &str) -> (usize, usize) {
+    let mut unlocked = 0usize;
+    let mut skipped_conflict = 0usize;
+    for e in entries.iter_mut() {
+        if !e.conflict_note.is_empty() {
+            skipped_conflict += 1;
+            continue;
+        }
+        let mut hit = false;
+        for (k, v) in &mut e.attrs {
+            if k == map_key {
+                hit = true;
+                if !*v {
+                    *v = true;
+                    unlocked += 1;
+                }
+            }
+        }
+        if !hit && matches!(map_key, "usual_medium" | "usual_desert" | "usual_cold" | "underground" | "lonely_mountain" | "dlc_temples" | "biome1" | "two_fortress") {
+            e.attrs.push((map_key.to_string(), true));
+            unlocked += 1;
+        }
+    }
+    (unlocked, skipped_conflict)
 }
 
 pub fn save_bind_entries(game_dir: &Path, entries: &[BindEntry]) -> Result<(), String> {

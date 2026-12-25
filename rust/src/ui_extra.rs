@@ -3,8 +3,9 @@ use eframe::egui;
 use crate::catalog::CATEGORIES;
 use crate::drops::{save_drop_target, DropItem, DropKind};
 use crate::items_mod::{
-    restore_resource_bind, restore_single_item_from_backup, safe_unlock_binds, save_bind_entries,
-    save_item_mod,
+    dlc_label, map_label, restore_resource_bind, restore_single_item_from_backup,
+    safe_unlock_binds, save_bind_entries, save_item_mod, unlock_binds_for_map, DLC_FILTERS,
+    MAP_FILTERS,
 };
 use crate::extras::{
     component_param_cn, lua_script_hint, parse_component_fields, read_component_raw,
@@ -818,9 +819,15 @@ impl CtwApp {
             let cn_names: Vec<String> = item_ids.iter().map(|id| self.item_cn(id).to_string()).collect();
 
             let mut remove_at: Option<usize> = None;
-            egui::ScrollArea::vertical()
+            let avail_w = ui.available_width();
+            let chip_w = 228.0_f32;
+            let gap_x = 6.0_f32;
+            let per_row = ((avail_w - 14.0) / (chip_w + gap_x)).floor().max(1.0) as usize;
+
+            egui::ScrollArea::both()
                 .id_salt("drop_top_items_scroll")
-                .max_height(86.0)
+                .max_height(112.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if self.drop_targets[idx].items.is_empty() {
                         ui.label(
@@ -828,38 +835,61 @@ impl CtwApp {
                                 .color(self.pal.muted),
                         );
                     } else {
-                        ui.horizontal_wrapped(|ui| {
-                            for i in 0..self.drop_targets[idx].items.len() {
-                                egui::Frame::none()
-                                    .fill(self.pal.pill_bg)
-                                    .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
-                                    .rounding(egui::Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-                                    .show(ui, |ui| {
-                                        if let Some(tid) = textures[i] {
-                                            ui.image((tid, egui::vec2(22.0, 22.0)));
-                                        }
-                                        ui.label(egui::RichText::new(&cn_names[i]).size(12.0));
-                                        ui.label(egui::RichText::new("量").size(11.0).color(self.pal.muted));
-                                        let mut cs = self.drop_targets[idx].items[i].count.to_string();
-                                        if ui.add(egui::TextEdit::singleline(&mut cs).desired_width(40.0)).changed() {
-                                            if let Ok(v) = cs.trim().parse::<u32>() {
-                                                self.drop_targets[idx].items[i].count = v.max(1);
-                                            }
-                                        }
-                                        ui.label(egui::RichText::new("率%").size(11.0).color(self.pal.muted));
-                                        let mut ps = self.drop_targets[idx].items[i].prob.to_string();
-                                        if ui.add(egui::TextEdit::singleline(&mut ps).desired_width(38.0)).changed() {
-                                            if let Ok(v) = ps.trim().parse::<u32>() {
-                                                self.drop_targets[idx].items[i].prob = v.clamp(1, 100);
-                                            }
-                                        }
-                                        if ui.add(egui::Button::new("×").small()).clicked() {
-                                            remove_at = Some(i);
-                                        }
-                                    });
-                            }
-                        });
+                        let total_items = self.drop_targets[idx].items.len();
+                        let row_starts: Vec<usize> = (0..total_items).step_by(per_row).collect();
+                        for r0 in row_starts {
+                            let r1 = (r0 + per_row).min(total_items);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap_x;
+                                for i in r0..r1 {
+                                    egui::Frame::none()
+                                        .fill(self.pal.pill_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
+                                        .rounding(egui::Rounding::same(8.0))
+                                        .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(chip_w - 12.0);
+                                            ui.set_max_width(chip_w - 12.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if let Some(tid) = textures[i] {
+                                                    ui.image((tid, egui::vec2(22.0, 22.0)));
+                                                }
+                                                let short_nm: String = cn_names[i].chars().take(5).collect();
+                                                let lbl_r = ui.add_sized(
+                                                    [62.0, 20.0],
+                                                    egui::Label::new(egui::RichText::new(short_nm).size(11.5)).truncate(),
+                                                );
+                                                lbl_r.on_hover_text(format!("{} ({})", cn_names[i], item_ids[i]));
+                                                ui.label(egui::RichText::new("量").size(10.5).color(self.pal.muted));
+                                                let mut cs = self.drop_targets[idx].items[i].count.to_string();
+                                                if ui
+                                                    .add_sized([34.0, 20.0], egui::TextEdit::singleline(&mut cs))
+                                                    .changed()
+                                                {
+                                                    if let Ok(v) = cs.trim().parse::<u32>() {
+                                                        self.drop_targets[idx].items[i].count = v.max(1);
+                                                    }
+                                                }
+                                                ui.label(egui::RichText::new("%").size(10.5).color(self.pal.muted));
+                                                let mut ps = self.drop_targets[idx].items[i].prob.to_string();
+                                                if ui
+                                                    .add_sized([32.0, 20.0], egui::TextEdit::singleline(&mut ps))
+                                                    .changed()
+                                                {
+                                                    if let Ok(v) = ps.trim().parse::<u32>() {
+                                                        self.drop_targets[idx].items[i].prob = v.clamp(1, 100);
+                                                    }
+                                                }
+                                                if ui.add_sized([20.0, 20.0], egui::Button::new("×").small()).clicked() {
+                                                    remove_at = Some(i);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
                     }
                 });
             if let Some(ri) = remove_at {
@@ -1539,6 +1569,43 @@ impl CtwApp {
                         }
                     });
                     ui.add_space(4.0);
+                    // Per-DLC & Per-Map filters (compact dropdowns so icon grid stays spacious)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("DLC:").size(12.0));
+                        egui::ComboBox::from_id_salt("imod_dlc_combo")
+                            .width(165.0)
+                            .selected_text(dlc_label(self.imod_dlc_filter))
+                            .show_ui(ui, |ui| {
+                                for &(k, lbl) in DLC_FILTERS {
+                                    let cnt = self.imod_items.iter().filter(|x| x.matches_dlc(k)).count();
+                                    if ui
+                                        .selectable_label(self.imod_dlc_filter == k, format!("{lbl} ({cnt})"))
+                                        .clicked()
+                                    {
+                                        self.imod_dlc_filter = k;
+                                        self.imod_page = 0;
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("地图:").size(12.0));
+                        egui::ComboBox::from_id_salt("imod_map_combo")
+                            .width(155.0)
+                            .selected_text(map_label(self.imod_map_filter))
+                            .show_ui(ui, |ui| {
+                                for &(k, lbl) in MAP_FILTERS {
+                                    let cnt = self.imod_items.iter().filter(|x| x.matches_map(k)).count();
+                                    if ui
+                                        .selectable_label(self.imod_map_filter == k, format!("{lbl} ({cnt})"))
+                                        .clicked()
+                                    {
+                                        self.imod_map_filter = k;
+                                        self.imod_page = 0;
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(4.0);
                     let cats = [
                         ("all", "全部"),
                         ("weapon", "武器/工具"),
@@ -1569,6 +1636,8 @@ impl CtwApp {
                                 c => it.category_key() == c,
                             };
                             cat_ok
+                                && it.matches_dlc(self.imod_dlc_filter)
+                                && it.matches_map(self.imod_map_filter)
                                 && (q.is_empty()
                                     || it.name.to_lowercase().contains(&q)
                                     || it.cn_name.to_lowercase().contains(&q)
@@ -1693,13 +1762,40 @@ impl CtwApp {
                     let nm = self.imod_items[idx].name.clone();
                     let fname = self.imod_items[idx].file_name.clone();
 
+                    let dlc_txt = if self.imod_items[idx].dlc.is_empty() {
+                        "本体 / 免费更新"
+                    } else {
+                        dlc_label(&self.imod_items[idx].dlc)
+                    };
+                    let map_txt = if !self.imod_items[idx].in_bind_file {
+                        "无地图限制（全图通用）".to_string()
+                    } else if self.imod_items[idx].map_tags.is_empty() {
+                        "已在 resource_bind 中全部禁用".to_string()
+                    } else {
+                        self.imod_items[idx]
+                            .map_tags
+                            .iter()
+                            .map(|k| map_label(k))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    };
+
                     ui.horizontal(|ui| {
                         if let Some(t) = tid {
                             ui.image((t, egui::vec2(44.0, 44.0)));
                         }
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(format!("{cn} ({nm})")).strong().size(15.0));
-                            ui.label(egui::RichText::new(format!("来源: data/{fname}")).size(12.0).color(self.pal.muted));
+                            ui.label(
+                                egui::RichText::new(format!("来源: data/{fname}  ·  DLC: {dlc_txt}"))
+                                    .size(11.5)
+                                    .color(self.pal.muted),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("可用地图: {map_txt}"))
+                                    .size(11.0)
+                                    .color(self.pal.amber_text),
+                            );
                         });
                     });
                     ui.add_space(6.0);
@@ -1878,10 +1974,34 @@ impl CtwApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("筛选:");
-                    ui.add(egui::TextEdit::singleline(&mut self.bind_search).desired_width(180.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.bind_search).desired_width(160.0));
                     for (fi, lbl) in [(0, "全部"), (1, "仅互斥冲突提醒"), (2, "仅含 false 限制")] {
                         if ui.add(self.pill_btn(lbl, self.bind_filter == fi)).clicked() {
                             self.bind_filter = fi;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.label("按地图:");
+                    egui::ComboBox::from_id_salt("bind_map_combo")
+                        .width(145.0)
+                        .selected_text(map_label(self.bind_map_filter))
+                        .show_ui(ui, |ui| {
+                            for &(k, lbl) in MAP_FILTERS {
+                                if k == "unbound" {
+                                    continue;
+                                }
+                                if ui.selectable_label(self.bind_map_filter == k, lbl).clicked() {
+                                    self.bind_map_filter = k;
+                                }
+                            }
+                        });
+                    if self.bind_map_filter != "all_map" && self.bind_map_filter != "all" {
+                        if ui.add(self.pill_btn("解锁到当前地图", false)).clicked() {
+                            let (n, sk) = unlock_binds_for_map(&mut self.bind_entries, self.bind_map_filter);
+                            self.log(format!(
+                                "已将 {n} 条绑定解锁到 {}，跳过 {sk} 条互斥冲突项（点击保存生效）。",
+                                map_label(self.bind_map_filter)
+                            ));
                         }
                     }
                 });
@@ -1900,9 +2020,15 @@ impl CtwApp {
                     2 => e.attrs.iter().any(|(_, v)| !*v),
                     _ => true,
                 };
-                f_ok && (q.is_empty()
-                    || e.res.to_lowercase().contains(&q)
-                    || e.cn_name.to_lowercase().contains(&q))
+                let m_ok = if self.bind_map_filter == "all_map" {
+                    true
+                } else {
+                    e.attrs.iter().any(|(k, _)| k == self.bind_map_filter)
+                };
+                f_ok && m_ok
+                    && (q.is_empty()
+                        || e.res.to_lowercase().contains(&q)
+                        || e.cn_name.to_lowercase().contains(&q))
             })
             .map(|(i, _)| i)
             .collect();
@@ -1931,43 +2057,53 @@ impl CtwApp {
                             .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    if let Some(t) = tid {
-                                        ui.image((t, egui::vec2(24.0, 24.0)));
-                                    }
-                                    ui.label(egui::RichText::new(&e.cn_name).strong().size(12.5));
-                                    ui.label(
-                                        egui::RichText::new(format!("({})", e.res))
-                                            .size(11.0)
-                                            .color(self.pal.muted),
-                                    );
-                                    if !e.conflict_note.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(format!("[!] {}", e.conflict_note))
-                                                .size(11.0)
-                                                .color(self.pal.amber_text),
-                                        );
-                                    }
-                                    ui.add_space(6.0);
-                                    for (k, v) in &mut e.attrs {
-                                        let lbl = format!("{k}={}", if *v { "true" } else { "false" });
-                                        let fg = if *v {
-                                            egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
-                                        } else {
-                                            self.pal.muted
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(egui::RichText::new(lbl).size(10.5).color(fg))
-                                                    .rounding(egui::Rounding::same(99.0))
-                                                    .fill(egui::Color32::TRANSPARENT)
-                                                    .stroke(egui::Stroke::new(1.0_f32, self.pal.border)),
-                                            )
-                                            .clicked()
-                                        {
-                                            *v = !*v;
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        if let Some(t) = tid {
+                                            ui.image((t, egui::vec2(24.0, 24.0)));
                                         }
-                                    }
+                                        ui.label(egui::RichText::new(&e.cn_name).strong().size(12.5));
+                                        ui.label(
+                                            egui::RichText::new(format!("({})", e.res))
+                                                .size(11.0)
+                                                .color(self.pal.muted),
+                                        );
+                                        if !e.conflict_note.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!("[!] {}", e.conflict_note))
+                                                    .size(11.0)
+                                                    .color(self.pal.amber_text),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt(("bind_tags_h", idx))
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                for (k, v) in &mut e.attrs {
+                                                    let lbl = format!("{k}={}", if *v { "true" } else { "false" });
+                                                    let fg = if *v {
+                                                        egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
+                                                    } else {
+                                                        self.pal.muted
+                                                    };
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(egui::RichText::new(lbl).size(10.5).color(fg))
+                                                                .rounding(egui::Rounding::same(99.0))
+                                                                .fill(egui::Color32::TRANSPARENT)
+                                                                .stroke(egui::Stroke::new(1.0_f32, self.pal.border)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        *v = !*v;
+                                                    }
+                                                }
+                                            });
+                                        });
                                 });
                             });
                         ui.add_space(4.0);

@@ -112,11 +112,14 @@ pub struct CtwApp {
     pub(crate) imod_tab: usize, // 0: craft_resources props/shop, 1: resource_bind
     pub(crate) imod_items: Vec<ItemModEntry>,
     pub(crate) imod_cat: &'static str,
+    pub(crate) imod_dlc_filter: &'static str,
+    pub(crate) imod_map_filter: &'static str,
     pub(crate) imod_search: String,
     pub(crate) imod_page: usize,
     pub(crate) imod_selected: usize,
     pub(crate) bind_entries: Vec<BindEntry>,
     pub(crate) bind_filter: usize, // 0: all, 1: conflicts, 2: has false
+    pub(crate) bind_map_filter: &'static str,
     pub(crate) bind_search: String,
 
     // Components & Lua scripts editor
@@ -191,7 +194,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.5（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.6（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -231,11 +234,14 @@ impl CtwApp {
             imod_tab: 0,
             imod_items: Vec::new(),
             imod_cat: "weapon",
+            imod_dlc_filter: "all_dlc",
+            imod_map_filter: "all_map",
             imod_search: String::new(),
             imod_page: 0,
             imod_selected: 0,
             bind_entries: Vec::new(),
             bind_filter: 0,
+            bind_map_filter: "all_map",
             bind_search: String::new(),
             extra_tab: 0,
             comp_files: Vec::new(),
@@ -778,7 +784,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.5").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.6").size(11.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
