@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use crate::scanner::ensure_backups;
 
@@ -26,7 +27,7 @@ fn write_utf8_norm(path: &Path, text: &str) -> Result<(), String> {
 // Tech Tree Real Parameters + CSV Browser
 // =========================================================================
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TechParams {
     pub v2_base_procent: String,       // data/world.xml -> TechTreeV2BaseProcent (default 0.7)
     pub diamond_tech_cost: String,     // data/freetoplay.xml -> tech_cost (default 0.1)

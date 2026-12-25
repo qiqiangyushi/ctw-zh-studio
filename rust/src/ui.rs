@@ -12,6 +12,9 @@ use crate::extras::{
 };
 use crate::index::{load_or_build_core_index, load_or_build_drop_index, rebuild_full_index};
 use crate::items_mod::{load_bind_entries, load_item_mods, BindEntry, ItemModEntry};
+use crate::profile::{
+    apply_profile_to_game, capture_profile_from_game, load_profile, save_profile, ModProfile,
+};
 use crate::save_ed::{
     default_saves_root, parse_save_dwarves, parse_save_inventory, restore_save_backup,
     save_inventory_changes, scan_save_files, DwarfRecord, SaveFileInfo, SaveItemRecord,
@@ -22,7 +25,8 @@ use crate::scanner::{
 use crate::tweaker::{
     append_levels_strict, apply_comfort_preset_all, apply_multipliers, fix_levels_strict,
     generate_increasing_curve, read_difficulty, read_exp, read_levels, read_levels_backup,
-    read_quest_award, read_skills, read_starting_items, read_worker, read_world, save_difficulty,
+    read_quest_award, read_skills, read_skills_backup, read_starting_items, read_worker,
+    read_worker_backup, read_world, save_difficulty,
     save_exp, save_levels, save_quest_award, save_skills, save_starting_items, save_worker,
     save_world, scale_levels_strict, validate_levels_strict, DIFF_LABELS, EXP_ITEMS,
     FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
@@ -134,7 +138,10 @@ pub struct CtwApp {
     pub(crate) lua_selected: usize,
     pub(crate) lua_content: String,
     worker_vals: HashMap<String, String>,
+    worker_orig: HashMap<String, String>,
     skill_vals: HashMap<String, String>,
+    skill_orig: HashMap<String, String>,
+    mod_profile: ModProfile,
     diff_rows: Vec<(String, String)>,
     world_vals: HashMap<String, String>,
 
@@ -194,7 +201,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.7（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.8（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -254,7 +261,10 @@ impl CtwApp {
             lua_selected: 0,
             lua_content: String::new(),
             worker_vals: HashMap::new(),
+            worker_orig: HashMap::new(),
             skill_vals: HashMap::new(),
+            skill_orig: HashMap::new(),
+            mod_profile: load_profile(),
             diff_rows: Vec::new(),
             world_vals: HashMap::new(),
             mul_extract: "1".to_string(),
@@ -404,12 +414,12 @@ impl CtwApp {
         }
         self.comp_files = comps;
         self.lua_files = luas;
+        self.reload_tweaker_values();
         self.drop_targets = match self.drop_kind {
             DropKind::Block => blocks,
             DropKind::Creature => creatures,
         };
         self.drop_selected = 0;
-        self.reload_tweaker_values();
         self.log(format!(
             "已重建全量磁盘索引（{} 物品 / {} 掉落目标 / {} 组件，耗时 {ms} ms）。",
             self.catalog.len(),
@@ -432,7 +442,9 @@ impl CtwApp {
         self.imod_items.clear();
         self.bind_entries.clear();
         self.worker_vals = read_worker(d);
+        self.worker_orig = read_worker_backup(d);
         self.skill_vals = read_skills(d);
+        self.skill_orig = read_skills_backup(d);
         self.diff_rows = read_difficulty(d);
         self.world_vals = read_world(d);
         self.start_items = read_starting_items(d);
@@ -785,7 +797,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.7").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.8").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1082,6 +1094,43 @@ impl CtwApp {
                             Ok(_) => {
                                 for m in l { self.log(m); }
                                 self.reload_tweaker_values();
+                            }
+                            Err(e) => self.log(format!("[错误] {e}")),
+                        }
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("我的修改方案快照:").strong());
+                ui.label(
+                    egui::RichText::new(self.mod_profile.summary())
+                        .size(12.0)
+                        .color(self.pal.muted),
+                );
+                if ui.add(self.pill_btn("保存当前为我的方案", false)).clicked() {
+                    if let Some(ref p) = self.game_dir.clone() {
+                        let prof = capture_profile_from_game(p);
+                        match save_profile(&prof) {
+                            Ok(()) => {
+                                let sum = prof.summary();
+                                self.mod_profile = prof;
+                                self.log(format!("已保存我的修改方案到 APPDATA（{sum}）。"));
+                            }
+                            Err(e) => self.log(format!("[错误] {e}")),
+                        }
+                    }
+                }
+                if ui.add(self.primary_btn("一键套用我的方案")).clicked() {
+                    if self.mod_profile.is_empty() {
+                        self.log("[提示] 尚未保存自定义方案，请先点击“保存当前为我的方案”。");
+                    } else if let Some(ref p) = self.game_dir.clone() {
+                        match apply_profile_to_game(p, &self.mod_profile) {
+                            Ok(done) => {
+                                self.reload_tweaker_values();
+                                self.log(format!("已一键套用我的方案：{}", done.join("、")));
                             }
                             Err(e) => self.log(format!("[错误] {e}")),
                         }
@@ -1670,34 +1719,96 @@ impl CtwApp {
     fn draw_worker_skills(&mut self, ui: &mut egui::Ui) {
         ui.heading(strings(self.cfg.lang).worker_title);
         ui.add_space(6.0);
+        let mod_fg = if self.pal.is_dark {
+            egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
+        } else {
+            egui::Color32::from_rgb(0x15, 0x80, 0x3D)
+        };
+
+        // Quick profile snapshot bar (protects custom values across Steam updates)
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("防重置方案:").strong());
+                ui.label(
+                    egui::RichText::new(self.mod_profile.summary())
+                        .size(12.0)
+                        .color(self.pal.muted),
+                );
+                if ui.add(self.pill_btn("一键套用我的方案", false)).clicked() {
+                    if self.mod_profile.is_empty() {
+                        self.log("[提示] 尚未保存自定义方案；点击任意保存按钮后会自动记录。");
+                    } else if let Some(ref p) = self.game_dir.clone() {
+                        match apply_profile_to_game(p, &self.mod_profile) {
+                            Ok(done) => {
+                                self.reload_tweaker_values();
+                                self.log(format!("已恢复自定义方案：{}", done.join("、")));
+                            }
+                            Err(e) => self.log(format!("[错误] {e}")),
+                        }
+                    }
+                }
+                if ui.add(self.pill_btn("保存当前为方案", false)).clicked() {
+                    if let Some(ref p) = self.game_dir.clone() {
+                        let prof = capture_profile_from_game(p);
+                        match save_profile(&prof) {
+                            Ok(()) => {
+                                self.mod_profile = prof;
+                                self.log("已将当前全部数值快照保存到 APPDATA/CTW-ZHRust/profile.json。");
+                            }
+                            Err(e) => self.log(format!("[错误] {e}")),
+                        }
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+
         ui.columns(2, |cols| {
             self.card_frame().show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("矮人基础属性 (creatures.xml → worker)").strong());
                 ui.add_space(6.0);
-                egui::Grid::new("worker_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                egui::Grid::new("worker_grid").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
                     for (k, lbl) in WORKER_PARAMS {
                         let v = self.worker_vals.entry(k.to_string()).or_default();
+                        let orig = self.worker_orig.get(*k).map(|s| s.as_str()).unwrap_or("");
+                        let is_mod = !orig.is_empty() && v.trim() != orig.trim();
                         ui.label(format!("{lbl} ({k})"));
-                        ui.add(egui::TextEdit::singleline(v).desired_width(120.0));
+                        ui.add_sized([92.0, 22.0], egui::TextEdit::singleline(v));
+                        if is_mod {
+                            ui.label(egui::RichText::new(format!("已改 · 原版 {orig}")).size(11.5).color(mod_fg));
+                        } else if !orig.is_empty() {
+                            ui.label(egui::RichText::new(format!("原版 {orig}")).size(11.5).color(self.pal.muted));
+                        } else {
+                            ui.label("");
+                        }
                         ui.end_row();
                     }
                 });
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new("提示：行走/爬墙/爬梯速度建议 <= 原版 2 倍，过高易卡墙或卡梯子。")
-                        .color(egui::Color32::from_rgb(0xB4, 0x53, 0x09)),
+                        .color(self.pal.amber_text),
                 );
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                if ui.add(self.primary_btn("保存矮人属性")).clicked() {
-                    if let Some(ref p) = self.game_dir.clone() {
-                        match save_worker(p, &self.worker_vals) {
-                            Ok(()) => self.log("已保存 creatures.xml 的 worker 属性。"),
-                            Err(e) => self.log(format!("[错误] {e}")),
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(self.primary_btn("保存矮人属性")).clicked() {
+                        if let Some(ref p) = self.game_dir.clone() {
+                            match save_worker(p, &self.worker_vals) {
+                                Ok(()) => {
+                                    self.mod_profile.worker = self.worker_vals.clone();
+                                    let _ = save_profile(&self.mod_profile);
+                                    self.log("已保存 creatures.xml 的 worker 属性（并自动同步到我的方案快照）。");
+                                }
+                                Err(e) => self.log(format!("[错误] {e}")),
+                            }
                         }
                     }
-                }
+                    if ui.add(self.pill_btn("恢复原版默认", false)).clicked() {
+                        self.worker_vals = self.worker_orig.clone();
+                        self.log("已填入原版 worker 默认值（点击保存写入 XML）。");
+                    }
                 });
             });
 
@@ -1705,26 +1816,49 @@ impl CtwApp {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("14 项技能倍率 (lang/Chinese/data/skills.xml)").strong());
                 ui.add_space(6.0);
-                egui::Grid::new("skills_grid").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+                egui::Grid::new("skills_grid").num_columns(6).spacing([8.0, 6.0]).show(ui, |ui| {
                     for (i, (k, lbl)) in SKILL_KEYS.iter().enumerate() {
                         let v = self.skill_vals.entry(k.to_string()).or_default();
+                        let orig = self.skill_orig.get(*k).map(|s| s.as_str()).unwrap_or("");
+                        let is_mod = !orig.is_empty() && v.trim() != orig.trim();
                         ui.label(format!("{lbl}"));
-                        ui.add(egui::TextEdit::singleline(v).desired_width(64.0));
+                        ui.add_sized([52.0, 22.0], egui::TextEdit::singleline(v));
+                        if is_mod {
+                            ui.label(egui::RichText::new(format!("({orig})")).size(10.5).color(mod_fg));
+                        } else if !orig.is_empty() {
+                            ui.label(egui::RichText::new(format!("({orig})")).size(10.5).color(self.pal.muted));
+                        } else {
+                            ui.label("");
+                        }
                         if i % 2 == 1 {
                             ui.end_row();
                         }
                     }
                 });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                if ui.add(self.primary_btn("保存技能倍率")).clicked() {
-                    if let Some(ref p) = self.game_dir.clone() {
-                        match save_skills(p, &self.skill_vals) {
-                            Ok(()) => self.log("已保存 skills.xml 技能倍率。"),
-                            Err(e) => self.log(format!("[错误] {e}")),
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("括号内为原版默认值；绿色表示已修改。")
+                        .size(11.5)
+                        .color(self.pal.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(self.primary_btn("保存技能倍率")).clicked() {
+                        if let Some(ref p) = self.game_dir.clone() {
+                            match save_skills(p, &self.skill_vals) {
+                                Ok(()) => {
+                                    self.mod_profile.skills = self.skill_vals.clone();
+                                    let _ = save_profile(&self.mod_profile);
+                                    self.log("已保存 skills.xml 技能倍率（并自动同步到我的方案快照）。");
+                                }
+                                Err(e) => self.log(format!("[错误] {e}")),
+                            }
                         }
                     }
-                }
+                    if ui.add(self.pill_btn("恢复原版默认", false)).clicked() {
+                        self.skill_vals = self.skill_orig.clone();
+                        self.log("已填入原版技能默认值（点击保存写入 XML）。");
+                    }
                 });
             });
         });

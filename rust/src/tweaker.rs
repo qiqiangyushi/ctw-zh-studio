@@ -469,6 +469,36 @@ fn worker_span(txt: &str) -> Result<(usize, usize), String> {
     Ok((m.start(), end))
 }
 
+pub fn read_worker_backup(game_dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let bak = game_dir.join("data_backup_orig").join("creatures.xml");
+    if let Ok(txt) = read_utf8(&bak) {
+        if let Ok((s, e)) = worker_span(&txt) {
+            let blk = &txt[s..e];
+            for (k, _) in WORKER_PARAMS {
+                let re = Regex::new(&format!(r#"<{}\s+value="([^"]*)"\s*/>"#, regex::escape(k))).unwrap();
+                if let Some(cap) = re.captures(blk) {
+                    out.insert(k.to_string(), cap[1].to_string());
+                }
+            }
+        }
+    }
+    // Fallback to known Steam CraftTheWorld defaults if backup doesn't exist yet
+    for (k, def) in [
+        ("healt", "10"),
+        ("satiety", "10"),
+        ("walk_speed", "105"),
+        ("climbs_speed", "55"),
+        ("climbs_ladder_speed", "80"),
+        ("capacity", "3"),
+        ("attack", "0.3"),
+        ("fall_height", "3"),
+    ] {
+        out.entry(k.to_string()).or_insert_with(|| def.to_string());
+    }
+    out
+}
+
 pub fn read_worker(game_dir: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(txt) = read_utf8(&game_dir.join("data").join("creatures.xml")) else {
@@ -506,6 +536,46 @@ pub fn save_worker(game_dir: &Path, vals: &HashMap<String, String>) -> Result<()
 }
 
 // ---------- skills.xml ----------
+pub fn read_skills_backup(game_dir: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let bak = game_dir
+        .join("extras_backup_orig")
+        .join("lang_Chinese_data")
+        .join("skills.xml");
+    if let Ok(txt) = read_utf8(&bak) {
+        for (k, _) in SKILL_KEYS {
+            let re = Regex::new(&format!(
+                r#"<skill\s+name="{}"[^>]*?properties="[^"]*?{}=([\-0-9.]+)"#,
+                regex::escape(k),
+                regex::escape(k)
+            ))
+            .unwrap();
+            if let Some(cap) = re.captures(&txt) {
+                out.insert(k.to_string(), cap[1].to_string());
+            }
+        }
+    }
+    for (k, def) in [
+        ("logger", "1"),
+        ("miner", "1"),
+        ("fisher", "1"),
+        ("swordsman", "1"),
+        ("archer", "1"),
+        ("cook", "2"),
+        ("smith", "2"),
+        ("carpenter", "2"),
+        ("mage", "1"),
+        ("miller", "2"),
+        ("hunter", "2"),
+        ("climber", "0.5"),
+        ("swimmer", "3"),
+        ("stonecutter", "1"),
+    ] {
+        out.entry(k.to_string()).or_insert_with(|| def.to_string());
+    }
+    out
+}
+
 pub fn read_skills(game_dir: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let p = game_dir
