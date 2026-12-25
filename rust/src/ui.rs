@@ -41,8 +41,8 @@ use ctw_core::xml_browser::{
 use crate::bridge::BridgeHandle;
 use crate::updater::{apply_downloaded_update, build_exe_url, check_latest_async, download_exe_async, open_url, DownloadMsg, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
 use crate::{
-    apply_palette, apply_windows_titlebar, resolve_palette, save_config, AppConfig, Palette,
-    ThemeMode,
+    apply_palette, apply_windows_titlebar, get_window_hwnd, resolve_palette, save_config,
+    AppConfig, Palette, ThemeMode,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +222,7 @@ pub struct CtwApp {
     bridge: Option<BridgeHandle>,
     last_bridge_sync: Option<std::time::Instant>,
     mcp_show_real_path: bool,
+    last_hwnd: isize,
 }
 
 impl CtwApp {
@@ -230,7 +231,7 @@ impl CtwApp {
         let bridge_log = bridge.as_ref().map(|b| {
             format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.17（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.18（纯原生 Rust + egui，零 WebView）！".to_string()];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -365,6 +366,7 @@ impl CtwApp {
             bridge,
             last_bridge_sync: None,
             mcp_show_real_path: false,
+            last_hwnd: 0,
         };
         app.rescan_games(false);
         app.refresh_saves();
@@ -642,12 +644,20 @@ impl CtwApp {
                     .or_insert(p);
             }
         }
-        // 3. Creature icons (override so e.g. worker gets dwarf_base_02.png)
+        // 3. Creature icons (override so e.g. worker/worker_female get true dwarf portraits!)
         let (creatures, _, _) = load_or_build_drop_index(d, col, DropKind::Creature, false);
         for c in creatures {
             if let Some(p) = c.icon_path {
                 self.xml_entry_icons.insert(c.name.to_lowercase(), p);
             }
+        }
+        let male_p = d.join("gfx/level_tiles/map_obj/mini/dwarf_NPC_male.png");
+        if male_p.is_file() {
+            self.xml_entry_icons.insert("worker".to_string(), male_p);
+        }
+        let female_p = d.join("gfx/level_tiles/map_obj/mini/dwarf_NPC_female.png");
+        if female_p.is_file() {
+            self.xml_entry_icons.insert("worker_female".to_string(), female_p);
         }
     }
 
@@ -923,6 +933,9 @@ impl CtwApp {
 
 impl eframe::App for CtwApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.last_hwnd == 0 {
+            self.last_hwnd = get_window_hwnd(frame);
+        }
         if self.last_titlebar_dark != Some(self.pal.is_dark) {
             apply_windows_titlebar(frame, self.pal.is_dark);
             self.last_titlebar_dark = Some(self.pal.is_dark);
@@ -956,7 +969,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.17").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.18").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1362,7 +1375,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.17", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.18", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -3805,6 +3818,30 @@ impl CtwApp {
                     self.log(msg.to_string());
                 }
                 serde_json::json!({ "ok": true })
+            }
+            "screenshot" => {
+                let out_path = if let Some(s) = req.get("path").and_then(|v| v.as_str()) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        PathBuf::from(t)
+                    } else {
+                        ctw_core::app_data_dir()
+                            .unwrap_or_else(|| PathBuf::from("."))
+                            .join("last_screenshot.png")
+                    }
+                } else {
+                    ctw_core::app_data_dir()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join("last_screenshot.png")
+                };
+                match crate::bridge::capture_window_png(self.last_hwnd, &out_path) {
+                    Ok((w, h)) => {
+                        let pstr = out_path.to_string_lossy().to_string();
+                        self.log(format!("AI 桥接已截图: {w}×{h}"));
+                        serde_json::json!({ "ok": true, "path": pstr, "width": w, "height": h })
+                    }
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                }
             }
             _ => serde_json::json!({ "ok": false, "error": format!("未知 action: {action}") }),
         }

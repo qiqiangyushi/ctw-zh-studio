@@ -330,3 +330,140 @@ fn handle_conn(
         &json!({"ok": false, "error": format!("unknown endpoint: {method} {path}")}),
     );
 }
+
+#[cfg(windows)]
+pub fn capture_window_png(hwnd: isize, out_path: &std::path::Path) -> Result<(u32, u32), String> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        fn PrintWindow(hwnd: isize, hdc_blt: isize, n_flags: u32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn DeleteDC(hdc: isize) -> i32;
+        fn CreateDIBSection(
+            hdc: isize,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: isize,
+            offset: u32,
+        ) -> isize;
+        fn SelectObject(hdc: isize, h: isize) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+    }
+
+    if hwnd == 0 {
+        return Err("尚未获取到窗口句柄 (HWND)".to_string());
+    }
+    unsafe {
+        let mut rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return Err("GetWindowRect 失败".to_string());
+        }
+        let w = (rect.right - rect.left).max(0) as u32;
+        let h = (rect.bottom - rect.top).max(0) as u32;
+        if w < 10 || h < 10 {
+            return Err(format!("窗口尺寸异常或已最小化: {w}x{h}"));
+        }
+        let screen_dc = GetDC(0);
+        if screen_dc == 0 {
+            return Err("GetDC(0) 失败".to_string());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc == 0 {
+            ReleaseDC(0, screen_dc);
+            return Err("CreateCompatibleDC 失败".to_string());
+        }
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: w as i32,
+                bi_height: -(h as i32), // top-down DIB
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0, // BI_RGB
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(mem_dc, &bmi, 0, &mut bits_ptr, 0, 0);
+        if hbmp == 0 || bits_ptr.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen_dc);
+            return Err("CreateDIBSection 失败".to_string());
+        }
+        let old_obj = SelectObject(mem_dc, hbmp);
+        let ok = PrintWindow(hwnd, mem_dc, 2); // PW_RENDERFULLCONTENT
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        if ok != 0 {
+            let src = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize);
+            for i in (0..src.len()).step_by(4) {
+                rgba[i] = src[i + 2];     // R
+                rgba[i + 1] = src[i + 1]; // G
+                rgba[i + 2] = src[i];     // B
+                rgba[i + 3] = 255;        // A
+            }
+        }
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(hbmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(0, screen_dc);
+        if ok == 0 {
+            return Err("PrintWindow 截图失败".to_string());
+        }
+        if let Some(parent) = out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let img = image::RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| "构造 RGBA 图像失败".to_string())?;
+        img.save(out_path)
+            .map_err(|e| format!("保存 PNG 失败: {e}"))?;
+        Ok((w, h))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_window_png(_hwnd: isize, _out_path: &std::path::Path) -> Result<(u32, u32), String> {
+    Err("当前平台暂不支持原生窗口截图".to_string())
+}

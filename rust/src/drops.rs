@@ -557,22 +557,20 @@ pub fn scan_drop_targets(
                         display_name = name.clone();
                     }
                     let items = parse_drop_list(&res_val);
-                    let icon_path = beast_icons
-                        .get(&name.to_lowercase())
-                        .cloned()
-                        .or_else(|| {
-                            let base = name.split('_').next().unwrap_or("").to_lowercase();
-                            beast_icons.get(&base).cloned()
-                        })
-                        .or_else(|| {
-                            if name.eq_ignore_ascii_case("worker") {
-                                find_prefix_png(game_dir, "gfx/extra/dwarf_base_02.png")
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| lookup_icon_key(item_icons, &name))
-                        .or_else(|| items.first().and_then(|d| lookup_icon_key(item_icons, &d.item)));
+                    let icon_path = if name.eq_ignore_ascii_case("worker") {
+                        find_prefix_png(game_dir, "gfx/level_tiles/map_obj/mini/dwarf_NPC_male.png")
+                    } else if name.eq_ignore_ascii_case("worker_female") {
+                        find_prefix_png(game_dir, "gfx/level_tiles/map_obj/mini/dwarf_NPC_female.png")
+                    } else {
+                        None
+                    }
+                    .or_else(|| beast_icons.get(&name.to_lowercase()).cloned())
+                    .or_else(|| {
+                        let base = name.split('_').next().unwrap_or("").to_lowercase();
+                        beast_icons.get(&base).cloned()
+                    })
+                    .or_else(|| lookup_icon_key(item_icons, &name))
+                    .or_else(|| items.first().and_then(|d| lookup_icon_key(item_icons, &d.item)));
                     out.push(DropTarget {
                         file_name: fname.clone(),
                         kind,

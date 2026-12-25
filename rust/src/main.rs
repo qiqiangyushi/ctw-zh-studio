@@ -305,6 +305,22 @@ pub fn apply_windows_titlebar(frame: &eframe::Frame, is_dark: bool) {
     }
 }
 
+#[cfg(windows)]
+pub fn get_window_hwnd(frame: &eframe::Frame) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = frame.window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            return win32.hwnd.get();
+        }
+    }
+    0
+}
+
+#[cfg(not(windows))]
+pub fn get_window_hwnd(_frame: &eframe::Frame) -> isize {
+    0
+}
+
 #[cfg(not(windows))]
 pub fn apply_windows_titlebar(_frame: &eframe::Frame, _is_dark: bool) {}
 
@@ -321,7 +337,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CTW-ZHRust · v2.5.17")
+        .with_title("CTW-ZHRust · v2.5.18")
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([960.0, 620.0]);
     if let Some(icon) = load_app_icon() {

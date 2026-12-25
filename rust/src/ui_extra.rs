@@ -1830,6 +1830,8 @@ impl CtwApp {
                                                         egui::vec2(p_col_w - 4.0, 22.0),
                                                         egui::Layout::left_to_right(egui::Align::Center),
                                                         |ui| {
+                                                            ui.set_min_width(p_col_w - 4.0);
+                                                            ui.set_max_width(p_col_w - 4.0);
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     egui::RichText::new(&key_txt)
@@ -1864,6 +1866,8 @@ impl CtwApp {
                                                         egui::vec2(d_col_w - 6.0, 22.0),
                                                         egui::Layout::left_to_right(egui::Align::Center),
                                                         |ui| {
+                                                            ui.set_min_width(d_col_w - 6.0);
+                                                            ui.set_max_width(d_col_w - 6.0);
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     egui::RichText::new(&a.desc)

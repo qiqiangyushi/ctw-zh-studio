@@ -64,7 +64,7 @@ pub struct GameIndex {
     pub lua_files: Vec<String>,
 }
 
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 
 fn build_item_icon_map(catalog: &[ItemEntry]) -> HashMap<String, PathBuf> {
     let mut map = HashMap::with_capacity(catalog.len());

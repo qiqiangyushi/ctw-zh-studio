@@ -448,16 +448,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ctw_ui_control",
-            "description": "联动正在运行的 CTW-ZHRust 窗口（类 ego-browser）：读取当前页面/选中项状态、切换页面、定位物品、触发热刷新或弹出提示。",
+            "description": "联动正在运行的 CTW-ZHRust 窗口（类 ego-browser）：读取当前页面/选中项状态、切换页面、定位物品、触发热刷新、弹出提示，或直接抓取满血 DPI 窗口截图用于 UI 自检。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["state", "navigate", "focus_item", "reload", "notify"], "default": "state" },
+                    "action": { "type": "string", "enum": ["state", "navigate", "focus_item", "reload", "notify", "screenshot"], "default": "state" },
                     "page": { "type": "string", "description": "navigate: @p1..@p12 或 Overview/ItemsMod/DropsEditor/Settings 等" },
                     "item_id": { "type": "string", "description": "focus_item: 物品/方块/怪物 ID" },
                     "kind": { "type": "string", "enum": ["item", "block", "creature", "bind"], "default": "item" },
                     "scope": { "type": "string", "enum": ["all", "items", "drops", "tweaker", "saves", "profile"], "default": "all" },
-                    "message": { "type": "string" }
+                    "message": { "type": "string" },
+                    "path": { "type": "string", "description": "screenshot: 可选 PNG 保存路径（默认 %APPDATA%/CTW-ZHRust/last_screenshot.png）" }
                 }
             }
         }
