@@ -1,0 +1,49 @@
+name: Build CTW-ZH Overlay DLL (x86)
+
+on:
+  push:
+    tags:
+      - 'overlay-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-overlay-x86:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: overlay
+
+      - name: Build 32-bit x86 D3D11 overlay DLL
+        run: cargo build --release --target i686-pc-windows-msvc --manifest-path overlay/Cargo.toml
+
+      - name: Verify PE32 x86 header & stage DLL
+        shell: pwsh
+        run: |
+          $dll = "overlay/target/i686-pc-windows-msvc/release/ctw_zh_overlay.dll"
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          Write-Host ("DLL size={0} bytes, PE machine=0x{1:X4}" -f $bytes.Length, $machine)
+          if ($machine -ne 0x014C) { throw "Expected 32-bit x86 (0x014C), got 0x$($machine.ToString('X4'))" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ctw_zh_overlay-x86-dll
+          path: overlay/target/i686-pc-windows-msvc/release/ctw_zh_overlay.dll
+
+      - name: Publish GitHub Release (on overlay-v* tag)
+        if: startsWith(github.ref, 'refs/tags/overlay-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: overlay/target/i686-pc-windows-msvc/release/ctw_zh_overlay.dll
+          generate_release_notes: true
