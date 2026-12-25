@@ -53,7 +53,7 @@ fn is_interesting_symbol(name: &str) -> bool {
 }
 
 unsafe extern "system" fn enum_cb(
-    p_sym_info: *mut SYMBOL_INFO,
+    p_sym_info: *const SYMBOL_INFO,
     _symbol_size: u32,
     _user_context: *const c_void,
 ) -> i32 {
