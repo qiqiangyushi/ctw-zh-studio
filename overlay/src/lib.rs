@@ -19,8 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
 
 use crate::game_api::{
     add_exp, install_game_hooks, note_render_tick, read_daytime, set_day_or_night, set_mana,
-    FREEZE_DAYTIME, GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
-    PORTAL_BLOCK_COUNT,
+    DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE, GOD_BLOCK_COUNT,
+    GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL, PORTAL_BLOCK_COUNT,
 };
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 
@@ -59,6 +59,7 @@ struct OverlayApp {
     lock_portals: bool,
     god_mode_dwarves: bool,
     one_hit_kill: bool,
+    free_dig_machine: bool,
     status_line: String,
     hook_status: String,
 }
@@ -85,7 +86,8 @@ impl OverlayApp {
             lock_portals: false,
             god_mode_dwarves: false,
             one_hit_kill: false,
-            status_line: "v0.2.2 就绪 · 按 F8 显示/隐藏".to_string(),
+            free_dig_machine: false,
+            status_line: "v0.2.3 就绪 · 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -173,7 +175,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.1 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.3 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -186,10 +188,10 @@ impl ImguiRenderLoop for OverlayApp {
         }
 
         let mut open = self.visible;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.2")
+        ui.window("CTW-ZH 游戏内实时控制台 v0.2.3")
             .opened(&mut open)
             .position([90.0, 90.0], Condition::FirstUseEver)
-            .size([840.0, 680.0], Condition::FirstUseEver)
+            .size([840.0, 720.0], Condition::FirstUseEver)
             .build(|| {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
                 ui.text_disabled(format!(
@@ -326,7 +328,23 @@ impl ImguiRenderLoop for OverlayApp {
                 ));
 
                 ui.separator();
-                ui.text_disabled("⑥ 挖掘机 (dig_machine_crystal) 改速/扩容/0耗蓝：在 CTW-ZHRust @p9 选 items_1.xml；实时刷物品留到 v0.2.3 接入。");
+                // 6. Boring Machine Zero-Consumption
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑥ 挖掘机 0 耗蓝 & 无限铁轨/桥梁 (实时生效)");
+                if ui.checkbox("挖掘机不耗蓝 & 铁轨/桥梁自动补满", &mut self.free_dig_machine) {
+                    FREE_DIG_MACHINE.store(self.free_dig_machine, Ordering::Relaxed);
+                    self.status_line = if self.free_dig_machine {
+                        "已开启挖掘机 0 耗蓝 & 无限铁轨/桥梁".to_string()
+                    } else {
+                        "已关闭挖掘机 0 耗蓝 & 无限铁轨/桥梁".to_string()
+                    };
+                }
+                ui.same_line();
+                ui.text_disabled(format!(
+                    "拦截耗蓝：{} 次 | 补满触发：{} 次",
+                    DIG_MANA_BLOCK_COUNT.load(Ordering::Relaxed),
+                    DIG_REFILL_COUNT.load(Ordering::Relaxed)
+                ));
+                ui.text_disabled("静态改速/容量：在 CTW-ZHRust @p9 选 items_1.xml（不是 items.xml）搜索 dig_machine_crystal；建议耗蓝写 0 而非 -1。");
 
                 ui.separator();
                 if ui.collapsing_header("高级：PDB 符号扫描与 M2 核心符号导出", imgui::TreeNodeFlags::empty()) {
@@ -410,7 +428,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.1)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.3)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

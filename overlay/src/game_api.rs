@@ -14,12 +14,20 @@ const RVA_DAYTIME_SET_TIME: usize = 0x0037_EB30;
 const RVA_MPORTAL_CLOSE: usize = 0x005E_B1E0;
 const RVA_WORKER_ON_ATTACK: usize = 0x0085_7960;
 const RVA_BATTLE_ON_ATTACK: usize = 0x002C_4F30;
+const RVA_DIG_UPDATE_BUILD: usize = 0x0039_7090;
+const RVA_DIG_USE_MANA: usize = 0x0039_7490;
 
 // Verified offsets inside DayTime (from DayTime::Update / SetCurrentDayTime)
 const OFF_DT_CURRENT_TIME: usize = 0xC0;
 const OFF_DT_STATE0_END: usize = 0xC4;
 const OFF_DT_CYCLE_LEN: usize = 0xD8;
 const OFF_DT_STATE_IDX: usize = 0xDC;
+
+// Verified offsets inside DigMachineEntity (from DigMachineEntity::UpdateBuild)
+const OFF_DIG_STOCK_1: usize = 0x31C;
+const OFF_DIG_CAP_1: usize = 0x320;
+const OFF_DIG_STOCK_2: usize = 0x324;
+const OFF_DIG_CAP_2: usize = 0x328;
 
 type GetInstanceFn = unsafe extern "C" fn() -> *mut c_void;
 type SetManaFn = unsafe extern "thiscall" fn(*mut c_void, f32);
@@ -28,6 +36,8 @@ type DayTimeUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type DayTimeSetTimeFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type MPortalCloseFn = unsafe extern "thiscall" fn(*mut c_void, u32);
 type OnAttackFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void, f32, u32);
+type DigUpdateBuildFn = unsafe extern "thiscall" fn(*mut c_void) -> u8;
+type DigUseManaFn = unsafe extern "thiscall" fn(*mut c_void);
 
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_OK: AtomicBool = AtomicBool::new(false);
@@ -43,11 +53,16 @@ pub static GOD_MODE_DWARVES: AtomicBool = AtomicBool::new(false);
 pub static GOD_BLOCK_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static ONE_HIT_KILL: AtomicBool = AtomicBool::new(false);
 pub static OHK_HIT_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static FREE_DIG_MACHINE: AtomicBool = AtomicBool::new(false);
+pub static DIG_MANA_BLOCK_COUNT: AtomicU32 = AtomicU32::new(0);
+pub static DIG_REFILL_COUNT: AtomicU32 = AtomicU32::new(0);
 
 static mut ORIG_DAYTIME_UPDATE: Option<DayTimeUpdateFn> = None;
 static mut ORIG_MPORTAL_CLOSE: Option<MPortalCloseFn> = None;
 static mut ORIG_WORKER_ON_ATTACK: Option<OnAttackFn> = None;
 static mut ORIG_BATTLE_ON_ATTACK: Option<OnAttackFn> = None;
+static mut ORIG_DIG_UPDATE_BUILD: Option<DigUpdateBuildFn> = None;
+static mut ORIG_DIG_USE_MANA: Option<DigUseManaFn> = None;
 
 pub fn note_render_tick() {
     RENDER_TICK.fetch_add(1, Ordering::Relaxed);
@@ -120,6 +135,54 @@ unsafe extern "thiscall" fn hk_battle_on_attack(
     }
 }
 
+unsafe fn refill_dig_stock(this: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    let ptr = this as usize;
+    let cap1 = *((ptr + OFF_DIG_CAP_1) as *const i32);
+    if cap1 > 0 && cap1 < 100_000 {
+        let s1 = (ptr + OFF_DIG_STOCK_1) as *mut i32;
+        if *s1 < cap1 {
+            *s1 = cap1;
+        }
+    }
+    let cap2 = *((ptr + OFF_DIG_CAP_2) as *const i32);
+    if cap2 > 0 && cap2 < 100_000 {
+        let s2 = (ptr + OFF_DIG_STOCK_2) as *mut i32;
+        if *s2 < cap2 {
+            *s2 = cap2;
+        }
+    }
+}
+
+unsafe extern "thiscall" fn hk_dig_use_mana(this: *mut c_void) {
+    if FREE_DIG_MACHINE.load(Ordering::Relaxed) {
+        DIG_MANA_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(orig) = ORIG_DIG_USE_MANA {
+        orig(this);
+    }
+}
+
+unsafe extern "thiscall" fn hk_dig_update_build(this: *mut c_void) -> u8 {
+    let free = FREE_DIG_MACHINE.load(Ordering::Relaxed);
+    if free {
+        refill_dig_stock(this);
+    }
+    let ret = if let Some(orig) = ORIG_DIG_UPDATE_BUILD {
+        orig(this)
+    } else {
+        0
+    };
+    if free {
+        refill_dig_stock(this);
+        DIG_REFILL_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    ret
+}
+
 pub fn install_game_hooks() -> Result<String, String> {
     if HOOKS_OK.load(Ordering::SeqCst) {
         return Ok("游戏 Hook 已就绪".to_string());
@@ -184,9 +247,37 @@ pub fn install_game_hooks() -> Result<String, String> {
         if e4 != MH_STATUS::MH_OK && e4 != MH_STATUS::MH_ERROR_ENABLED {
             return Err(format!("启用 BattleEntity::OnAttack Hook 失败: {e4:?}"));
         }
+
+        let dm_target = (base + RVA_DIG_USE_MANA) as *mut c_void;
+        let mut dm_orig: *mut c_void = std::ptr::null_mut();
+        let s5 = MH_CreateHook(dm_target, hk_dig_use_mana as *mut c_void, &mut dm_orig);
+        if s5 != MH_STATUS::MH_OK && s5 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
+            return Err(format!("DigMachineEntity::UseMana Hook 失败: {s5:?}"));
+        }
+        if !dm_orig.is_null() {
+            ORIG_DIG_USE_MANA = Some(std::mem::transmute::<*mut c_void, DigUseManaFn>(dm_orig));
+        }
+        let e5 = MH_EnableHook(dm_target);
+        if e5 != MH_STATUS::MH_OK && e5 != MH_STATUS::MH_ERROR_ENABLED {
+            return Err(format!("启用 DigMachineEntity::UseMana Hook 失败: {e5:?}"));
+        }
+
+        let db_target = (base + RVA_DIG_UPDATE_BUILD) as *mut c_void;
+        let mut db_orig: *mut c_void = std::ptr::null_mut();
+        let s6 = MH_CreateHook(db_target, hk_dig_update_build as *mut c_void, &mut db_orig);
+        if s6 != MH_STATUS::MH_OK && s6 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
+            return Err(format!("DigMachineEntity::UpdateBuild Hook 失败: {s6:?}"));
+        }
+        if !db_orig.is_null() {
+            ORIG_DIG_UPDATE_BUILD = Some(std::mem::transmute::<*mut c_void, DigUpdateBuildFn>(db_orig));
+        }
+        let e6 = MH_EnableHook(db_target);
+        if e6 != MH_STATUS::MH_OK && e6 != MH_STATUS::MH_ERROR_ENABLED {
+            return Err(format!("启用 DigMachineEntity::UpdateBuild Hook 失败: {e6:?}"));
+        }
     }
     HOOKS_OK.store(true, Ordering::SeqCst);
-    Ok(format!("已挂载 4 组实时 Hook（基址 0x{base:08X}）"))
+    Ok(format!("已挂载 6 组实时 Hook（基址 0x{base:08X}）"))
 }
 
 fn live_daytime_ptr() -> Option<*mut c_void> {
