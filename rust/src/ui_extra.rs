@@ -2651,18 +2651,18 @@ impl CtwApp {
                             ui.label(egui::RichText::new("例: x3.5 / x99").size(11.0).color(self.pal.muted));
                             ui.end_row();
 
-                            ui.label("speed (攻速倍率)");
+                            ui.label("speed (攻速 / 挖矿速度)");
                             if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_spd)).changed() {
                                 self.imod_items[idx].set_prop_kv("speed", &v_spd);
                             }
-                            ui.label(egui::RichText::new("例: x1.5 / x99").size(11.0).color(self.pal.muted));
+                            ui.label(egui::RichText::new("例: x1.5 / x15(秘银镐) / x99").size(11.0).color(self.pal.muted));
                             ui.end_row();
 
-                            ui.label("build (挖矿/建造速度)");
+                            ui.label("build (建造速度 / 少量道具)");
                             if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_bld)).changed() {
                                 self.imod_items[idx].set_prop_kv("build", &v_bld);
                             }
-                            ui.label(egui::RichText::new("例: x1 / x99").size(11.0).color(self.pal.muted));
+                            ui.label(egui::RichText::new("工具挖矿请改上方 speed").size(11.0).color(self.pal.muted));
                             ui.end_row();
 
                             ui.label("get_healt (攻击吸血%)");
@@ -2766,13 +2766,38 @@ impl CtwApp {
                         if let Some(dk) = del_key {
                             self.imod_items[idx].set_prop_kv(&dk, "");
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                     }
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("+ 添加参数：").size(11.5).strong());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.imod_new_key)
+                                .hint_text("键名 如 distance")
+                                .desired_width(110.0),
+                        );
+                        ui.label("=");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.imod_new_val)
+                                .hint_text("数值 如 5")
+                                .desired_width(84.0),
+                        );
+                        if ui.add(self.pill_btn("添加", false)).clicked() {
+                            let k = self.imod_new_key.trim().to_string();
+                            let v = self.imod_new_val.trim().to_string();
+                            if !k.is_empty() && !v.is_empty() {
+                                self.imod_items[idx].set_prop_kv(&k, &v);
+                                self.imod_new_key.clear();
+                                self.imod_new_val.clear();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
 
                     if !extra_flags.is_empty() {
                         ui.label(egui::RichText::new("物品内置标记（一般保留即可）:").size(11.5).color(self.pal.muted));
                         ui.add_space(2.0);
-                        let max_row_w = ui.available_width();
+                        let max_row_w = (ui.available_width() - 28.0).max(140.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                             for (fl, dsc) in extra_flags {
@@ -2783,7 +2808,7 @@ impl CtwApp {
                                     .rounding(egui::Rounding::same(6.0))
                                     .inner_margin(egui::Margin::symmetric(7.0, 3.0))
                                     .show(ui, |ui| {
-                                        ui.set_max_width((max_row_w - 24.0).max(160.0));
+                                        ui.set_max_width(max_row_w);
                                         ui.add(egui::Label::new(egui::RichText::new(label_txt).size(11.0).color(self.pal.ink)).wrap());
                                     });
                             }

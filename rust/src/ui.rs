@@ -24,15 +24,16 @@ use ctw_core::scanner::{
     inspect_install, restore_all_backups, scan_game_installs, unpack_main_pak, GameInstall,
 };
 use ctw_core::tweaker::{
-    append_levels_strict, apply_comfort_preset_all, apply_multipliers,
+    append_levels_strict, apply_comfort_preset_all, apply_craft_speed, apply_multipliers,
     detect_applied_multipliers_hint, fix_levels_strict,
-    generate_increasing_curve, read_difficulty, read_exp, read_levels, read_levels_backup,
-    read_magic_spells, read_magic_spells_backup, read_quest_award, read_skills,
-    read_skills_backup, read_starting_items, read_worker, read_worker_backup, read_world,
+    generate_increasing_curve, read_craft_speed_settings, read_difficulty, read_exp,
+    read_levels, read_levels_backup, read_magic_spells, read_magic_spells_backup,
+    read_mportal_decrease_time, read_quest_award, read_skills, read_skills_backup,
+    read_starting_items, read_worker, read_worker_backup, read_world, restore_craft_speed,
     restore_magic_from_backup, save_difficulty, save_exp, save_levels, save_magic_spells,
-    save_quest_award, save_skills, save_starting_items, save_worker, save_world,
-    scale_levels_strict, validate_levels_strict, MagicSpellEntry, DIFF_LABELS, EXP_ITEMS,
-    FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
+    save_mportal_decrease_time, save_quest_award, save_skills, save_starting_items,
+    save_worker, save_world, scale_levels_strict, validate_levels_strict, MagicSpellEntry,
+    DIFF_LABELS, EXP_ITEMS, FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
 use std::sync::mpsc::Receiver;
 use ctw_core::i18n::{strings, Lang};
@@ -180,8 +181,15 @@ pub struct CtwApp {
     pub(crate) mod_profile: ModProfile,
     diff_rows: Vec<(String, String)>,
     world_vals: HashMap<String, String>,
+    pub(crate) imod_new_key: String,
+    pub(crate) imod_new_val: String,
     magic_spells: Vec<MagicSpellEntry>,
     magic_orig: Vec<MagicSpellEntry>,
+    magic_portal_dec: String,
+    craft_time_target: String,
+    craft_bench_eff: String,
+    craft_ftp_ing: String,
+    craft_ftp_ratio: String,
 
     mul_extract: String,
     mul_bdrop: String,
@@ -356,8 +364,15 @@ impl CtwApp {
             mod_profile: loaded_profile,
             diff_rows: Vec::new(),
             world_vals: HashMap::new(),
+            imod_new_key: String::new(),
+            imod_new_val: String::new(),
             magic_spells: Vec::new(),
             magic_orig: Vec::new(),
+            magic_portal_dec: "0".to_string(),
+            craft_time_target: "1".to_string(),
+            craft_bench_eff: "10".to_string(),
+            craft_ftp_ing: "1".to_string(),
+            craft_ftp_ratio: "1".to_string(),
             mul_extract: init_me,
             mul_bdrop: init_mb,
             mul_cdrop: init_mc,
@@ -578,6 +593,13 @@ impl CtwApp {
         self.world_vals = read_world(d);
         self.magic_spells = read_magic_spells(d);
         self.magic_orig = read_magic_spells_backup(d);
+        let pdec = read_mportal_decrease_time(d);
+        self.magic_portal_dec = if pdec.is_empty() { "5".to_string() } else { pdec };
+        let (ct, ce, fi, fr) = read_craft_speed_settings(d);
+        self.craft_time_target = ct;
+        self.craft_bench_eff = ce;
+        self.craft_ftp_ing = fi;
+        self.craft_ftp_ratio = fr;
         self.start_items = read_starting_items(d);
         let (qe, qx, qi) = read_quest_award(d);
         self.qa_enabled = qe;
@@ -586,16 +608,21 @@ impl CtwApp {
     }
 
     fn refresh_saves(&mut self) {
+        let prev_path = self.sav_path.clone();
+        let prev_dwarf = self.selected_dwarf;
         self.saves = scan_save_files();
         if !self.saves.is_empty() {
-            let keep = self
-                .sav_path
+            let keep = prev_path
                 .as_ref()
                 .and_then(|cp| self.saves.iter().position(|s| &s.path == cp))
                 .unwrap_or(0);
             self.selected_save = keep;
             let p = self.saves[keep].path.clone();
+            let same = prev_path.as_ref() == Some(&p);
             self.load_save(p);
+            if same && !self.dwarves.is_empty() {
+                self.selected_dwarf = prev_dwarf.min(self.dwarves.len() - 1);
+            }
         }
     }
 
@@ -2352,10 +2379,14 @@ impl CtwApp {
     fn draw_multipliers(&mut self, ui: &mut egui::Ui) {
         ui.heading(strings(self.cfg.lang).mul_title);
         ui.add_space(6.0);
+        let sa_mul = egui::ScrollArea::vertical()
+            .id_salt("mul_page_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
 
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("全局一键倍率（始终基于 data_backup_orig 重算，保留中文注释与矮人属性）").strong());
+            ui.label(egui::RichText::new("全局一键倍率（始终基于 data_backup_orig 重算，保留中文注释与男/女矮人属性）").strong());
             if let Some(ref gdir) = self.game_dir {
                 if let Some(hint) = detect_applied_multipliers_hint(gdir) {
                     ui.add_space(2.0);
@@ -2423,6 +2454,84 @@ impl CtwApp {
         ui.add_space(10.0);
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("打造 / 合成速度（工作台进度条加速）").strong());
+            ui.label(
+                egui::RichText::new("Steam PC 版主要靠材料 craft_time=xN（如秘银锭 x40 改 x1）与工作台 efficiency（如木工台/锻炉/厨房 改 10），同时同步写入 freetoplay.xml 兜底。")
+                    .size(11.0)
+                    .color(self.pal.muted),
+            );
+            ui.add_space(6.0);
+            egui::Grid::new("craft_speed_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("材料打造耗时 (craft_time=xN)");
+                ui.add(egui::TextEdit::singleline(&mut self.craft_time_target).desired_width(80.0));
+                ui.label("1=最快(推荐)，原版秘银锭高达 x40");
+                ui.end_row();
+
+                ui.label("工作台/锻炉/厨房效率 (efficiency)");
+                ui.add(egui::TextEdit::singleline(&mut self.craft_bench_eff).desired_width(80.0));
+                ui.label("默认 1~4，改 10 或 20 进度条飞快");
+                ui.end_row();
+
+                ui.label("单材料基准秒数 (craft_time_ingredient)");
+                ui.add(egui::TextEdit::singleline(&mut self.craft_ftp_ing).desired_width(80.0));
+                ui.label("原版 20，改 1（freetoplay.xml）");
+                ui.end_row();
+
+                ui.label("其他工作台系数 (craft_ratio)");
+                ui.add(egui::TextEdit::singleline(&mut self.craft_ftp_ratio).desired_width(80.0));
+                ui.label("原版 10，改 1（freetoplay.xml）");
+                ui.end_row();
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(self.pill_btn("一键爽玩 preset (1/10/1/1)", false)).clicked() {
+                    self.craft_time_target = "1".to_string();
+                    self.craft_bench_eff = "10".to_string();
+                    self.craft_ftp_ing = "1".to_string();
+                    self.craft_ftp_ratio = "1".to_string();
+                }
+                let apply_r = ui.add(self.primary_btn("应用打造加速"));
+                self.reg_ref("@b_craft_apply", "button", "应用打造加速", apply_r.rect);
+                if apply_r.clicked() {
+                    if let Some(ref p) = self.game_dir.clone() {
+                        match apply_craft_speed(
+                            p,
+                            &self.craft_time_target,
+                            &self.craft_bench_eff,
+                            &self.craft_ftp_ing,
+                            &self.craft_ftp_ratio,
+                        ) {
+                            Ok((nr, nd, fk)) => {
+                                self.log(format!(
+                                    "已应用打造加速：材料 craft_time={nr} 处，工作台 efficiency={nd} 台，freetoplay={}。",
+                                    if fk { "已更新" } else { "无变化" }
+                                ));
+                            }
+                            Err(e) => self.log(format!("[打造加速失败] {e}")),
+                        }
+                    }
+                }
+                if ui.add(self.pill_btn("恢复打造原版", false)).clicked() {
+                    if let Some(ref p) = self.game_dir.clone() {
+                        match restore_craft_speed(p) {
+                            Ok((nr, nd, _)) => {
+                                let (ct, ce, fi, fr) = read_craft_speed_settings(p);
+                                self.craft_time_target = ct;
+                                self.craft_bench_eff = ce;
+                                self.craft_ftp_ing = fi;
+                                self.craft_ftp_ratio = fr;
+                                self.log(format!("已恢复打造原版（材料={nr}，工作台={nd}）。"));
+                            }
+                            Err(e) => self.log(format!("[恢复打造失败] {e}")),
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("难度倍率表 (data/difficulty.csv)").strong());
             ui.add_space(6.0);
             egui::Grid::new("diff_grid").num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2454,6 +2563,8 @@ impl CtwApp {
             }
                 });
         });
+        });
+        self.reg_ref("@s_mul_page", "scroll", "全局倍率与打造页", sa_mul.inner_rect);
     }
 
     fn draw_backpack_rewards(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2556,8 +2667,14 @@ impl CtwApp {
                         let pt = self.world_vals.entry("DefaultMagicPortalTime".to_string()).or_default();
                         ui.label("传送门时长(秒):");
                         ui.add(egui::TextEdit::singleline(pt).desired_width(54.0));
+                        ui.label("穿过扣秒:");
+                        ui.add(egui::TextEdit::singleline(&mut self.magic_portal_dec).desired_width(40.0))
+                            .on_hover_text("items.xml -> mportal -> decrease_time（原版 5 秒/人次，改 0 穿过不扣时间！）");
                         if ui.add(self.pill_btn("回蓝1秒", false)).clicked() {
                             self.world_vals.insert("ManaRestoreTime".to_string(), "1".to_string());
+                        }
+                        if ui.add(self.pill_btn("门不扣时", false)).clicked() {
+                            self.magic_portal_dec = "0".to_string();
                         }
                         if ui.add(self.pill_btn("全法术0蓝耗", false)).clicked() {
                             for sp in &mut self.magic_spells {
@@ -2582,11 +2699,17 @@ impl CtwApp {
                                 }
                                 let r1 = save_world(p, &w_sub);
                                 let r2 = save_magic_spells(p, &self.magic_spells);
-                                match (r1, r2) {
-                                    (Ok(()), Ok(n)) => {
-                                        self.log(format!("已保存回蓝与传送门时长，并更新 {n} 项法术参数（已自动备份）。"));
+                                let r3 = save_mportal_decrease_time(p, &self.magic_portal_dec);
+                                match (r1, r2, r3) {
+                                    (Ok(()), Ok(n), Ok(_)) => {
+                                        self.log(format!(
+                                            "已保存回蓝/传送门时长/穿过扣秒({})，并更新 {n} 项法术参数（已自动备份）。",
+                                            self.magic_portal_dec.trim()
+                                        ));
                                     }
-                                    (Err(e), _) | (_, Err(e)) => self.log(format!("[保存魔法失败] {e}")),
+                                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                                        self.log(format!("[保存魔法失败] {e}"));
+                                    }
                                 }
                             }
                         }
@@ -2598,7 +2721,9 @@ impl CtwApp {
                                         for (k, v) in wvals {
                                             self.world_vals.insert(k, v);
                                         }
-                                        self.log(format!("已从备份恢复魔法原版（更新 {n} 项法术与回蓝速度）。"));
+                                        let pd = read_mportal_decrease_time(p);
+                                        self.magic_portal_dec = if pd.is_empty() { "5".to_string() } else { pd };
+                                        self.log(format!("已从备份恢复魔法原版（更新 {n} 项法术、回蓝速度与传送门扣秒）。"));
                                     }
                                     Err(e) => self.log(format!("[恢复魔法失败] {e}")),
                                 }
@@ -3241,6 +3366,39 @@ impl CtwApp {
     fn draw_dwarves(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading(strings(self.cfg.lang).dwarf_title);
         ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let cur = self
+                .saves
+                .get(self.selected_save)
+                .map(|s| s.display_text())
+                .unwrap_or_else(|| "未找到存档".to_string());
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("dwarf_sav_combo")
+                .width(420.0)
+                .selected_text(cur)
+                .show_ui(ui, |ui| {
+                    for (i, s) in self.saves.iter().enumerate() {
+                        if ui.selectable_label(i == self.selected_save, s.display_text()).clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                });
+            if let Some(i) = pick {
+                self.selected_save = i;
+                let p = self.saves[i].path.clone();
+                self.load_save(p);
+            }
+            let r_btn = ui.add(self.pill_btn(strings(self.cfg.lang).refresh_lbl, false));
+            self.reg_ref("@b_dwarf_refresh", "button", "刷新存档矮人", r_btn.rect);
+            if r_btn.clicked() {
+                self.refresh_saves();
+                self.log(format!("已重新读取存档矮人装备与状态（共 {} 名）。", self.dwarves.len()));
+            }
+            if ui.add(self.pill_btn("打开存档目录", false)).clicked() {
+                Self::open_in_explorer(&default_saves_root());
+            }
+        });
+        ui.add_space(2.0);
         let male = self.dwarves.iter().filter(|d| d.creature_type == "worker").count();
         let female = self.dwarves.len().saturating_sub(male);
         ui.label(format!(

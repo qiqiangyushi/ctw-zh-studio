@@ -1268,6 +1268,60 @@ pub fn save_magic_spells(game_dir: &Path, spells: &[MagicSpellEntry]) -> Result<
     Ok(total_updated)
 }
 
+pub fn read_mportal_decrease_time(game_dir: &Path) -> String {
+    let p = game_dir.join("data").join("items.xml");
+    let Ok(txt) = read_utf8(&p) else {
+        return String::new();
+    };
+    let cranges = spell_comment_ranges(&txt);
+    let item_re = Regex::new(r#"(?s)<item\s+name="mportal"[\s>].*?</item>"#).unwrap();
+    let param_re = Regex::new(r#"<param\s+name="decrease_time"\s+value="([^"]*)"\s*/>"#).unwrap();
+    for m in item_re.find_iter(&txt) {
+        if spell_in_comment(m.start(), &cranges) {
+            continue;
+        }
+        if let Some(c) = param_re.captures(m.as_str()) {
+            return c[1].to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn save_mportal_decrease_time(game_dir: &Path, val: &str) -> Result<bool, String> {
+    let val = val.trim();
+    if val.is_empty() {
+        return Ok(false);
+    }
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let p = game_dir.join("data").join("items.xml");
+    let mut txt = read_utf8(&p)?;
+    let cranges = spell_comment_ranges(&txt);
+    let item_re = Regex::new(r#"(?s)<item\s+name="mportal"[\s>].*?</item>"#).unwrap();
+    let param_re = Regex::new(r#"(<param\s+name="decrease_time"\s+value=")[^"]*("\s*/>)"#).unwrap();
+    let mut hit: Option<(usize, usize)> = None;
+    for m in item_re.find_iter(&txt) {
+        if !spell_in_comment(m.start(), &cranges) {
+            hit = Some((m.start(), m.end()));
+            break;
+        }
+    }
+    let Some((st, ed)) = hit else {
+        return Ok(false);
+    };
+    let blk = &txt[st..ed];
+    if !param_re.is_match(blk) {
+        return Ok(false);
+    }
+    let new_blk = param_re.replace(blk, format!("${{1}}{val}${{2}}")).to_string();
+    if new_blk == blk {
+        return Ok(false);
+    }
+    txt.replace_range(st..ed, &new_blk);
+    write_utf8_norm(&p, &txt)?;
+    Ok(true)
+}
+
 pub fn restore_magic_from_backup(game_dir: &Path) -> Result<(usize, HashMap<String, String>), String> {
     let bak = game_dir.join("data_backup_orig");
     if !bak.is_dir() {
@@ -1286,5 +1340,324 @@ pub fn restore_magic_from_backup(game_dir: &Path) -> Result<(usize, HashMap<Stri
     if !wvals.is_empty() {
         save_world(game_dir, &wvals)?;
     }
+    // Restore mportal decrease_time from backup items.xml
+    if let Ok(it_txt) = read_utf8(&bak.join("items.xml")) {
+        let cranges = spell_comment_ranges(&it_txt);
+        let item_re = Regex::new(r#"(?s)<item\s+name="mportal"[\s>].*?</item>"#).unwrap();
+        let param_re = Regex::new(r#"<param\s+name="decrease_time"\s+value="([^"]*)"\s*/>"#).unwrap();
+        for m in item_re.find_iter(&it_txt) {
+            if !spell_in_comment(m.start(), &cranges) {
+                if let Some(c) = param_re.captures(m.as_str()) {
+                    let _ = save_mportal_decrease_time(game_dir, &c[1]);
+                }
+                break;
+            }
+        }
+    }
     Ok((updated, wvals))
+}
+
+// ---------- Crafting speed (craft_resources*.xml craft_time, items*.xml device efficiency, freetoplay.xml) ----------
+fn is_crafting_device_props(props: &str) -> bool {
+    let toks: Vec<&str> = props.split(',').map(|s| s.trim()).collect();
+    toks.contains(&"device")
+        && (toks.contains(&"workbench") || toks.contains(&"smithy") || toks.contains(&"kitchen"))
+}
+
+pub fn read_craft_speed_settings(game_dir: &Path) -> (String, String, String, String) {
+    let mut craft_time_val = "1".to_string();
+    let mut bench_eff = "3".to_string();
+    let mut ftp_ing = "20".to_string();
+    let mut ftp_ratio = "10".to_string();
+
+    if let Ok(txt) = read_utf8(&game_dir.join("data").join("craft_resources.xml")) {
+        let re = Regex::new(r#"\bcraft_time=x?([0-9.]+)"#).unwrap();
+        if let Some(c) = re.captures(&txt) {
+            craft_time_val = c[1].to_string();
+        }
+    }
+    if let Ok(txt) = read_utf8(&game_dir.join("data").join("items.xml")) {
+        let item_re = Regex::new(r#"<item\s+[^>]*>"#).unwrap();
+        let name_re = Regex::new(r#"name="([^"]+)""#).unwrap();
+        let prop_re = Regex::new(r#"properties="([^"]+)""#).unwrap();
+        let cranges = spell_comment_ranges(&txt);
+        for m in item_re.find_iter(&txt) {
+            if spell_in_comment(m.start(), &cranges) {
+                continue;
+            }
+            let tag = m.as_str();
+            let nm = name_re.captures(tag).map(|c| c[1].to_string()).unwrap_or_default();
+            if nm == "workbench" {
+                if let Some(pc) = prop_re.captures(tag) {
+                    if let Some(ev) = prop_kv_get(&pc[1], "efficiency") {
+                        bench_eff = ev.trim_start_matches('x').to_string();
+                        break;
+                    }
+                }
+            } else if nm == "big_stove" && bench_eff == "3" {
+                if let Some(pc) = prop_re.captures(tag) {
+                    if let Some(ev) = prop_kv_get(&pc[1], "efficiency") {
+                        bench_eff = ev.trim_start_matches('x').to_string();
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(txt) = read_utf8(&game_dir.join("data").join("freetoplay.xml")) {
+        let re_ing = Regex::new(r#"<craft_time_ingredient\s+value="([^"]*)"\s*/>"#).unwrap();
+        let re_rat = Regex::new(r#"<craft_ratio\s+value="([^"]*)"\s*/>"#).unwrap();
+        if let Some(c) = re_ing.captures(&txt) {
+            ftp_ing = c[1].to_string();
+        }
+        if let Some(c) = re_rat.captures(&txt) {
+            ftp_ratio = c[1].to_string();
+        }
+    }
+    (craft_time_val, bench_eff, ftp_ing, ftp_ratio)
+}
+
+pub fn apply_craft_speed(
+    game_dir: &Path,
+    craft_time_val: &str,
+    bench_eff: &str,
+    ftp_ing: &str,
+    ftp_ratio: &str,
+) -> Result<(usize, usize, bool), String> {
+    let mut logs = Vec::new();
+    ensure_backups(game_dir, &mut logs)?;
+    let data_dir = game_dir.join("data");
+    let ct_clean = craft_time_val.trim().trim_start_matches('x');
+    let eff_clean = bench_eff.trim().trim_start_matches('x');
+
+    // 1. Update craft_time=xN in craft_resources*.xml in place (preserve weapon/shop edits)
+    let mut n_res = 0usize;
+    if !ct_clean.is_empty() {
+        let ct_re = Regex::new(r#"(\bcraft_time=)x?[0-9.]+"#).unwrap();
+        if let Ok(rd) = fs::read_dir(&data_dir) {
+            for e in rd.flatten() {
+                let fname = e.file_name().to_string_lossy().to_string();
+                let low = fname.to_ascii_lowercase();
+                if low.starts_with("craft_resources") && low.ends_with(".xml") && e.path().is_file() {
+                    let p = e.path();
+                    if let Ok(txt) = read_utf8(&p) {
+                        let cnt = ct_re.find_iter(&txt).count();
+                        if cnt > 0 {
+                            let nt = ct_re.replace_all(&txt, format!("${{1}}x{ct_clean}")).to_string();
+                            if nt != txt {
+                                write_utf8_norm(&p, &nt)?;
+                            }
+                            n_res += cnt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Update crafting station `efficiency` in items*.xml (workbench/smithy/kitchen devices)
+    let mut n_dev = 0usize;
+    if !eff_clean.is_empty() {
+        let item_re = Regex::new(r#"<item\s+[^>]*>"#).unwrap();
+        let prop_re = Regex::new(r#"(properties=")([^"]+)(")"#).unwrap();
+        for fname in list_items_xmls(&data_dir) {
+            let p = data_dir.join(&fname);
+            let Ok(txt) = read_utf8(&p) else {
+                continue;
+            };
+            let cranges = spell_comment_ranges(&txt);
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            for m in item_re.find_iter(&txt) {
+                if spell_in_comment(m.start(), &cranges) {
+                    continue;
+                }
+                let tag = m.as_str();
+                let Some(pc) = prop_re.captures(tag) else {
+                    continue;
+                };
+                let props = &pc[2];
+                if !is_crafting_device_props(props) {
+                    continue;
+                }
+                let new_eff_tok = match prop_kv_get(props, "efficiency") {
+                    Some(old) if old.starts_with('x') => format!("x{eff_clean}"),
+                    Some(_) => eff_clean.to_string(),
+                    None => format!("x{eff_clean}"),
+                };
+                let np = prop_kv_set(props, "efficiency", &new_eff_tok);
+                let new_tag = prop_re.replace(tag, format!("${{1}}{np}${{3}}")).to_string();
+                edits.push((m.start(), m.end(), new_tag));
+                n_dev += 1;
+            }
+            if !edits.is_empty() {
+                let mut out = txt;
+                for (st, ed, rep) in edits.into_iter().rev() {
+                    out.replace_range(st..ed, &rep);
+                }
+                write_utf8_norm(&p, &out)?;
+            }
+        }
+    }
+
+    // 3. Update freetoplay.xml craft_time_ingredient / craft_ratio
+    let mut ftp_ok = false;
+    let ftp_p = data_dir.join("freetoplay.xml");
+    if ftp_p.is_file() {
+        let mut ft = read_utf8(&ftp_p)?;
+        let orig = ft.clone();
+        if !ftp_ing.trim().is_empty() {
+            let re = Regex::new(r#"(<craft_time_ingredient\s+value=")[^"]*("\s*/>)"#).unwrap();
+            ft = re.replace(&ft, format!("${{1}}{}${{2}}", ftp_ing.trim())).to_string();
+        }
+        if !ftp_ratio.trim().is_empty() {
+            let re = Regex::new(r#"(<craft_ratio\s+value=")[^"]*("\s*/>)"#).unwrap();
+            ft = re.replace(&ft, format!("${{1}}{}${{2}}", ftp_ratio.trim())).to_string();
+        }
+        if ft != orig {
+            write_utf8_norm(&ftp_p, &ft)?;
+            ftp_ok = true;
+        }
+    }
+
+    Ok((n_res, n_dev, ftp_ok))
+}
+
+pub fn restore_craft_speed(game_dir: &Path) -> Result<(usize, usize, bool), String> {
+    let bak = game_dir.join("data_backup_orig");
+    let data_dir = game_dir.join("data");
+    if !bak.is_dir() {
+        return Err("未找到 data_backup_orig 备份目录".to_string());
+    }
+    let name_re = Regex::new(r#"name="([^"]+)""#).unwrap();
+    let prop_re = Regex::new(r#"(properties=")([^"]+)(")"#).unwrap();
+    let res_re = Regex::new(r#"<resource\s+[^>]*>"#).unwrap();
+
+    // 1. Restore craft_time= from backup craft_resources*.xml
+    let mut n_res = 0usize;
+    if let Ok(rd) = fs::read_dir(&bak) {
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().to_string();
+            let low = fname.to_ascii_lowercase();
+            if !(low.starts_with("craft_resources") && low.ends_with(".xml") && e.path().is_file()) {
+                continue;
+            }
+            let cur_p = data_dir.join(&fname);
+            if !cur_p.is_file() {
+                continue;
+            }
+            let Ok(bt) = read_utf8(&e.path()) else { continue };
+            let Ok(ct) = read_utf8(&cur_p) else { continue };
+            let mut orig_map: HashMap<String, String> = HashMap::new();
+            let branges = spell_comment_ranges(&bt);
+            for m in res_re.find_iter(&bt) {
+                if spell_in_comment(m.start(), &branges) { continue; }
+                let tag = m.as_str();
+                if let (Some(nc), Some(pc)) = (name_re.captures(tag), prop_re.captures(tag)) {
+                    if let Some(cv) = prop_kv_get(&pc[2], "craft_time") {
+                        orig_map.insert(nc[1].to_string(), cv);
+                    }
+                }
+            }
+            if orig_map.is_empty() { continue; }
+            let cranges = spell_comment_ranges(&ct);
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            for m in res_re.find_iter(&ct) {
+                if spell_in_comment(m.start(), &cranges) { continue; }
+                let tag = m.as_str();
+                if let (Some(nc), Some(pc)) = (name_re.captures(tag), prop_re.captures(tag)) {
+                    if let Some(ov) = orig_map.get(&nc[1]) {
+                        let np = prop_kv_set(&pc[2], "craft_time", ov);
+                        let new_tag = prop_re.replace(tag, format!("${{1}}{np}${{3}}")).to_string();
+                        if new_tag != tag {
+                            edits.push((m.start(), m.end(), new_tag));
+                        }
+                        n_res += 1;
+                    }
+                }
+            }
+            if !edits.is_empty() {
+                let mut out = ct;
+                for (st, ed, rep) in edits.into_iter().rev() {
+                    out.replace_range(st..ed, &rep);
+                }
+                write_utf8_norm(&cur_p, &out)?;
+            }
+        }
+    }
+
+    // 2. Restore crafting device efficiency from backup items*.xml
+    let mut n_dev = 0usize;
+    let item_re = Regex::new(r#"<item\s+[^>]*>"#).unwrap();
+    for fname in list_items_xmls(&bak) {
+        let cur_p = data_dir.join(&fname);
+        if !cur_p.is_file() { continue; }
+        let Ok(bt) = read_utf8(&bak.join(&fname)) else { continue };
+        let Ok(ct) = read_utf8(&cur_p) else { continue };
+        let mut orig_eff: HashMap<String, Option<String>> = HashMap::new();
+        let branges = spell_comment_ranges(&bt);
+        for m in item_re.find_iter(&bt) {
+            if spell_in_comment(m.start(), &branges) { continue; }
+            let tag = m.as_str();
+            if let (Some(nc), Some(pc)) = (name_re.captures(tag), prop_re.captures(tag)) {
+                if is_crafting_device_props(&pc[2]) {
+                    orig_eff.insert(nc[1].to_string(), prop_kv_get(&pc[2], "efficiency"));
+                }
+            }
+        }
+        if orig_eff.is_empty() { continue; }
+        let cranges = spell_comment_ranges(&ct);
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for m in item_re.find_iter(&ct) {
+            if spell_in_comment(m.start(), &cranges) { continue; }
+            let tag = m.as_str();
+            if let (Some(nc), Some(pc)) = (name_re.captures(tag), prop_re.captures(tag)) {
+                if let Some(oe) = orig_eff.get(&nc[1]) {
+                    let np = match oe {
+                        Some(v) => prop_kv_set(&pc[2], "efficiency", v),
+                        None => pc[2]
+                            .split(',')
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && !s.starts_with("efficiency="))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    };
+                    let new_tag = prop_re.replace(tag, format!("${{1}}{np}${{3}}")).to_string();
+                    if new_tag != tag {
+                        edits.push((m.start(), m.end(), new_tag));
+                    }
+                    n_dev += 1;
+                }
+            }
+        }
+        if !edits.is_empty() {
+            let mut out = ct;
+            for (st, ed, rep) in edits.into_iter().rev() {
+                out.replace_range(st..ed, &rep);
+            }
+            write_utf8_norm(&cur_p, &out)?;
+        }
+    }
+
+    // 3. Restore freetoplay.xml values
+    let mut ftp_ok = false;
+    let ftp_bak = bak.join("freetoplay.xml");
+    let ftp_cur = data_dir.join("freetoplay.xml");
+    if ftp_bak.is_file() && ftp_cur.is_file() {
+        let bt = read_utf8(&ftp_bak)?;
+        let mut ct = read_utf8(&ftp_cur)?;
+        let orig = ct.clone();
+        if let Some(c) = Regex::new(r#"<craft_time_ingredient\s+value="([^"]*)"\s*/>"#).unwrap().captures(&bt) {
+            ct = Regex::new(r#"(<craft_time_ingredient\s+value=")[^"]*("\s*/>)"#).unwrap()
+                .replace(&ct, format!("${{1}}{}${{2}}", &c[1])).to_string();
+        }
+        if let Some(c) = Regex::new(r#"<craft_ratio\s+value="([^"]*)"\s*/>"#).unwrap().captures(&bt) {
+            ct = Regex::new(r#"(<craft_ratio\s+value=")[^"]*("\s*/>)"#).unwrap()
+                .replace(&ct, format!("${{1}}{}${{2}}", &c[1])).to_string();
+        }
+        if ct != orig {
+            write_utf8_norm(&ftp_cur, &ct)?;
+            ftp_ok = true;
+        }
+    }
+
+    Ok((n_res, n_dev, ftp_ok))
 }
