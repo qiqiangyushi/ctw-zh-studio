@@ -251,9 +251,9 @@ impl CtwApp {
             )
         });
         let mut logs = vec![if is_qa {
-            "CTW-ZHRust v2.5.20 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
+            "CTW-ZHRust v2.5.21 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
         } else {
-            "欢迎使用 CTW-ZHRust v2.5.20（纯原生 Rust + egui，零 WebView）！".to_string()
+            "欢迎使用 CTW-ZHRust v2.5.21（纯原生 Rust + egui，零 WebView）！".to_string()
         }];
         if let Some(bl) = bridge_log {
             logs.push(bl);
@@ -996,7 +996,6 @@ impl eframe::App for CtwApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.ui_refs.clear();
         if self.last_hwnd == 0 {
             self.last_hwnd = get_window_hwnd(frame);
         }
@@ -1019,7 +1018,9 @@ impl eframe::App for CtwApp {
             self.last_titlebar_dark = Some(self.pal.is_dark);
         }
         self.poll_update();
+        // Process bridge requests BEFORE clearing ui_refs so snapshot/click/scroll see the last rendered frame's rects!
         self.poll_bridge();
+        self.ui_refs.clear();
         if !self.synthetic_input_queue.is_empty() {
             ctx.request_repaint();
         }
@@ -1050,7 +1051,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.20").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.21").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1459,7 +1460,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.20", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.21", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -1779,62 +1780,62 @@ impl CtwApp {
                         ui.set_width(ui.available_width());
                         ui.set_min_height((total_h - 14.0).max(380.0));
 
-                        // Header bar
+                        // Header bar (title on its own line, actions wrapped cleanly below to avoid overlap)
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "升级经验曲线 (char_levels.txt · 共 {} 级)",
+                                self.levels.len()
+                            ))
+                            .strong()
+                            .size(14.5),
+                        );
+                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "升级经验曲线 (char_levels.txt · 共 {} 级)",
-                                    self.levels.len()
-                                ))
-                                .strong()
-                                .size(14.5),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(self.primary_btn("保存曲线")).clicked() {
-                                    let cur_issues = validate_levels_strict(&self.levels);
-                                    if !cur_issues.is_empty() {
-                                        let (_, bad_lv, ref reason) = cur_issues[0];
-                                        self.log(format!(
-                                            "[拦截] 发现 {} 处非递增/异常等级（如 LV {} {reason}），请先点击「一键修正为递增」再保存。",
-                                            cur_issues.len(),
-                                            bad_lv
-                                        ));
-                                    } else if let Some(ref p) = self.game_dir.clone() {
-                                        match save_levels(p, &self.levels) {
-                                            Ok(()) => self.log(format!(
-                                                "已保存 data/char_levels.txt（共 {} 级，严格递增校验通过）。",
-                                                self.levels.len()
-                                            )),
-                                            Err(e) => self.log(format!("[错误] {e}")),
-                                        }
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            if ui.add(self.primary_btn("保存曲线")).clicked() {
+                                let cur_issues = validate_levels_strict(&self.levels);
+                                if !cur_issues.is_empty() {
+                                    let (_, bad_lv, ref reason) = cur_issues[0];
+                                    self.log(format!(
+                                        "[拦截] 发现 {} 处非递增/异常等级（如 LV {} {reason}），请先点击「一键修正为递增」再保存。",
+                                        cur_issues.len(),
+                                        bad_lv
+                                    ));
+                                } else if let Some(ref p) = self.game_dir.clone() {
+                                    match save_levels(p, &self.levels) {
+                                        Ok(()) => self.log(format!(
+                                            "已保存 data/char_levels.txt（共 {} 级，严格递增校验通过）。",
+                                            self.levels.len()
+                                        )),
+                                        Err(e) => self.log(format!("[错误] {e}")),
                                     }
                                 }
-                                if ui.add(self.pill_btn("全50级舒适", false)).clicked() {
-                                    apply_comfort_preset_all(&mut self.levels);
-                                    self.log("已应用全等级舒适递增预设（2~15级平缓 + 16级起×1.18温和递增），点击保存曲线生效。");
-                                }
-                                if ui.add(self.pill_btn("2~15级预设", false)).clicked() {
-                                    for row in self.levels.iter_mut() {
-                                        if let Some((_, v)) =
-                                            FAST_LEVELS_2_15.iter().find(|(lv, _)| *lv == row.0)
-                                        {
-                                            row.1 = (*v).to_string();
-                                        }
-                                    }
-                                    self.log("已填充 2~15 级平缓预设（16级以上未改动），点击保存曲线生效。");
-                                }
-                                if ui.add(self.pill_btn("原版恢复", false)).clicked() {
-                                    if let Some(ref p) = self.game_dir.clone() {
-                                        match read_levels_backup(p) {
-                                            Ok(orig) => {
-                                                self.levels = orig;
-                                                self.log("已从 data_backup_orig/char_levels.txt 载入原版曲线（点击保存曲线写入游戏）。");
-                                            }
-                                            Err(e) => self.log(format!("[错误] {e}")),
-                                        }
+                            }
+                            if ui.add(self.pill_btn("全50级舒适", false)).clicked() {
+                                apply_comfort_preset_all(&mut self.levels);
+                                self.log("已应用全等级舒适递增预设（2~15级平缓 + 16级起×1.18温和递增），点击保存曲线生效。");
+                            }
+                            if ui.add(self.pill_btn("2~15级预设", false)).clicked() {
+                                for row in self.levels.iter_mut() {
+                                    if let Some((_, v)) =
+                                        FAST_LEVELS_2_15.iter().find(|(lv, _)| *lv == row.0)
+                                    {
+                                        row.1 = (*v).to_string();
                                     }
                                 }
-                            });
+                                self.log("已填充 2~15 级平缓预设（16级以上未改动），点击保存曲线生效。");
+                            }
+                            if ui.add(self.pill_btn("原版恢复", false)).clicked() {
+                                if let Some(ref p) = self.game_dir.clone() {
+                                    match read_levels_backup(p) {
+                                        Ok(orig) => {
+                                            self.levels = orig;
+                                            self.log("已从 data_backup_orig/char_levels.txt 载入原版曲线（点击保存曲线写入游戏）。");
+                                        }
+                                        Err(e) => self.log(format!("[错误] {e}")),
+                                    }
+                                }
+                            }
                         });
 
                         ui.add_space(6.0);

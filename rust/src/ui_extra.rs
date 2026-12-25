@@ -988,9 +988,10 @@ impl CtwApp {
                     .collect();
 
                 let mut pick: Option<usize> = None;
-                egui::ScrollArea::vertical()
+                let drop_tgt_h = (ui.available_height() - 48.0).max(160.0);
+                let sa_drop_tgt = egui::ScrollArea::vertical()
                     .id_salt("drop_tgt_grid_scroll")
-                    .max_height(390.0)
+                    .max_height(drop_tgt_h)
                     .show(ui, |ui| {
                         let tile_w = 72.0_f32;
                         let gap_x = 4.0_f32;
@@ -1043,6 +1044,7 @@ impl CtwApp {
                             ui.add_space(4.0);
                         }
                     });
+                self.reg_ref("@s_drop_tgt", "scroll", "掉落目标网格", sa_drop_tgt.inner_rect);
                 if let Some(pi) = pick {
                     self.drop_selected = pi;
                 }
@@ -1108,9 +1110,10 @@ impl CtwApp {
                 let mut clicked_id: Option<String> = None;
                 let mut dbl_id: Option<String> = None;
 
-                egui::ScrollArea::vertical()
+                let drop_bp_h = (ui.available_height() - 86.0).max(160.0);
+                let sa_drop_bp = egui::ScrollArea::vertical()
                     .id_salt("drop_bp_grid_scroll")
-                    .max_height(330.0)
+                    .max_height(drop_bp_h)
                     .show(ui, |ui| {
                         let tile_w = 70.0_f32;
                         let gap_x = 4.0_f32;
@@ -1158,6 +1161,7 @@ impl CtwApp {
                             ui.add_space(4.0);
                         }
                     });
+                self.reg_ref("@s_drop_bp", "scroll", "掉落物品背包", sa_drop_bp.inner_rect);
 
                 if let Some(id) = clicked_id {
                     self.drop_bp_selected = Some(id);
@@ -2438,9 +2442,10 @@ impl CtwApp {
                         .collect();
 
                     let mut pick: Option<usize> = None;
-                    egui::ScrollArea::vertical()
+                    let imod_h = (ui.available_height() - 48.0).max(160.0);
+                    let sa_imod = egui::ScrollArea::vertical()
                         .id_salt("imod_grid_scroll")
-                        .max_height(420.0)
+                        .max_height(imod_h)
                         .show(ui, |ui| {
                             let tile_w = 72.0_f32;
                             let gap_x = 4.0_f32;
@@ -2492,6 +2497,7 @@ impl CtwApp {
                                 ui.add_space(4.0);
                             }
                         });
+                    self.reg_ref("@s_imod", "scroll", "物品属性网格", sa_imod.inner_rect);
                     if let Some(pi) = pick {
                         self.imod_selected = pi;
                     }
