@@ -1419,25 +1419,30 @@ impl CtwApp {
         ui.add_space(6.0);
 
         let total_w = ui.available_width();
-        let col1_w = (total_w * 0.25).clamp(210.0, 290.0);
-        let col2_w = (total_w * 0.25).clamp(200.0, 280.0);
-        let col3_w = (total_w - col1_w - col2_w - 20.0).max(320.0);
-        let pane_h = (ui.available_height() - 8.0).max(380.0);
+        let col1_w = (total_w * 0.215).clamp(196.0, 232.0);
+        let col2_w = (total_w * 0.185).clamp(170.0, 210.0);
+        let col3_w = (total_w - col1_w - col2_w - 16.0).max(360.0);
+        let pane_h = (ui.available_height() - 6.0).max(360.0);
+        let inner_h = (pane_h - 24.0).max(330.0);
 
         ui.horizontal_top(|ui| {
-            // Pane 1: XML files with Chinese purpose labels
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // Pane 1: XML files with Chinese purpose labels (strict left-aligned, full height)
             ui.allocate_ui_with_layout(
                 egui::vec2(col1_w, pane_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     self.card_frame().show(ui, |ui| {
                         ui.set_width(col1_w - 24.0);
-                        ui.label(egui::RichText::new("① XML 文件（带中文用途）").strong().size(13.0));
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
+                        ui.label(egui::RichText::new("① XML 文件（中文用途）").strong().size(12.5));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.xml_file_search)
                                     .hint_text("搜中文/文件名...")
-                                    .desired_width((col1_w - 86.0).max(90.0)),
+                                    .desired_width((col1_w - 76.0).max(90.0)),
                             );
                             if ui.small_button("清").clicked() {
                                 self.xml_file_search.clear();
@@ -1457,26 +1462,47 @@ impl CtwApp {
                             .map(|(i, f)| (i, f.rel_path.clone(), f.cn_label.clone(), f.size_kb))
                             .collect();
                         let mut pick: Option<usize> = None;
+                        let scroll_h = (inner_h - 76.0).max(160.0);
                         egui::ScrollArea::vertical()
                             .id_salt("xml_file_list")
-                            .max_height(pane_h - 92.0)
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for (i, rp, cn, kb) in &list {
                                     let active = self.xml_selected_file == *i;
-                                    let lbl = if self.xml_show_cn_labels {
-                                        format!("{rp}\n  {cn} · {kb}KB")
-                                    } else {
-                                        format!("{rp} ({kb}KB)")
-                                    };
-                                    if ui
-                                        .add_sized(
-                                            [ui.available_width(), if self.xml_show_cn_labels { 34.0 } else { 22.0 }],
-                                            egui::SelectableLabel::new(active, egui::RichText::new(lbl).size(11.0)),
-                                        )
-                                        .clicked()
-                                    {
+                                    let fill = if active { self.pal.amber_soft } else { egui::Color32::TRANSPARENT };
+                                    let fg = if active { self.pal.amber_text } else { self.pal.ink };
+                                    let resp = egui::Frame::none()
+                                        .fill(fill)
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(6.0, 3.5))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add(
+                                                    egui::Label::new(egui::RichText::new(rp).size(11.5).strong().color(fg))
+                                                        .truncate(),
+                                                );
+                                                if self.xml_show_cn_labels {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!("{cn} · {kb}KB"))
+                                                                .size(10.0)
+                                                                .color(self.pal.muted),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if resp.clicked() {
                                         pick = Some(*i);
                                     }
+                                    resp.on_hover_text(format!("{rp}\n{cn} · {kb}KB"));
+                                    ui.add_space(1.5);
                                 }
                             });
                         ui.label(egui::RichText::new(format!("共 {} 个文件", list.len())).size(10.5).color(self.pal.muted));
@@ -1489,21 +1515,21 @@ impl CtwApp {
                 },
             );
 
-            ui.add_space(6.0);
-
-            // Pane 2: Entries inside selected XML with lang Chinese names (≈ for inferred)
+            // Pane 2: Entries inside selected XML (strict left-aligned, full height)
             ui.allocate_ui_with_layout(
                 egui::vec2(col2_w, pane_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     self.card_frame().show(ui, |ui| {
                         ui.set_width(col2_w - 24.0);
-                        ui.label(egui::RichText::new("② 选择条目（自动译中文）").strong().size(13.0));
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
+                        ui.label(egui::RichText::new("② 选择条目（中文名）").strong().size(12.5));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.xml_entry_search)
                                     .hint_text("搜中文/ID...")
-                                    .desired_width((col2_w - 86.0).max(80.0)),
+                                    .desired_width((col2_w - 76.0).max(76.0)),
                             );
                             if ui.small_button("清").clicked() {
                                 self.xml_entry_search.clear();
@@ -1529,32 +1555,57 @@ impl CtwApp {
                             })
                             .unwrap_or_default();
                         let mut pick_ent: Option<usize> = None;
+                        let scroll_h = (inner_h - 76.0).max(160.0);
                         egui::ScrollArea::vertical()
                             .id_salt("xml_entry_list")
-                            .max_height(pane_h - 92.0)
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if entries_snap.is_empty() {
-                                    ui.label(egui::RichText::new("未解析到条目，可切「高级组件」或直接看原文。").size(11.0).color(self.pal.muted));
+                                    ui.label(egui::RichText::new("未解析到条目，可切「高级组件」。").size(11.0).color(self.pal.muted));
                                 }
                                 for (i, tg, nm, cn) in &entries_snap {
                                     let active = self.xml_selected_entry == *i;
+                                    let fill = if active { self.pal.amber_soft } else { egui::Color32::TRANSPARENT };
+                                    let fg = if active { self.pal.amber_text } else { self.pal.ink };
                                     let id_show = if nm.is_empty() { tg.as_str() } else { nm.as_str() };
-                                    let lbl = if self.xml_show_cn_labels && !cn.is_empty() {
-                                        format!("{cn}\n  {id_show} · {}", tag_cn(tg))
-                                    } else if self.xml_show_cn_labels {
-                                        format!("{id_show}\n  {}", tag_cn(tg))
+                                    let line1 = if self.xml_show_cn_labels && !cn.is_empty() {
+                                        cn.as_str()
                                     } else {
-                                        format!("{id_show} ({tg})")
+                                        id_show
                                     };
-                                    if ui
-                                        .add_sized(
-                                            [ui.available_width(), if self.xml_show_cn_labels { 34.0 } else { 22.0 }],
-                                            egui::SelectableLabel::new(active, egui::RichText::new(lbl).size(11.0)),
-                                        )
-                                        .clicked()
-                                    {
+                                    let line2 = if self.xml_show_cn_labels && !cn.is_empty() {
+                                        format!("{id_show} · {}", tag_cn(tg))
+                                    } else if self.xml_show_cn_labels {
+                                        tag_cn(tg).to_string()
+                                    } else {
+                                        tg.clone()
+                                    };
+                                    let resp = egui::Frame::none()
+                                        .fill(fill)
+                                        .rounding(egui::Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(6.0, 3.5))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add(
+                                                    egui::Label::new(egui::RichText::new(line1).size(11.5).strong().color(fg))
+                                                        .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(egui::RichText::new(&line2).size(10.0).color(self.pal.muted))
+                                                        .truncate(),
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if resp.clicked() {
                                         pick_ent = Some(*i);
                                     }
+                                    resp.on_hover_text(format!("{line1}\n{line2}"));
+                                    ui.add_space(1.5);
                                 }
                             });
                         ui.label(egui::RichText::new(format!("共 {} 条目", entries_snap.len())).size(10.5).color(self.pal.muted));
@@ -1566,15 +1617,16 @@ impl CtwApp {
                 },
             );
 
-            ui.add_space(6.0);
-
-            // Pane 3: Visual attribute editor + real comment + live properties CN translation
+            // Pane 3: Visual attribute editor (zero clipping! fixed param/val cols + wrapping desc col)
             ui.allocate_ui_with_layout(
                 egui::vec2(col3_w, pane_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     self.card_frame().show(ui, |ui| {
-                        ui.set_width(col3_w - 24.0);
+                        let content_w = col3_w - 24.0;
+                        ui.set_width(content_w);
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
                         let doc_opt = self.xml_doc.clone();
                         let Some(doc) = doc_opt else {
                             ui.label("请先在左边选择一个 XML 文件。");
@@ -1593,25 +1645,25 @@ impl CtwApp {
                             format!("{id_disp}  ({})", tag_cn(&ent.tag))
                         };
                         ui.label(egui::RichText::new(title).strong().size(14.0));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "名称来源：{}  |  本文件含说明注释 {} 条（已过滤旧配置 {} 条）",
-                                ent.cn_source, doc.comment_count, doc.disabled_comment_count
-                            ))
-                            .size(10.5)
-                            .color(self.pal.muted),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "来源：{}  |  说明注释 {} 条（已过滤旧配置 {} 条）",
+                                    ent.cn_source, doc.comment_count, doc.disabled_comment_count
+                                ))
+                                .size(10.5)
+                                .color(self.pal.muted),
+                            )
+                            .wrap(),
                         );
                         if !ent.comment_above.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!("原文注释：{}", ent.comment_above))
-                                    .size(11.0)
-                                    .color(self.pal.amber_text),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("本条目上方没有文件原文注释，下方解释来自内置中文词典。")
-                                    .size(10.5)
-                                    .color(self.pal.muted),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("原文注释：{}", ent.comment_above))
+                                        .size(11.0)
+                                        .color(self.pal.amber_text),
+                                )
+                                .wrap(),
                             );
                         }
                         ui.add_space(4.0);
@@ -1653,61 +1705,108 @@ impl CtwApp {
                         let mut pending_edit: Option<(usize, usize, String)> = None;
                         let mut live_props_text: Option<String> = None;
 
+                        // Explicit column widths so description NEVER gets clipped off-screen!
+                        let p_col_w = (content_w * 0.30).clamp(138.0, 185.0);
+                        let v_col_w = 96.0_f32;
+                        let d_col_w = (content_w - p_col_w - v_col_w - 28.0).max(110.0);
+
+                        // Header bar
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add_sized([p_col_w, 18.0], egui::Label::new(egui::RichText::new("参数").strong().size(11.5)));
+                            ui.add_sized([v_col_w, 18.0], egui::Label::new(egui::RichText::new("值").strong().size(11.5)));
+                            ui.add_sized([d_col_w, 18.0], egui::Label::new(egui::RichText::new("新手说明").strong().size(11.5)));
+                        });
+                        ui.separator();
+
+                        let list_h = (inner_h - 190.0).max(140.0);
                         egui::ScrollArea::vertical()
                             .id_salt("xml_attr_scroll")
-                            .max_height((pane_h - 210.0).max(160.0))
+                            .max_height(list_h)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                egui::Grid::new("xml_attr_grid")
-                                    .num_columns(3)
-                                    .striped(true)
-                                    .spacing([8.0, 5.0])
-                                    .show(ui, |ui| {
-                                        ui.label(egui::RichText::new("参数").strong().size(11.5));
-                                        ui.label(egui::RichText::new("值（改完回车/失焦即生效）").strong().size(11.5));
-                                        ui.label(egui::RichText::new("新手说明").strong().size(11.5));
-                                        ui.end_row();
-
-                                        for aidx in &visible_attrs {
-                                            let a = &ent.attrs[*aidx];
-                                            if a.attr_name == "properties" {
-                                                live_props_text = Some(a.value.clone());
-                                            }
-                                            let sel = self.xml_selected_attr == *aidx;
-                                            let key_txt = if self.xml_show_cn_labels {
-                                                if a.node_tag != ent.tag {
-                                                    format!("{} · {}（{}）", a.node_tag, a.attr_name, a.cn_label)
-                                                } else {
-                                                    format!("{}（{}）", a.attr_name, a.cn_label)
-                                                }
-                                            } else if a.node_tag != ent.tag {
-                                                format!("{} · {}", a.node_tag, a.attr_name)
-                                            } else {
-                                                a.attr_name.clone()
-                                            };
-                                            if ui.selectable_label(sel, egui::RichText::new(key_txt).size(11.5)).clicked() {
-                                                self.xml_selected_attr = *aidx;
-                                            }
-                                            let mut buf = a.value.clone();
-                                            let te = ui.add(
-                                                egui::TextEdit::singleline(&mut buf)
-                                                    .desired_width(150.0),
-                                            );
-                                            if te.gained_focus() {
-                                                self.xml_selected_attr = *aidx;
-                                            }
-                                            if te.changed() && buf != a.value {
-                                                pending_edit = Some((a.val_start, a.val_end, buf));
-                                            }
-                                            let short_desc: String = if a.desc.chars().count() > 26 {
-                                                format!("{}…", a.desc.chars().take(25).collect::<String>())
-                                            } else {
-                                                a.desc.clone()
-                                            };
-                                            ui.label(egui::RichText::new(short_desc).size(11.0).color(self.pal.muted))
-                                                .on_hover_text(&a.desc);
-                                            ui.end_row();
+                                for (row_i, aidx) in visible_attrs.iter().enumerate() {
+                                    let a = &ent.attrs[*aidx];
+                                    if a.attr_name == "properties" {
+                                        live_props_text = Some(a.value.clone());
+                                    }
+                                    let sel = self.xml_selected_attr == *aidx;
+                                    let row_bg = if sel {
+                                        self.pal.amber_soft
+                                    } else if row_i % 2 == 1 {
+                                        if self.pal.is_dark {
+                                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 7)
+                                        } else {
+                                            egui::Color32::from_rgba_unmultiplied(61, 44, 30, 6)
                                         }
-                                    });
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    let key_txt = if self.xml_show_cn_labels {
+                                        if a.node_tag != ent.tag {
+                                            format!("{} · {}（{}）", a.node_tag, a.attr_name, a.cn_label)
+                                        } else {
+                                            format!("{}（{}）", a.attr_name, a.cn_label)
+                                        }
+                                    } else if a.node_tag != ent.tag {
+                                        format!("{} · {}", a.node_tag, a.attr_name)
+                                    } else {
+                                        a.attr_name.clone()
+                                    };
+
+                                    egui::Frame::none()
+                                        .fill(row_bg)
+                                        .rounding(egui::Rounding::same(4.0))
+                                        .inner_margin(egui::Margin::symmetric(4.0, 2.5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let kresp = ui
+                                                    .add_sized(
+                                                        [p_col_w - 4.0, 22.0],
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&key_txt)
+                                                                .size(11.0)
+                                                                .color(if sel { self.pal.amber_text } else { self.pal.ink }),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .interact(egui::Sense::click());
+                                                if kresp.clicked() {
+                                                    self.xml_selected_attr = *aidx;
+                                                }
+                                                kresp.on_hover_text(&key_txt);
+
+                                                let mut buf = a.value.clone();
+                                                let te = ui.add_sized(
+                                                    [v_col_w, 22.0],
+                                                    egui::TextEdit::singleline(&mut buf),
+                                                );
+                                                if te.gained_focus() {
+                                                    self.xml_selected_attr = *aidx;
+                                                }
+                                                if te.changed() && buf != a.value {
+                                                    pending_edit = Some((a.val_start, a.val_end, buf));
+                                                }
+
+                                                let dresp = ui
+                                                    .add_sized(
+                                                        [d_col_w - 6.0, 22.0],
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&a.desc)
+                                                                .size(10.5)
+                                                                .color(self.pal.muted),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .interact(egui::Sense::click());
+                                                if dresp.clicked() {
+                                                    self.xml_selected_attr = *aidx;
+                                                }
+                                                dresp.on_hover_text(&a.desc);
+                                            });
+                                        });
+                                }
                             });
 
                         if let Some((vs, ve, nv)) = pending_edit {
@@ -1736,40 +1835,52 @@ impl CtwApp {
                             if !pairs.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(egui::RichText::new("properties 逐项中文解释：").strong().size(11.0));
-                                ui.horizontal_wrapped(|ui| {
-                                    for (tok, dsc) in pairs {
-                                        egui::Frame::none()
-                                            .fill(self.pal.pill_bg)
-                                            .rounding(egui::Rounding::same(6.0))
-                                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!("{tok}：{dsc}"))
-                                                        .size(10.5)
-                                                        .color(self.pal.pill_fg),
-                                                );
-                                            });
-                                    }
-                                });
+                                egui::ScrollArea::vertical()
+                                    .id_salt("xml_props_cn_scroll")
+                                    .max_height(64.0)
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                            for (tok, dsc) in pairs {
+                                                egui::Frame::none()
+                                                    .fill(self.pal.pill_bg)
+                                                    .rounding(egui::Rounding::same(5.0))
+                                                    .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!("{tok}：{dsc}"))
+                                                                .size(10.5)
+                                                                .color(self.pal.pill_fg),
+                                                        );
+                                                    });
+                                            }
+                                        });
+                                    });
                             }
                         }
 
                         // Bottom full explanation box for currently selected attribute
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.separator();
                         if let Some(sel_a) = ent.attrs.get(self.xml_selected_attr) {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "当前选中：{} · {}（{}） = {}",
-                                    sel_a.node_tag, sel_a.attr_name, sel_a.cn_label, sel_a.value
-                                ))
-                                .size(11.5)
-                                .strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("说明：{}", sel_a.desc))
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "当前选中：{} · {}（{}） = {}",
+                                        sel_a.node_tag, sel_a.attr_name, sel_a.cn_label, sel_a.value
+                                    ))
                                     .size(11.5)
-                                    .color(self.pal.muted),
+                                    .strong(),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("说明：{}", sel_a.desc))
+                                        .size(11.0)
+                                        .color(self.pal.muted),
+                                )
+                                .wrap(),
                             );
                         }
                     });

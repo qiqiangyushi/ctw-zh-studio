@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 
+use crate::annotator::load_ru_zh_dict;
 use crate::app_data_dir;
 use crate::catalog::{ItemEntry, LocaleDicts};
 use crate::scanner::ensure_backups;
@@ -302,19 +303,31 @@ pub fn attr_cn_and_desc_with_name(tag: &str, attr: &str, name_hint: &str) -> (&'
                 "LiftCapacity" => "电梯最大载重/人数",
                 "TechTreeV2BaseProcent" => "科技树完成门槛比例（默认 0.7，改小解锁更快）",
                 _ => match tag {
-                    "healt" => "最大生命值（游戏里就这样少拼一个 h）",
+                    "ai" => "行为 AI 类型（决定生物怎么移动、攻击与干活，勿乱改）",
+                    "path_code" => "寻路标记编号（勿乱改）",
+                    "height" => "角色/物体高度（像素）",
+                    "width" => "角色/物体宽度（像素）",
+                    "scale" => "整体动画缩放倍率（1 为原大小）",
+                    "healt" => "最大生命值（游戏里少拼一个 h）",
                     "satiety" => "最大饱食度，越高越抗饿",
-                    "walk_speed" => "移动速度（矮人建议不超过原版 2 倍，过高易卡墙）",
-                    "climbs_speed" => "爬墙速度（建议不超过原版 2 倍）",
-                    "climbs_ladder_speed" => "爬梯子速度（建议不超过原版 2 倍）",
+                    "walk_speed" => "移动速度（矮人建议 ≤ 原版 2 倍，过高易卡墙）",
+                    "climbs_speed" => "爬墙速度（建议 ≤ 原版 2 倍）",
+                    "climbs_ladder_speed" => "爬梯子速度（建议 ≤ 原版 2 倍）",
                     "capacity" => "背包与单次搬运上限",
-                    "attack" => "基础攻击力",
+                    "attack" => "空手/基础攻击力",
                     "fall_height" => "无伤摔落高度（格），调大摔不死",
                     "base_armor" => "基础护甲系数",
                     "radius" => "视野/索敌/作用半径（格）",
                     "shot_time" => "攻击间隔时间，改小打得更快",
+                    "rest_healt" => "低于该生命比例时回去休息回血",
+                    "attack_healt" => "高于该生命比例才主动迎敌",
+                    "fatal_attack_healt" => "敌人跑得更快时死战的生命比例",
+                    "escape_alone_healt" => "单挑时逃跑的生命比例",
+                    "escape_most_healt" => "群战时逃跑的生命比例",
                     "water_die_time" => "水下憋气溺亡时长（秒）",
                     "call_help_radius" => "受袭呼救同伴半径（格）",
+                    "retreat" => "使用投掷/远程武器时后撤距离",
+                    "magic_stuff_end_bone" => "法杖末端特效骨骼挂点（慎改）",
                     "tech_cost" => "科技树钻石解锁系数，改小更便宜",
                     _ => "此参数的当前数值，直接修改后点「保存并校验」生效",
                 },
@@ -375,12 +388,64 @@ fn to_camel(s: &str) -> String {
         .collect()
 }
 
+fn creature_fallback_cn(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "worker" => "矮人",
+        "worker_female" => "女矮人",
+        "vampire_guard" => "吸血守卫",
+        "dead_lord" => "死亡领主",
+        "scorpion" => "蝎子",
+        "larva" => "幼虫",
+        "frostling" => "冰霜人",
+        "frostling_knight" => "冰霜人长老",
+        "black_fluffy" => "洞穴毒雾",
+        "beholder" => "眼魔",
+        "beholder_terrible" => "可怕的巨眼怪",
+        "zombie" => "僵尸",
+        "zombie_fire" => "火焰僵尸",
+        "zombie_boss" => "僵尸头目",
+        "zombie_boss_santa" => "圣诞僵尸王",
+        "yeti" => "雪人",
+        "yeti_boss" => "大雪人",
+        "mummy" => "木乃伊",
+        "mummy_reptilian" => "爬行木乃伊",
+        "mummy_boss" => "木乃伊之王",
+        "mummy_boss_reptilian" => "蜥蜴木乃伊王",
+        "ghost" => "鬼魂",
+        "walk_pumpkin" => "行走南瓜怪",
+        "banshee" => "哀嚎女妖",
+        "madness_rider" => "疯狂骑士",
+        "slug" => "蛞蝓",
+        "toad" => "牛蛙",
+        "slug2" => "小毛虫",
+        "skeleton" => "骷髅兵",
+        "skeleton_archer" => "骷髅射手",
+        "skeleton_shielder" => "带盾骷髅兵",
+        "skeleton_king" => "骷髅王",
+        "imp" => "小鬼",
+        "gargoyle" => "石像鬼",
+        "rat" => "老鼠",
+        "sheep" => "绵羊",
+        "boar" => "野猪",
+        "deer" => "鹿",
+        "snail" => "蜗牛",
+        "spider" => "蜘蛛",
+        "goblin" => "哥布林",
+        "dragon" => "巨龙",
+        _ => return None,
+    })
+}
+
 pub fn lookup_entry_cn(
     name_attr: &str,
     title_attr: &str,
     dicts: &LocaleDicts,
     catalog_map: &HashMap<String, String>,
 ) -> (String, String) {
+    // 0. Common creature names fallback (creatures.xml worker -> 矮人 etc.)
+    if let Some(cn) = creature_fallback_cn(name_attr) {
+        return (cn.to_string(), "生物中文名表".to_string());
+    }
     // 1. Exact via title="%Key" or name via LocaleDicts
     if !title_attr.is_empty() || !name_attr.is_empty() {
         let hit = dicts.lookup_name(name_attr, title_attr);
@@ -600,8 +665,10 @@ pub fn parse_xml_doc(
     }
 
     let (comments, comment_count, disabled_comment_count) = find_comments(&raw);
+    let ru_zh = load_ru_zh_dict();
     let attr_re = Regex::new(r#"([A-Za-z_][\w:-]*)\s*=\s*"([^"]*)""#).unwrap();
-    let tag_re = Regex::new(r#"<(/?)([A-Za-z_][\w:-]*)(\s[^>]*)?(/?)>"#).unwrap();
+    // Lazy match so trailing `/` of self-closing tags isn't swallowed into attrs!
+    let tag_re = Regex::new(r#"<(/?)([A-Za-z_][\w:-]*)(\s[^>]*?)?\s*(/?)>"#).unwrap();
 
     let mut entries: Vec<XmlEntry> = Vec::new();
     let mut depth = 0i32;
@@ -617,7 +684,10 @@ pub fn parse_xml_doc(
         let is_close = !cap[1].is_empty();
         let tname = &cap[2];
         let attrs_str = cap.get(3).map(|m| (m.start(), m.as_str()));
-        let self_close = !cap[4].is_empty();
+        let self_close = !cap[4].is_empty()
+            || attrs_str
+                .map(|(_, s)| s.trim_end().ends_with('/'))
+                .unwrap_or(false);
 
         // Skip root XML declaration/processing or DOCTYPE
         if tname.starts_with('?') || tname.starts_with('!') {
@@ -639,13 +709,22 @@ pub fn parse_xml_doc(
 
         depth += 1;
         if depth == 2 {
+            // Translate Russian comments into Chinese if possible, avoid showing raw cryptic header notes
+            let raw_cmt = prev_real_comment(st, &raw, &comments);
+            let translated_cmt = if let Some(zh) = ru_zh.get(raw_cmt.trim()) {
+                zh.clone()
+            } else if raw_cmt.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
+                String::new()
+            } else {
+                raw_cmt
+            };
             // Start of an entry
             let mut ent = XmlEntry {
                 tag: tname.to_string(),
                 name_attr: String::new(),
                 cn_name: String::new(),
                 cn_source: String::new(),
-                comment_above: prev_real_comment(st, &raw, &comments),
+                comment_above: translated_cmt,
                 attrs: Vec::new(),
             };
             let mut title_attr = String::new();
