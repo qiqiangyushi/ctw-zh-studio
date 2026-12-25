@@ -13,7 +13,7 @@ use ctw_core::extras::{
     save_lua_script, save_tech_params,
 };
 use ctw_core::xml_browser::{
-    is_tech_or_media_attr, list_xml_backups, replace_attr_in_place, restore_xml_from_backup,
+    is_tech_or_media_param, list_xml_backups, replace_attr_in_place, restore_xml_from_backup,
     save_xml_with_backup_verify, tag_cn, translate_drops_cn, translate_properties_cn,
 };
 use crate::ui::CtwApp;
@@ -1758,11 +1758,30 @@ impl CtwApp {
                             .attrs
                             .iter()
                             .enumerate()
-                            .filter(|(_, a)| {
-                                (!self.xml_only_common
-                                    || !is_tech_or_media_attr(&a.node_tag, &a.attr_name))
+                            .filter(|(idx, a)| {
+                                // Hide duplicate `param · name` key rows when the paired `value` row already displays the key + Chinese label
+                                let is_paired_name = self.xml_show_cn_labels
+                                    && a.attr_name == "name"
+                                    && ent
+                                        .attrs
+                                        .get(*idx + 1)
+                                        .map(|next| {
+                                            next.node_tag == a.node_tag
+                                                && next.attr_name == "value"
+                                                && !next.param_key.is_empty()
+                                                && next.param_key == a.value
+                                        })
+                                        .unwrap_or(false);
+                                !is_paired_name
+                                    && (!self.xml_only_common
+                                        || !is_tech_or_media_param(
+                                            &a.node_tag,
+                                            &a.attr_name,
+                                            &a.param_key,
+                                        ))
                                     && (aq.is_empty()
                                         || a.attr_name.to_lowercase().contains(&aq)
+                                        || a.param_key.to_lowercase().contains(&aq)
                                         || a.node_tag.to_lowercase().contains(&aq)
                                         || a.cn_label.to_lowercase().contains(&aq)
                                         || a.value.to_lowercase().contains(&aq)
@@ -1841,7 +1860,13 @@ impl CtwApp {
                                         egui::Color32::TRANSPARENT
                                     };
                                     let key_txt = if self.xml_show_cn_labels {
-                                        if a.node_tag != ent.tag {
+                                        if !a.param_key.is_empty() {
+                                            if a.cn_label != "参数值" {
+                                                format!("{}（{}）", a.cn_label, a.param_key)
+                                            } else {
+                                                a.param_key.clone()
+                                            }
+                                        } else if a.node_tag != ent.tag {
                                             if a.attr_name == "value" {
                                                 format!("{}（{}）", a.node_tag, a.cn_label)
                                             } else {
@@ -1850,10 +1875,17 @@ impl CtwApp {
                                         } else {
                                             format!("{}（{}）", a.attr_name, a.cn_label)
                                         }
+                                    } else if !a.param_key.is_empty() {
+                                        a.param_key.clone()
                                     } else if a.node_tag != ent.tag {
                                         format!("{} · {}", a.node_tag, a.attr_name)
                                     } else {
                                         a.attr_name.clone()
+                                    };
+                                    let row_h = if !a.param_key.is_empty() && self.xml_show_cn_labels {
+                                        30.0
+                                    } else {
+                                        22.0
                                     };
 
                                     egui::Frame::none()
@@ -1865,19 +1897,49 @@ impl CtwApp {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
                                                 let kresp = ui
                                                     .allocate_ui_with_layout(
-                                                        egui::vec2(p_col_w - 4.0, 22.0),
+                                                        egui::vec2(p_col_w - 4.0, row_h),
                                                         egui::Layout::left_to_right(egui::Align::Center),
                                                         |ui| {
                                                             ui.set_min_width(p_col_w - 4.0);
                                                             ui.set_max_width(p_col_w - 4.0);
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&key_txt)
-                                                                        .size(11.0)
-                                                                        .color(if sel { self.pal.amber_text } else { self.pal.ink }),
+                                                            if !a.param_key.is_empty() && self.xml_show_cn_labels {
+                                                                ui.vertical(|ui| {
+                                                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                                                    let title_lbl = if a.cn_label != "参数值" {
+                                                                        a.cn_label.as_str()
+                                                                    } else {
+                                                                        a.param_key.as_str()
+                                                                    };
+                                                                    let r1 = ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(title_lbl)
+                                                                                .size(11.5)
+                                                                                .strong()
+                                                                                .color(if sel { self.pal.amber_text } else { self.pal.ink }),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    let r2 = ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(&a.param_key)
+                                                                                .size(9.5)
+                                                                                .color(self.pal.muted),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                    r1.union(r2)
+                                                                })
+                                                                .inner
+                                                            } else {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&key_txt)
+                                                                            .size(11.0)
+                                                                            .color(if sel { self.pal.amber_text } else { self.pal.ink }),
+                                                                    )
+                                                                    .truncate(),
                                                                 )
-                                                                .truncate(),
-                                                            )
+                                                            }
                                                         },
                                                     )
                                                     .inner
@@ -1901,7 +1963,7 @@ impl CtwApp {
 
                                                 let dresp = ui
                                                     .allocate_ui_with_layout(
-                                                        egui::vec2(d_col_w - 6.0, 22.0),
+                                                        egui::vec2(d_col_w - 6.0, row_h),
                                                         egui::Layout::left_to_right(egui::Align::Center),
                                                         |ui| {
                                                             ui.set_min_width(d_col_w - 6.0);
@@ -1912,7 +1974,7 @@ impl CtwApp {
                                                                         .size(10.5)
                                                                         .color(self.pal.muted),
                                                                 )
-                                                                .truncate(),
+                                                                .wrap(),
                                                             )
                                                         },
                                                     )

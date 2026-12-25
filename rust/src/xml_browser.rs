@@ -65,6 +65,7 @@ pub fn translate_single_prop(token: &str) -> (String, String) {
             "dead_radius_x" => format!("横向 {val} 格禁长植物"),
             "dead_radius_y" => format!("纵向 {val} 格禁长植物"),
             "nodig_under" => format!("下方 {val} 格禁止挖掘"),
+            "buildonp" => format!("必须建造在 {val} 上"),
             "creature" => format!("作用生物范围：{val}"),
             "exclude_by_name" => format!("排除对象：{val}"),
             "color" => format!("颜色 RGB：{val}"),
@@ -121,6 +122,8 @@ pub fn translate_single_prop(token: &str) -> (String, String) {
         "wall" => "可作为房屋墙体使用",
         "shine" => "发光/高亮效果",
         "removable" => "可手动拆除回收",
+        "dig_machine" => "挖掘机实体标记",
+        "can_fall" => "受重力影响可下落",
         "destructable" => "可被破坏",
         "stayin" => "原地常驻不随重力掉落",
         "portal_block" => "主传送门部件标记",
@@ -259,6 +262,33 @@ pub fn translate_drops_cn(raw: &str, catalog: &[ItemEntry]) -> Vec<(String, Stri
 }
 
 pub fn is_tech_or_media_attr(node_tag: &str, attr_name: &str) -> bool {
+    is_tech_or_media_param(node_tag, attr_name, "")
+}
+
+pub fn is_tech_or_media_param(node_tag: &str, attr_name: &str, param_key: &str) -> bool {
+    if !param_key.is_empty() {
+        let pk = param_key.to_ascii_lowercase();
+        if pk.starts_with("sound_")
+            || pk.ends_with("_bone")
+            || pk.ends_with("_bones")
+            || pk.ends_with("_effect")
+            || pk.ends_with("_skin")
+            || pk.ends_with("_event")
+            || pk.starts_with("effect_")
+            || pk.starts_with("ani_")
+            || matches!(
+                pk.as_str(),
+                "draw_offset"
+                    | "panel"
+                    | "core_slot"
+                    | "rail_res"
+                    | "bridge_res"
+                    | "wheel_radius_coeff"
+            )
+        {
+            return true;
+        }
+    }
     if matches!(
         node_tag,
         "ani"
@@ -387,6 +417,35 @@ pub fn attr_cn_and_desc_with_name(tag: &str, attr: &str, name_hint: &str) -> (&'
                 "MaxInSeqDigCount" => ("连挖上限", "连续挖掘最大格数"),
                 "LiftCapacity" => ("电梯载重", "电梯最大载重/人数"),
                 "TechTreeV2BaseProcent" => ("科技门槛", "科技树完成门槛比例（默认 0.7，改小解锁更快）"),
+                // Boring machine (dig_machine / dig_machine_crystal)
+                "dig_ratio" => ("挖掘间隔", "挖一格耗时系数（越小越快！例：0.01 极速 / 0.2 原版）"),
+                "start_velocity" => ("起步速度", "挖掘机启动加速速度（越大起步越快，例：60）"),
+                "move_velocity" => ("移动速度", "挖掘机前进速度（越大跑得越快，例：40）"),
+                "wheel_radius_coeff" => ("轮速系数", "轮子转动动画比例（纯视觉，一般留原值）"),
+                "rail_capacity" => ("铁轨容量", "挖掘机最多携带几根铁轨（建议改 999，勿填 -1）"),
+                "rail_res" => ("铁轨物品", "自动铺轨消耗的物品 ID（默认 rail）"),
+                "bridge_capacity" => ("桥梁容量", "挖掘机最多携带几块桥梁（建议改 999，勿填 -1）"),
+                "bridge_res" => ("桥梁物品", "自动铺桥消耗的物品 ID（默认 stone_bridge）"),
+                "mana" => ("耗蓝/法力", "每次消耗的法力值（填 0 不耗蓝，勿填 -1）"),
+                "mana_interval" => ("扣蓝间隔", "每隔多少秒扣一次蓝（填 9999 基本不扣）"),
+                // Portal / devices / dungeon rooms / spells
+                "decrease_time" => ("穿过扣秒", "矮人每穿过 1 次传送门扣除秒数（填 0 不扣时）"),
+                "efficiency" => ("设备效率", "工作台/锻炉/厨房制作速度倍率（越大越快，例：10）"),
+                "product" => ("产出物品", "建筑定期产出的物品 ID（如 wine 葡萄酒）"),
+                "drop" => ("掉落物品", "破坏/开启后掉落的物品 ID 列表"),
+                "crash_drop" => ("损毁掉落", "打碎后的掉落清单（格式：物品ID-最小|最大）"),
+                "baseChance" | "chance" => ("基础概率", "触发或掉落的概率百分比（%）"),
+                "low_monsters" => ("低级刷怪", "较低难度时刷出的怪物 ID 列表"),
+                "high_monsters" => ("高级刷怪", "较高难度时刷出的怪物 ID 列表"),
+                "smoke_bone" | "light_bone" | "wheel_bones" => ("骨骼挂点", "模型动画挂点名（勿改）"),
+                "dig_effect" | "smoke_effect" | "effect_done" | "effect_cast" => ("粒子特效", "视觉特效文件名（勿改）"),
+                "auger_skin" | "wheel_skin" => ("外观贴图", "钻头/轮子皮肤名（勿改）"),
+                "light_on_event" | "light_off_event" | "charge_event" | "attack_event" => ("动画事件", "骨骼内部事件触发名（勿改）"),
+                "sound_boring" | "sound_move" | "sound_off" | "sound_cast" | "sound_done" => ("音效代号", "播放的音频文件名（勿改）"),
+                "draw_offset" => ("绘制偏移", "画面微调像素坐标（勿改）"),
+                "panel" => ("面板名", "游戏内绑定 UI 面板代号（勿改）"),
+                "core_slot" => ("炮弹挂槽", "炮塔弹药骨骼插槽名（勿改）"),
+                "ani_done" => ("结束动作", "完成时播放的动画动作名（勿改）"),
                 _ => match tag {
                     "ai" => ("AI代号", "行为程序名（决定怎么移动/打架/干活，勿乱改）"),
                     "path_code" => ("寻路码", "内部寻路编号（勿乱改）"),
@@ -624,6 +683,7 @@ pub struct XmlAttrSpan {
     pub group: String,     // e.g. "(本体)" or "params（基础参数）"
     pub node_tag: String,  // e.g. "creature" or "healt"
     pub attr_name: String, // e.g. "value" or "properties"
+    pub param_key: String, // e.g. "dig_ratio" for <param name="dig_ratio" value="0.01"/>
     pub value: String,
     pub val_start: usize,  // byte offset inside raw string
     pub val_end: usize,
@@ -864,6 +924,7 @@ pub fn parse_xml_doc(
                         group: "(本体)".to_string(),
                         node_tag: tname.to_string(),
                         attr_name: aname.to_string(),
+                        param_key: String::new(),
                         value: aval.to_string(),
                         val_start: base_off + aval_m.start(),
                         val_end: base_off + aval_m.end(),
@@ -889,19 +950,32 @@ pub fn parse_xml_doc(
                     cur_group = format!("{}（{}）", tname, tag_cn(tname));
                 }
                 if let Some((base_off, astr)) = attrs_str {
+                    let mut row_name = String::new();
+                    for ac in attr_re.captures_iter(astr) {
+                        if &ac[1] == "name" {
+                            row_name = ac[2].to_string();
+                            break;
+                        }
+                    }
                     for ac in attr_re.captures_iter(astr) {
                         let aname = &ac[1];
                         let aval_m = ac.get(2).unwrap();
-                        let (cl, ds) = attr_cn_and_desc(tname, aname);
+                        let (cl, ds) = attr_cn_and_desc_with_name(tname, aname, &row_name);
                         let g = if depth == 3 && self_close {
                             "(参数)".to_string()
                         } else {
                             cur_group.clone()
                         };
+                        let pkey = if !row_name.is_empty() && aname == "value" {
+                            row_name.clone()
+                        } else {
+                            String::new()
+                        };
                         ent.attrs.push(XmlAttrSpan {
                             group: g,
                             node_tag: tname.to_string(),
                             attr_name: aname.to_string(),
+                            param_key: pkey,
                             value: aval_m.as_str().to_string(),
                             val_start: base_off + aval_m.start(),
                             val_end: base_off + aval_m.end(),
