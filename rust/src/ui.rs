@@ -765,6 +765,156 @@ impl CtwApp {
         if female_p.is_file() {
             self.xml_entry_icons.insert("worker_female".to_string(), female_p);
         }
+        // 4. Scan extra gfx icon/object folders for English-ID entries (map_obj, magic, DLC item_icons, etc.)
+        fn index_png_dir(dir: &std::path::Path, map: &mut HashMap<String, PathBuf>, depth: usize) {
+            if depth > 4 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    index_png_dir(&p, map, depth + 1);
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("png"))
+                    .unwrap_or(false)
+                {
+                    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let low = stem.to_lowercase();
+                    if low.ends_with("_large")
+                        || low.ends_with("_small")
+                        || low.ends_with("_texture")
+                        || low.ends_with("_atlas")
+                        || low.ends_with("_mask")
+                        || low.contains("shadow")
+                    {
+                        continue;
+                    }
+                    map.entry(low).or_insert(p);
+                }
+            }
+        }
+        for rel in [
+            "gfx/ui/icons/magic",
+            "gfx/ui/icons",
+            "gfx/level_tiles/map_obj",
+            "gfx/level_tiles/craft_constructions",
+            "gfx/level_tiles/tile",
+        ] {
+            let dir = d.join(rel);
+            if dir.is_dir() {
+                index_png_dir(&dir, &mut self.xml_entry_icons, 0);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(d.join("gfx")) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    let sub = p.join("item_icons");
+                    if sub.is_dir() {
+                        index_png_dir(&sub, &mut self.xml_entry_icons, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_xml_entry_icon(
+        &self,
+        ent_id: &str,
+        attrs: &[ctw_core::xml_browser::XmlAttrSpan],
+    ) -> Option<PathBuf> {
+        let low_id = ent_id.to_lowercase();
+        if let Some(p) = self.xml_entry_icons.get(&low_id) {
+            return Some(p.clone());
+        }
+        let game_dir = self.game_dir.as_ref()?;
+        // 1. Check explicit <image file="..."> or root file="..." / icon="..."
+        let mut spine_val: Option<&str> = None;
+        let mut effect_val: Option<&str> = None;
+        let mut props_val: Option<&str> = None;
+        for a in attrs {
+            if a.attr_name == "file" || a.attr_name == "icon" {
+                let raw = a.value.trim();
+                if !raw.is_empty() {
+                    let norm = raw.replace('\\', "/");
+                    let cand1 = game_dir.join(&norm);
+                    if cand1.is_file() {
+                        return Some(cand1);
+                    }
+                    let cand2 = game_dir.join(format!("{norm}.png"));
+                    if cand2.is_file() {
+                        return Some(cand2);
+                    }
+                    if let Some(stem) = std::path::Path::new(&norm).file_stem().and_then(|s| s.to_str()) {
+                        if let Some(p) = self.xml_entry_icons.get(&stem.to_lowercase()) {
+                            return Some(p.clone());
+                        }
+                    }
+                }
+            } else if a.attr_name == "spine" && spine_val.is_none() && !a.value.trim().is_empty() {
+                spine_val = Some(a.value.trim());
+            } else if a.attr_name == "effect" && effect_val.is_none() && !a.value.trim().is_empty() {
+                effect_val = Some(a.value.trim());
+            } else if a.attr_name == "properties" && props_val.is_none() && !a.value.trim().is_empty() {
+                props_val = Some(a.value.trim());
+            }
+        }
+        // 2. Check spine name in indexed icons
+        if let Some(sp) = spine_val {
+            if let Some(p) = self.xml_entry_icons.get(&sp.to_lowercase()) {
+                return Some(p.clone());
+            }
+        }
+        // 3. Semantic keyword fallback for English-ID projectiles / spells / helpers
+        let hay = format!(
+            "{} {} {}",
+            low_id,
+            effect_val.unwrap_or("").to_lowercase(),
+            props_val.unwrap_or("").to_lowercase()
+        );
+        if hay.contains("catapult") {
+            if let Some(p) = self.xml_entry_icons.get("catapult_tower") {
+                return Some(p.clone());
+            }
+        }
+        let magic_key = if hay.contains("fire") || hay.contains("strike") || hay.contains("explode") || hay.contains("meteor") {
+            Some("fireball")
+        } else if hay.contains("portal") {
+            Some("portal")
+        } else if hay.contains("paralys") || hay.contains("freeze") || hay.contains("frost") {
+            Some("paralysis")
+        } else if hay.contains("dynamit") || hay.contains("tnt") {
+            Some("dynamite")
+        } else if hay.contains("rain") || hay.contains("storm") {
+            Some("rain")
+        } else if hay.contains("forest") {
+            Some("forest")
+        } else if hay.contains("evapor") {
+            Some("evaporate")
+        } else if hay.contains("light") || hay.contains("lamp") || hay.contains("torch") {
+            Some("light")
+        } else if hay.contains("compas") {
+            Some("compas")
+        } else if hay.contains("imp") {
+            Some("imp")
+        } else if hay.contains("dwarf") || hay.contains("worker") {
+            Some("dwarf")
+        } else {
+            None
+        };
+        if let Some(mk) = magic_key {
+            if let Some(p) = self.xml_entry_icons.get(mk) {
+                return Some(p.clone());
+            }
+        }
+        None
     }
 
     pub(crate) fn load_selected_xml_doc(&mut self) {

@@ -1548,7 +1548,7 @@ impl CtwApp {
                         });
                         ui.add_space(4.0);
                         let q = self.xml_entry_search.trim().to_lowercase();
-                        let entries_snap: Vec<(usize, String, String, String)> = self
+                        let entries_snap: Vec<(usize, String, String, String, Option<std::path::PathBuf>)> = self
                             .xml_doc
                             .as_ref()
                             .map(|d| {
@@ -1561,7 +1561,11 @@ impl CtwApp {
                                             || e.cn_name.to_lowercase().contains(&q)
                                             || e.tag.to_lowercase().contains(&q)
                                     })
-                                    .map(|(i, e)| (i, e.tag.clone(), e.name_attr.clone(), e.cn_name.clone()))
+                                    .map(|(i, e)| {
+                                        let id = if e.name_attr.is_empty() { e.tag.as_str() } else { e.name_attr.as_str() };
+                                        let icon = self.resolve_xml_entry_icon(id, &e.attrs);
+                                        (i, e.tag.clone(), e.name_attr.clone(), e.cn_name.clone(), icon)
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -1575,7 +1579,7 @@ impl CtwApp {
                                 if entries_snap.is_empty() {
                                     ui.label(egui::RichText::new("未解析到条目，可切「高级组件」。").size(11.0).color(self.pal.muted));
                                 }
-                                for (i, tg, nm, cn) in &entries_snap {
+                                for (i, tg, nm, cn, icon_path_opt) in &entries_snap {
                                     let active = self.xml_selected_entry == *i;
                                     let fill = if active { self.pal.amber_soft } else { egui::Color32::TRANSPARENT };
                                     let fg = if active { self.pal.amber_text } else { self.pal.ink };
@@ -1592,13 +1596,10 @@ impl CtwApp {
                                     } else {
                                         tg.clone()
                                     };
-                                    let icon_path_opt = self
-                                        .xml_entry_icons
-                                        .get(&id_show.to_lowercase())
-                                        .cloned();
                                     let tex_opt = icon_path_opt
                                         .as_deref()
                                         .and_then(|p| self.get_path_icon(ctx, p));
+                                    let badge_ch: String = tag_cn(tg).chars().next().unwrap_or('项').to_string();
                                     let resp = egui::Frame::none()
                                         .fill(fill)
                                         .rounding(egui::Rounding::same(6.0))
@@ -1607,15 +1608,28 @@ impl CtwApp {
                                             ui.set_width(ui.available_width());
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 7.0;
-                                                if let Some(tid) = tex_opt {
-                                                    egui::Frame::none()
-                                                        .fill(self.pal.slot_bg)
-                                                        .rounding(egui::Rounding::same(6.0))
-                                                        .inner_margin(egui::Margin::same(2.0))
-                                                        .show(ui, |ui| {
+                                                egui::Frame::none()
+                                                    .fill(self.pal.slot_bg)
+                                                    .rounding(egui::Rounding::same(6.0))
+                                                    .inner_margin(egui::Margin::same(2.0))
+                                                    .show(ui, |ui| {
+                                                        if let Some(tid) = tex_opt {
                                                             ui.add(egui::Image::new((tid, egui::vec2(28.0, 28.0))));
-                                                        });
-                                                }
+                                                        } else {
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(28.0, 28.0),
+                                                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(&badge_ch)
+                                                                            .size(12.5)
+                                                                            .strong()
+                                                                            .color(self.pal.muted),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    });
                                                 ui.vertical(|ui| {
                                                     ui.spacing_mut().item_spacing.y = 1.0;
                                                     ui.add(
@@ -1676,21 +1690,33 @@ impl CtwApp {
                             format!("{id_disp}  ({})", tag_cn(&ent.tag))
                         };
                         let hdr_icon = self
-                            .xml_entry_icons
-                            .get(&id_disp.to_lowercase())
-                            .cloned()
+                            .resolve_xml_entry_icon(id_disp, &ent.attrs)
                             .and_then(|p| self.get_path_icon(ctx, &p));
+                        let hdr_badge: String = tag_cn(&ent.tag).chars().next().unwrap_or('项').to_string();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if let Some(tid) = hdr_icon {
-                                egui::Frame::none()
-                                    .fill(self.pal.slot_bg)
-                                    .rounding(egui::Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::same(3.0))
-                                    .show(ui, |ui| {
+                            egui::Frame::none()
+                                .fill(self.pal.slot_bg)
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::same(3.0))
+                                .show(ui, |ui| {
+                                    if let Some(tid) = hdr_icon {
                                         ui.add(egui::Image::new((tid, egui::vec2(38.0, 38.0))));
-                                    });
-                            }
+                                    } else {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(38.0, 38.0),
+                                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&hdr_badge)
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(self.pal.muted),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(egui::RichText::new(title).strong().size(14.0));
@@ -1958,26 +1984,42 @@ impl CtwApp {
                             if !pairs.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(egui::RichText::new("properties 逐项中文解释：").strong().size(11.0));
+                                let cell_w = ((content_w - 22.0) * 0.5).max(160.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("xml_props_cn_scroll")
-                                    .max_height(64.0)
+                                    .max_height(72.0)
                                     .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
-                                            for (tok, dsc) in pairs {
-                                                egui::Frame::none()
-                                                    .fill(self.pal.pill_bg)
-                                                    .rounding(egui::Rounding::same(5.0))
-                                                    .inner_margin(egui::Margin::symmetric(5.0, 2.0))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(format!("{tok}：{dsc}"))
-                                                                .size(10.5)
-                                                                .color(self.pal.pill_fg),
-                                                        );
-                                                    });
-                                            }
-                                        });
+                                        egui::Grid::new("xml_props_cn_grid")
+                                            .num_columns(2)
+                                            .spacing([6.0, 3.0])
+                                            .show(ui, |ui| {
+                                                for (idx, (tok, dsc)) in pairs.iter().enumerate() {
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(cell_w, 0.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            egui::Frame::none()
+                                                                .fill(self.pal.pill_bg)
+                                                                .rounding(egui::Rounding::same(5.0))
+                                                                .inner_margin(egui::Margin::symmetric(6.0, 2.5))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_max_width(cell_w - 12.0);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(format!("{tok}：{dsc}"))
+                                                                                .size(10.5)
+                                                                                .color(self.pal.pill_fg),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                });
+                                                        },
+                                                    );
+                                                    if idx % 2 == 1 {
+                                                        ui.end_row();
+                                                    }
+                                                }
+                                            });
                                     });
                             }
                         }
