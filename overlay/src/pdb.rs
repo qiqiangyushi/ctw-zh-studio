@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -17,39 +17,87 @@ pub struct PdbScanReport {
     pub main_pdb_exists: bool,
     pub engine_pdb_exists: bool,
     pub total_matched: usize,
+    pub core_matched: usize,
     pub sample_symbols: Vec<String>,
+    pub core_symbols: Vec<String>,
     pub status: String,
 }
 
 static SCAN_ACC: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static CORE_ACC: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SCAN_COUNT: Mutex<usize> = Mutex::new(0);
+static CORE_COUNT: Mutex<usize> = Mutex::new(0);
 
-const KEYWORDS: &[&str] = &[
-    "Creature",
-    "Worker",
-    "Dwarf",
-    "Hero",
-    "Healt",
-    "Health",
-    "Satiety",
-    "WalkSpeed",
-    "Inventory",
-    "Mana",
-    "Portal",
+const NOISE_SUBSTRS: &[&str] = &[
+    "$initializer$",
+    "net_param_",
+    "isfactorytag_",
+    "isregistered_",
+    "library_healt",
+    "`dynamic atexit",
+    "`dynamic initializer",
+    "string '",
+    "rtti ",
+    "type descriptor",
+    "base class ",
+    "class hierarchy",
+    "complete object locator",
 ];
 
-fn is_interesting_symbol(name: &str) -> bool {
-    // Keep only compact C++/engine method symbols matching our target keywords
-    if name.len() < 4 || name.len() > 140 {
+const CORE_KEYWORDS: &[&str] = &[
+    "world::",
+    "creature::",
+    "worker::",
+    "dwarf",
+    "herostatue",
+    "heromonkey",
+    "herofrog",
+    "inventory::",
+    "game::",
+    "g_world",
+    "s_world",
+    "healt",
+    "satiety",
+    "walk_speed",
+    "walkspeed",
+    "setmana",
+    "getmana",
+    "mana_restore",
+    "portal",
+];
+
+const BROAD_KEYWORDS: &[&str] = &[
+    "creature",
+    "worker",
+    "dwarf",
+    "hero",
+    "healt",
+    "health",
+    "satiety",
+    "walkspeed",
+    "walk_speed",
+    "inventory",
+    "mana",
+    "portal",
+    "world",
+];
+
+fn is_noise(low: &str) -> bool {
+    NOISE_SUBSTRS.iter().any(|n| low.contains(n))
+}
+
+fn is_core_symbol(low: &str) -> bool {
+    if is_noise(low) {
         return false;
     }
-    let low = name.to_ascii_lowercase();
-    for kw in KEYWORDS {
-        if low.contains(&kw.to_ascii_lowercase()) {
-            return true;
-        }
+    CORE_KEYWORDS.iter().any(|kw| low.contains(kw))
+}
+
+fn is_broad_symbol(name: &str, low: &str) -> bool {
+    if name.len() < 4 || name.len() > 160 || is_noise(low) {
+        return false;
     }
-    false
+    BROAD_KEYWORDS.iter().any(|kw| low.contains(kw))
 }
 
 unsafe extern "system" fn enum_cb(
@@ -68,12 +116,24 @@ unsafe extern "system" fn enum_cb(
     let name_ptr = info.Name.as_ptr() as *const u8;
     let bytes = std::slice::from_raw_parts(name_ptr, name_len);
     let name = String::from_utf8_lossy(bytes);
-    if is_interesting_symbol(&name) {
+    let low = name.to_ascii_lowercase();
+
+    if is_broad_symbol(&name, &low) {
         if let Ok(mut cnt) = SCAN_COUNT.lock() {
             *cnt += 1;
         }
         if let Ok(mut list) = SCAN_ACC.lock() {
-            if list.len() < 80 {
+            if list.len() < 1500 {
+                list.push(format!("0x{:08X}  {}", info.Address, name));
+            }
+        }
+    }
+    if is_core_symbol(&low) {
+        if let Ok(mut cnt) = CORE_COUNT.lock() {
+            *cnt += 1;
+        }
+        if let Ok(mut list) = CORE_ACC.lock() {
+            if list.len() < 800 {
                 list.push(format!("0x{:08X}  {}", info.Address, name));
             }
         }
@@ -92,12 +152,39 @@ pub fn check_pdb_files() -> (bool, bool) {
     )
 }
 
+pub fn write_m2_targets_file(report: &PdbScanReport) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or_else(|| "无法获取游戏目录".to_string())?;
+    let out_p = dir.join("ctw_zh_overlay_m2_targets.txt");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&out_p)
+        .map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        f,
+        "# CTW-ZH Overlay M2 Core Targets (core={}, total={})",
+        report.core_matched, report.total_matched
+    );
+    for line in &report.core_symbols {
+        let _ = writeln!(f, "{line}");
+    }
+    Ok(out_p)
+}
+
 pub fn scan_game_symbols() -> PdbScanReport {
     let (main_pdb_exists, engine_pdb_exists) = check_pdb_files();
     if let Ok(mut list) = SCAN_ACC.lock() {
         list.clear();
     }
+    if let Ok(mut list) = CORE_ACC.lock() {
+        list.clear();
+    }
     if let Ok(mut cnt) = SCAN_COUNT.lock() {
+        *cnt = 0;
+    }
+    if let Ok(mut cnt) = CORE_COUNT.lock() {
         *cnt = 0;
     }
 
@@ -106,9 +193,8 @@ pub fn scan_game_symbols() -> PdbScanReport {
             scanned: true,
             main_pdb_exists,
             engine_pdb_exists,
-            total_matched: 0,
-            sample_symbols: Vec::new(),
             status: "未检测到 PDB 文件（请确认游戏根目录含 CraftWorld_steam.pdb）".to_string(),
+            ..Default::default()
         };
     }
 
@@ -134,9 +220,12 @@ pub fn scan_game_symbols() -> PdbScanReport {
     };
 
     let total_matched = SCAN_COUNT.lock().map(|g| *g).unwrap_or(0);
-    let sample_symbols = SCAN_ACC.lock().map(|g| g.clone()).unwrap_or_default();
+    let core_matched = CORE_COUNT.lock().map(|g| *g).unwrap_or(0);
+    let mut sample_symbols = SCAN_ACC.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut core_symbols = CORE_ACC.lock().map(|g| g.clone()).unwrap_or_default();
+    sample_symbols.sort();
+    core_symbols.sort();
 
-    // Persist discovered symbols for M2 live memory hooking
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let out_p = dir.join("ctw_zh_overlay_symbols.txt");
@@ -146,12 +235,14 @@ pub fn scan_game_symbols() -> PdbScanReport {
                 .truncate(true)
                 .open(&out_p)
             {
-                let _ = writeln!(f, "# CTW-ZH Overlay PDB Scan (matched={total_matched})");
+                let _ = writeln!(
+                    f,
+                    "# CTW-ZH Overlay PDB Scan (filtered total={total_matched}, core={core_matched})"
+                );
                 for line in &sample_symbols {
                     let _ = writeln!(f, "{line}");
                 }
             }
-            let _ = fs::metadata(&out_p);
         }
     }
 
@@ -160,7 +251,7 @@ pub fn scan_game_symbols() -> PdbScanReport {
     } else if !ok_enum {
         "SymEnumSymbols 调用失败（已检查 PDB 路径）".to_string()
     } else {
-        format!("扫描完成：命中 {total_matched} 条候选符号（已写入 ctw_zh_overlay_symbols.txt）")
+        format!("扫描完成：过滤后 {total_matched} 条符号，其中核心 M2 目标 {core_matched} 条")
     };
 
     PdbScanReport {
@@ -168,7 +259,9 @@ pub fn scan_game_symbols() -> PdbScanReport {
         main_pdb_exists,
         engine_pdb_exists,
         total_matched,
+        core_matched,
         sample_symbols,
+        core_symbols,
         status,
     }
 }
