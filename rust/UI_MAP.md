@@ -15,4 +15,10 @@
 | `@p9` | `Extras` | 组件与 Lua 脚本 | `rust/src/ui_extra.rs::draw_extras_page` | `extras.rs` | `data/Components/**/*.xml`, `scripts/*.lua` |
 | `@p10` | `SaveEditor` | 存档背包直改 | `rust/src/ui.rs::draw_save_editor` | `save_ed.rs` | `saves/slot1/*.sav` |
 | `@p11` | `Dwarves` | 矮人装备面板 | `rust/src/ui.rs::draw_dwarves` | `save_ed.rs` | `saves/slot1/*.sav` |
-| `@p12` | `Settings` | 设置 | `rust/src/ui.rs::draw_settings` | `updater.rs` / `i18n.rs` | `APPDATA/config.json` |
+| `@p12` | `Settings` | 设置 | `rust/src/ui.rs::draw_settings` | `updater.rs` / `i18n.rs` / `bridge.rs` / `mcp_main.rs` | `APPDATA/config.json`, `APPDATA/bridge.json` |
+
+## 通用 MCP 与本地桥接（v2.5.10+）
+
+- **`ctw-mcp.exe`**（`rust/src/mcp_main.rs`，`--no-default-features` 零 GUI 依赖编译）：标准 MCP `stdio`（JSON-RPC 2.0，兼容换行分隔与 `Content-Length` 两种帧），可接入 Antigravity、Claude Desktop / Code、Cursor、Windsurf、Cline、Codex、Gemini CLI 等任意 MCP 客户端。
+- **`bridge.rs`**（内置于 `CTW-ZHRust.exe`）：仅绑定 `127.0.0.1`（默认端口 `17865`，占用则自动切换），启动时生成随机 `token` 写入 `%APPDATA%/CTW-ZHRust/bridge.json`；暴露 `GET /health`、`GET /state`、`POST /rpc`（`state` / `navigate` / `focus_item` / `reload` / `notify`），修改后自动热刷新 GUI。
+- **共享业务库**：`ctw_core`（`rust/src/lib.rs`）统一承载全部读写与备份逻辑，GUI 与 MCP 共用同一套代码。

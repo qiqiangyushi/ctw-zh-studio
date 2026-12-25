@@ -185,13 +185,13 @@ pub const PAGES: &[PageMeta] = &[
         page_key: "Settings",
         title: "设置",
         ui_loc: "rust/src/ui.rs::draw_settings",
-        logic_loc: "rust/src/updater.rs / rust/src/i18n.rs",
-        data_files: "%APPDATA%/CTW-ZHRust/config.json",
-        what: "切换白天/黑夜/跟随系统主题、4 种语言（简中/繁中/英/俄）、自动检查更新与 GitHub 镜像加速。",
-        controls: "检查更新支持 gh-proxy.org 多节点镜像加速；点下载后会静默校验并提示安装。",
+        logic_loc: "rust/src/updater.rs / rust/src/i18n.rs / rust/src/bridge.rs / rust/src/mcp_main.rs",
+        data_files: "%APPDATA%/CTW-ZHRust/config.json, bridge.json",
+        what: "切换白天/黑夜/跟随系统主题、4 种语言、自动检查更新与镜像加速，并提供通用 MCP / 本地 AI 桥接接入配置。",
+        controls: "支持 gh-proxy.org 多节点镜像加速；启用 AI & MCP 桥接后，任意 MCP 客户端（ctw-mcp.exe）或本地 HTTP 脚本均可直接修改游戏并实时联动刷新界面。",
         examples: &[
+            "让任意 AI 直接改装备或存档：在「AI & MCP 通用接入」卡片点「复制 MCP 配置 JSON」，粘贴到 AI 客户端配置中。",
             "下载更新太慢：在镜像列表换「Cloudflare (v4) 推荐」节点。",
-            "给英文/俄文玩家使用：切换语言为 English / Русский，物品名同步切换。",
         ],
     },
 ];

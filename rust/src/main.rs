@@ -1,17 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod annotator;
-mod catalog;
-mod drops;
-mod extras;
-mod help;
-mod i18n;
-mod index;
-mod items_mod;
-mod profile;
-mod save_ed;
-mod scanner;
-mod tweaker;
+mod bridge;
 mod ui;
 mod ui_extra;
 mod updater;
@@ -20,20 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use eframe::egui;
-use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum ThemeMode {
-    Light,
-    Dark,
-    System,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::System
-    }
-}
+pub use ctw_core::{load_config, save_config, AppConfig, ThemeMode};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -133,66 +110,6 @@ pub fn resolve_palette(mode: ThemeMode) -> Palette {
             } else {
                 Palette::light()
             }
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AppConfig {
-    #[serde(default)]
-    pub theme_mode: ThemeMode,
-    #[serde(default)]
-    pub lang: i18n::Lang,
-    #[serde(default = "default_true")]
-    pub auto_check_update: bool,
-    #[serde(default)]
-    pub mirror_idx: usize,
-    #[serde(default)]
-    pub known_game_dirs: Vec<String>,
-    #[serde(default)]
-    pub last_game_dir: Option<String>,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            theme_mode: ThemeMode::System,
-            lang: i18n::Lang::ZhCn,
-            auto_check_update: true,
-            mirror_idx: 1, // Cloudflare v4 recommended mirror
-            known_game_dirs: Vec::new(),
-            last_game_dir: None,
-        }
-    }
-}
-
-fn config_path() -> Option<PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    Some(PathBuf::from(appdata).join("CTW-ZHRust").join("config.json"))
-}
-
-pub fn load_config() -> AppConfig {
-    if let Some(p) = config_path() {
-        if let Ok(txt) = fs::read_to_string(&p) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&txt) {
-                return cfg;
-            }
-        }
-    }
-    AppConfig::default()
-}
-
-pub fn save_config(cfg: &AppConfig) {
-    if let Some(p) = config_path() {
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(cfg) {
-            let _ = fs::write(&p, json);
         }
     }
 }
@@ -346,16 +263,15 @@ pub fn apply_windows_titlebar(frame: &eframe::Frame, is_dark: bool) {
         if let RawWindowHandle::Win32(win32) = handle.as_raw() {
             let hwnd = win32.hwnd.get();
             let dark_val: i32 = if is_dark { 1 } else { 0 };
-            // COLORREF is 0x00BBGGRR
             let caption_color: u32 = if is_dark {
-                0x0025_2020 // matches Palette::dark().sidebar (#202025)
+                0x0025_2020
             } else {
-                0x00F0_F7FF // matches Palette::light().bg (#FFF7F0)
+                0x00F0_F7FF
             };
             let text_color: u32 = if is_dark {
-                0x00F0_F3F5 // matches Palette::dark().ink (#F5F3F0)
+                0x00F0_F3F5
             } else {
-                0x001E_2C3D // matches Palette::light().ink (#3D2C1E)
+                0x001E_2C3D
             };
             unsafe {
                 let hr = DwmSetWindowAttribute(
@@ -405,7 +321,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("CTW-ZHRust · v2.5.9")
+        .with_title("CTW-ZHRust · v2.5.10")
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([960.0, 620.0]);
     if let Some(icon) = load_app_icon() {
@@ -423,7 +339,12 @@ fn main() -> eframe::Result<()> {
             let cfg = load_config();
             setup_system_cjk_font(&cc.egui_ctx);
             apply_palette(&cc.egui_ctx, resolve_palette(cfg.theme_mode));
-            Ok(Box::new(ui::CtwApp::new(cfg)))
+            let bridge_opt = if cfg.enable_mcp_bridge {
+                bridge::start_bridge(cfg.bridge_port, cc.egui_ctx.clone()).ok()
+            } else {
+                None
+            };
+            Ok(Box::new(ui::CtwApp::new(cfg, bridge_opt)))
         }),
     )
 }

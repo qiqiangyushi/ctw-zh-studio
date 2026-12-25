@@ -275,6 +275,7 @@ pub fn load_item_catalog(game_dir: &Path, dicts: &LocaleDicts) -> Vec<ItemEntry>
     items
 }
 
+#[cfg(feature = "gui")]
 pub fn load_texture_from_png(
     ctx: &egui::Context,
     path: &Path,

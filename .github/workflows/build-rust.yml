@@ -24,21 +24,28 @@ jobs:
         with:
           workspaces: rust
 
-      - name: Build release EXE
-        run: cargo build --release
+      - name: Build GUI release EXE
+        run: cargo build --release --bin CTW-ZHRust
 
-      - name: Check EXE size
-        run: Get-Item target\release\CTW-ZHRust.exe | Select-Object Name, Length
+      - name: Build MCP CLI release EXE (zero GUI deps)
+        run: cargo build --release --bin ctw-mcp --no-default-features
 
-      - name: Upload artifact
+      - name: Check EXE sizes
+        run: Get-Item target\release\CTW-ZHRust.exe, target\release\ctw-mcp.exe | Select-Object Name, Length
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: CTW-ZHRust-windows
-          path: rust\target\release\CTW-ZHRust.exe
+          path: |
+            rust\target\release\CTW-ZHRust.exe
+            rust\target\release\ctw-mcp.exe
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v2.')
         uses: softprops/action-gh-release@v2
         with:
-          files: rust\target\release\CTW-ZHRust.exe
+          files: |
+            rust\target\release\CTW-ZHRust.exe
+            rust\target\release\ctw-mcp.exe
           generate_release_notes: true

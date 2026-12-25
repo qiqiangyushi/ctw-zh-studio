@@ -1,13 +1,13 @@
 use eframe::egui;
 
-use crate::catalog::CATEGORIES;
-use crate::drops::{save_drop_target, DropItem, DropKind};
-use crate::items_mod::{
+use ctw_core::catalog::CATEGORIES;
+use ctw_core::drops::{save_drop_target, DropItem, DropKind};
+use ctw_core::items_mod::{
     dlc_label, force_unlock_all_binds, map_label, restore_resource_bind,
     restore_single_item_from_backup, safe_unlock_binds, save_bind_entries, save_item_mod,
     unlock_binds_for_map, DLC_FILTERS, MAP_FILTERS,
 };
-use crate::extras::{
+use ctw_core::extras::{
     component_param_cn, lua_script_hint, parse_component_fields, read_component_raw,
     read_lua_script, restore_lua_script, save_component_fields, save_component_raw,
     save_lua_script, save_tech_params,
@@ -17,7 +17,7 @@ use crate::ui::CtwApp;
 impl CtwApp {
     /// Dedicated full-page Tech Tree viewer & acceleration tuner.
     pub(crate) fn draw_tech_tree_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading(crate::i18n::strings(self.cfg.lang).tech_title);
+        ui.heading(ctw_core::i18n::strings(self.cfg.lang).tech_title);
         ui.add_space(6.0);
 
         let sub_bg = if self.pal.is_dark {
@@ -197,7 +197,7 @@ impl CtwApp {
         let cur_cols = self.tech_trees[sel].cols.max(4);
         let all_nodes = self.tech_trees[sel].nodes.clone();
 
-        let node_matches = |n: &crate::extras::TechNode| -> bool {
+        let node_matches = |n: &ctw_core::extras::TechNode| -> bool {
             let lv_ok = match self.tech_lv_filter {
                 1 => n.level_gate.is_none(),
                 2 => n.level_gate.map(|l| (2..=5).contains(&l)).unwrap_or(false),
@@ -657,7 +657,7 @@ impl CtwApp {
             }
         } else {
             // ================= LIST VIEW =================
-            let mut nodes_filtered: Vec<crate::extras::TechNode> = all_nodes
+            let mut nodes_filtered: Vec<ctw_core::extras::TechNode> = all_nodes
                 .into_iter()
                 .enumerate()
                 .filter(|(i, _)| matched_flags[*i])
@@ -1522,7 +1522,7 @@ impl CtwApp {
 
     pub(crate) fn draw_items_mod_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading(crate::i18n::strings(self.cfg.lang).items_mod_title);
+            ui.heading(ctw_core::i18n::strings(self.cfg.lang).items_mod_title);
             ui.add_space(10.0);
             if ui
                 .add(self.pill_btn(
@@ -1975,7 +1975,7 @@ impl CtwApp {
                         if let Some(ref gdir) = self.game_dir.clone() {
                             match restore_resource_bind(gdir) {
                                 Ok(()) => {
-                                    self.bind_entries = crate::items_mod::load_bind_entries(gdir, &self.catalog);
+                                    self.bind_entries = ctw_core::items_mod::load_bind_entries(gdir, &self.catalog);
                                     self.log("已从 data_backup_orig 恢复原版 resource_bind.xml。");
                                 }
                                 Err(e) => self.log(format!("[恢复失败] {e}")),

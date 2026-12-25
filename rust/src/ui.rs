@@ -3,27 +3,27 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::annotator::{copy_docs_to_game, run_annotation_pipeline, skill_cn};
-use crate::catalog::{load_texture_from_png, ItemEntry, CATEGORIES};
-use crate::drops::{DropKind, DropTarget};
-use crate::extras::{
+use ctw_core::annotator::{copy_docs_to_game, run_annotation_pipeline, skill_cn};
+use ctw_core::catalog::{load_texture_from_png, ItemEntry, CATEGORIES};
+use ctw_core::drops::{DropKind, DropTarget};
+use ctw_core::extras::{
     list_component_files, list_lua_scripts, load_tech_trees_lang, read_tech_params, CompField,
     TechParams, TechTreeFile,
 };
-use crate::help::{format_ai_ref, page_meta};
-use crate::index::{load_or_build_core_index, load_or_build_drop_index, rebuild_full_index};
-use crate::items_mod::{load_bind_entries, load_item_mods, BindEntry, ItemModEntry};
-use crate::profile::{
+use ctw_core::help::{format_ai_ref, page_meta};
+use ctw_core::index::{load_or_build_core_index, load_or_build_drop_index, rebuild_full_index};
+use ctw_core::items_mod::{load_bind_entries, load_item_mods, BindEntry, ItemModEntry};
+use ctw_core::profile::{
     apply_profile_to_game, capture_profile_from_game, load_profile, save_profile, ModProfile,
 };
-use crate::save_ed::{
+use ctw_core::save_ed::{
     default_saves_root, parse_save_dwarves, parse_save_inventory, restore_save_backup,
     save_inventory_changes, scan_save_files, DwarfRecord, SaveFileInfo, SaveItemRecord,
 };
-use crate::scanner::{
+use ctw_core::scanner::{
     inspect_install, restore_all_backups, scan_game_installs, unpack_main_pak, GameInstall,
 };
-use crate::tweaker::{
+use ctw_core::tweaker::{
     append_levels_strict, apply_comfort_preset_all, apply_multipliers, fix_levels_strict,
     generate_increasing_curve, read_difficulty, read_exp, read_levels, read_levels_backup,
     read_quest_award, read_skills, read_skills_backup, read_starting_items, read_worker,
@@ -33,7 +33,8 @@ use crate::tweaker::{
     FAST_LEVELS_2_15, SKILL_KEYS, WORKER_PARAMS, WORLD_PARAMS,
 };
 use std::sync::mpsc::Receiver;
-use crate::i18n::{strings, Lang};
+use ctw_core::i18n::{strings, Lang};
+use crate::bridge::BridgeHandle;
 use crate::updater::{apply_downloaded_update, build_exe_url, check_latest_async, download_exe_async, open_url, DownloadMsg, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
 use crate::{
     apply_palette, apply_windows_titlebar, resolve_palette, save_config, AppConfig, Palette,
@@ -191,11 +192,22 @@ pub struct CtwApp {
     dl_ready_path: Option<PathBuf>,
     dl_error: Option<String>,
     last_titlebar_dark: Option<bool>,
+
+    // Local MCP / AI bridge
+    bridge: Option<BridgeHandle>,
+    last_bridge_sync: Option<std::time::Instant>,
 }
 
 impl CtwApp {
-    pub fn new(cfg: AppConfig) -> Self {
+    pub fn new(cfg: AppConfig, bridge: Option<BridgeHandle>) -> Self {
         let pal = resolve_palette(cfg.theme_mode);
+        let bridge_log = bridge.as_ref().map(|b| {
+            format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
+        });
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.10（纯原生 Rust + egui，零 WebView）！".to_string()];
+        if let Some(bl) = bridge_log {
+            logs.push(bl);
+        }
         let mut app = Self {
             cfg,
             pal,
@@ -204,7 +216,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.9（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs,
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -305,6 +317,8 @@ impl CtwApp {
             dl_ready_path: None,
             dl_error: None,
             last_titlebar_dark: None,
+            bridge,
+            last_bridge_sync: None,
         };
         app.rescan_games(false);
         app.refresh_saves();
@@ -774,7 +788,9 @@ impl eframe::App for CtwApp {
             self.last_titlebar_dark = Some(self.pal.is_dark);
         }
         self.poll_update();
+        self.poll_bridge();
         if self.dl_rx.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
+        if self.bridge.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
         let tr = strings(self.cfg.lang);
         let has_new_ver = matches!(self.update_status, Some(UpdateResult::Available { .. }));
         // Left Sidebar (compact & grouped)
@@ -800,7 +816,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.9").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.10").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1180,7 +1196,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.9", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.10", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -3104,7 +3120,102 @@ impl CtwApp {
 
             ui.add_space(8.0);
 
-            // 5. Quick paths & About
+            // 5. AI & MCP Universal Access
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("AI & MCP 通用接入（支持任意 AI）").size(15.0).strong());
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("标准 MCP stdio（ctw-mcp.exe）+ 本机 127.0.0.1 桥接联动。可直接让 Antigravity、Claude、Cursor、Windsurf、Cline、Codex、Gemini CLI 等修改游戏并热刷新窗口。")
+                        .size(11.5)
+                        .color(self.pal.muted),
+                );
+                ui.add_space(6.0);
+
+                let mut en = self.cfg.enable_mcp_bridge;
+                if ui.checkbox(&mut en, "启动时开启本地 AI 联动桥接（127.0.0.1，改后重启生效）").changed() {
+                    self.cfg.enable_mcp_bridge = en;
+                    save_config(&self.cfg);
+                    self.log(if en {
+                        "已开启本地 AI 联动桥接（重启后生效）。"
+                    } else {
+                        "已关闭本地 AI 联动桥接（重启后生效）。"
+                    });
+                }
+
+                let mcp_exe = Self::detect_mcp_exe_path();
+                let mcp_exists = mcp_exe.is_file();
+                let mcp_disp = mcp_exe.to_string_lossy().replace('\\', "/");
+                ui.add_space(4.0);
+                let bridge_status = if let Some(ref b) = self.bridge {
+                    format!("桥接在线：http://127.0.0.1:{}（已启用 Token 校验）", b.port)
+                } else {
+                    "桥接未启动（可在上方勾选并重启）".to_string()
+                };
+                ui.label(egui::RichText::new(bridge_status).size(12.0));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "MCP 程序：{mcp_disp} ({})",
+                        if mcp_exists { "已找到" } else { "未找到，请与 CTW-ZHRust.exe 放同目录" }
+                    ))
+                    .size(11.5)
+                    .color(if mcp_exists { self.pal.ink } else { self.pal.amber_text }),
+                );
+                ui.add_space(6.0);
+
+                let mcp_json = serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        "ctw": {
+                            "command": mcp_disp,
+                            "args": []
+                        }
+                    }
+                }))
+                .unwrap_or_default();
+
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(0x18, 0x1A, 0x20))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(&mcp_json)
+                                .monospace()
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(0xE5, 0xE7, 0xEB)),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(self.primary_btn("复制 MCP 配置 JSON")).clicked() {
+                        ctx.copy_text(mcp_json.clone());
+                        self.log("已复制通用 MCP 配置 JSON，粘贴到任意支持 MCP 的 AI 客户端即可使用。");
+                    }
+                    if ui.add(self.pill_btn("复制 AI 调用示例", false)).clicked() {
+                        let demo = "请先调用 ctw_status 检查我的《打造世界》目录和桥接状态，然后帮我把骑士剑改成吸血20%且攻击x3，再切到物品与属性页定位骑士剑给我看。";
+                        ctx.copy_text(demo.to_string());
+                        self.log("已复制 AI 调用示例提示词。");
+                    }
+                    if let Some(ref b) = self.bridge {
+                        if ui.add(self.pill_btn("复制 HTTP 桥接信息", false)).clicked() {
+                            let info = serde_json::to_string_pretty(&serde_json::json!({
+                                "url": format!("http://127.0.0.1:{}", b.port),
+                                "token_header": "X-CTW-Token",
+                                "token": b.token,
+                                "endpoints": ["GET /health", "GET /state", "POST /rpc"]
+                            }))
+                            .unwrap_or_default();
+                            ctx.copy_text(info);
+                            self.log("已复制本地 HTTP 桥接地址与 Token（仅限本机访问）。");
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // 6. Quick paths & About
             self.card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new(tr.shortcuts_section).size(15.0).strong());
@@ -3134,5 +3245,220 @@ impl CtwApp {
                 ui.hyperlink(REPO_URL);
             });
         });
+    }
+
+    fn detect_mcp_exe_path() -> PathBuf {
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                let p = dir.join(if cfg!(windows) { "ctw-mcp.exe" } else { "ctw-mcp" });
+                return p;
+            }
+        }
+        PathBuf::from(if cfg!(windows) { "ctw-mcp.exe" } else { "ctw-mcp" })
+    }
+
+    fn resolve_page_token(tok: &str) -> Option<Page> {
+        let low = tok.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "@p1" | "p1" | "overview" => Some(Page::Overview),
+            "@p2" | "p2" | "explevels" | "exp" => Some(Page::ExpLevels),
+            "@p3" | "p3" | "techtree" | "tech" => Some(Page::TechTree),
+            "@p4" | "p4" | "workerskills" | "worker" | "skills" => Some(Page::WorkerSkills),
+            "@p5" | "p5" | "multipliers" | "mul" => Some(Page::Multipliers),
+            "@p6" | "p6" | "dropseditor" | "drops" => Some(Page::DropsEditor),
+            "@p7" | "p7" | "itemsmod" | "items" => Some(Page::ItemsMod),
+            "@p8" | "p8" | "backpackrewards" | "backpack" | "world" => Some(Page::BackpackRewards),
+            "@p9" | "p9" | "extras" | "lua" | "components" => Some(Page::Extras),
+            "@p10" | "p10" | "saveeditor" | "save" => Some(Page::SaveEditor),
+            "@p11" | "p11" | "dwarves" => Some(Page::Dwarves),
+            "@p12" | "p12" | "settings" => Some(Page::Settings),
+            _ => None,
+        }
+    }
+
+    fn build_bridge_state_json(&self) -> serde_json::Value {
+        let p_idx = Self::page_index(self.page);
+        let meta = page_meta(p_idx);
+        serde_json::json!({
+            "ok": true,
+            "app": "CTW-ZHRust",
+            "version": env!("CARGO_PKG_VERSION"),
+            "page_ref": meta.ref_id,
+            "page_key": meta.page_key,
+            "page_title": meta.title,
+            "game_dir": self.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            "state": self.current_ai_state_summary(),
+            "catalog_count": self.catalog.len(),
+            "imod_count": self.imod_items.len(),
+            "drop_count": self.drop_targets.len(),
+            "save_count": self.saves.len(),
+            "toast": self.toast,
+        })
+    }
+
+    fn poll_bridge(&mut self) {
+        let mut cmds = Vec::new();
+        if let Some(ref b) = self.bridge {
+            while let Ok(cmd) = b.rx.try_recv() {
+                cmds.push(cmd);
+            }
+        } else {
+            return;
+        }
+        let dirty_state = !cmds.is_empty();
+        for cmd in cmds {
+            let ans = self.handle_bridge_cmd(&cmd.req);
+            let _ = cmd.reply.send(ans);
+        }
+        let should_sync = dirty_state
+            || self
+                .last_bridge_sync
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(350))
+                .unwrap_or(true);
+        if should_sync {
+            let snap = self.build_bridge_state_json();
+            if let Some(ref b) = self.bridge {
+                b.update_state(snap);
+            }
+            self.last_bridge_sync = Some(std::time::Instant::now());
+        }
+    }
+
+    fn handle_bridge_cmd(&mut self, req: &serde_json::Value) -> serde_json::Value {
+        let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("state");
+        match action {
+            "state" => self.build_bridge_state_json(),
+            "navigate" => {
+                let target = req.get("page").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(p) = Self::resolve_page_token(target) {
+                    self.page = p;
+                    let meta = page_meta(Self::page_index(p));
+                    self.log(format!("AI 桥接已切换到 {} ({})", meta.title, meta.ref_id));
+                    serde_json::json!({ "ok": true, "page_ref": meta.ref_id, "page_key": meta.page_key })
+                } else {
+                    serde_json::json!({ "ok": false, "error": format!("未知页面标识: {target}") })
+                }
+            }
+            "focus_item" => {
+                let id_q = req.get("item_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("item");
+                if id_q.is_empty() {
+                    return serde_json::json!({ "ok": false, "error": "缺少 item_id" });
+                }
+                match kind {
+                    "block" | "creature" => {
+                        let dk = if kind == "creature" { DropKind::Creature } else { DropKind::Block };
+                        self.drop_kind = dk;
+                        self.reload_drops_mode(false);
+                        self.drop_search.clear();
+                        self.drop_show_subparts = true;
+                        self.drop_only_with_items = false;
+                        self.page = Page::DropsEditor;
+                        let ql = id_q.to_lowercase();
+                        if let Some((idx, t)) = self
+                            .drop_targets
+                            .iter()
+                            .enumerate()
+                            .find(|(_, t)| t.name.eq_ignore_ascii_case(id_q))
+                            .or_else(|| {
+                                self.drop_targets.iter().enumerate().find(|(_, t)| {
+                                    t.name.to_lowercase().contains(&ql)
+                                        || t.display_name.to_lowercase().contains(&ql)
+                                })
+                            })
+                        {
+                            self.drop_selected = idx;
+                            self.drop_tgt_page = idx / 36;
+                            let name = format!("{} ({})", t.display_name, t.name);
+                            self.log(format!("AI 桥接已定位掉落目标: {name}"));
+                            serde_json::json!({ "ok": true, "page_ref": "@p6", "matched": name })
+                        } else {
+                            serde_json::json!({ "ok": false, "error": format!("未找到掉落目标: {id_q}") })
+                        }
+                    }
+                    "bind" => {
+                        self.page = Page::ItemsMod;
+                        self.imod_tab = 1;
+                        self.bind_filter = 0;
+                        self.bind_map_filter = "all_map";
+                        self.bind_search = id_q.to_string();
+                        self.log(format!("AI 桥接已定位跨图绑定: {id_q}"));
+                        serde_json::json!({ "ok": true, "page_ref": "@p7", "filter": id_q })
+                    }
+                    _ => {
+                        self.page = Page::ItemsMod;
+                        self.imod_tab = 0;
+                        self.imod_cat = "all";
+                        self.imod_dlc_filter = "all_dlc";
+                        self.imod_map_filter = "all_map";
+                        self.imod_search.clear();
+                        let ql = id_q.to_lowercase();
+                        if let Some((idx, m)) = self
+                            .imod_items
+                            .iter()
+                            .enumerate()
+                            .find(|(_, m)| m.name.eq_ignore_ascii_case(id_q))
+                            .or_else(|| {
+                                self.imod_items.iter().enumerate().find(|(_, m)| {
+                                    m.name.to_lowercase().contains(&ql)
+                                        || m.cn_name.to_lowercase().contains(&ql)
+                                })
+                            })
+                        {
+                            self.imod_selected = idx;
+                            self.imod_page = idx / 36;
+                            let name = format!("{} ({})", m.cn_name, m.name);
+                            self.log(format!("AI 桥接已定位物品: {name}"));
+                            serde_json::json!({ "ok": true, "page_ref": "@p7", "matched": name })
+                        } else {
+                            serde_json::json!({ "ok": false, "error": format!("未找到物品: {id_q}") })
+                        }
+                    }
+                }
+            }
+            "reload" => {
+                let scope = req.get("scope").and_then(|v| v.as_str()).unwrap_or("all");
+                match scope {
+                    "items" => self.reload_items_mod(),
+                    "drops" => self.reload_drops_mode(true),
+                    "tweaker" => {
+                        self.reload_tweaker_values();
+                        self.mod_profile = load_profile();
+                    }
+                    "saves" => {
+                        self.refresh_saves();
+                        if let Some(sp) = self.sav_path.clone() {
+                            self.load_save(sp);
+                        }
+                    }
+                    "profile" => {
+                        self.mod_profile = load_profile();
+                    }
+                    _ => {
+                        self.reload_tweaker_values();
+                        self.reload_items_mod();
+                        self.reload_drops_mode(false);
+                        self.refresh_saves();
+                        self.mod_profile = load_profile();
+                    }
+                }
+                if let Some(msg) = req.get("message").and_then(|v| v.as_str()) {
+                    if !msg.is_empty() {
+                        self.log(msg.to_string());
+                    }
+                } else {
+                    self.log(format!("AI 桥接已刷新数据 ({scope})。"));
+                }
+                serde_json::json!({ "ok": true, "scope": scope })
+            }
+            "notify" => {
+                let msg = req.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                if !msg.is_empty() {
+                    self.log(msg.to_string());
+                }
+                serde_json::json!({ "ok": true })
+            }
+            _ => serde_json::json!({ "ok": false, "error": format!("未知 action: {action}") }),
+        }
     }
 }
