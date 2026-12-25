@@ -18,9 +18,10 @@ use hudhook::{Hudhook, ImguiRenderLoop, MessageFilter, RenderContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
 
 use crate::game_api::{
-    add_exp, install_game_hooks, note_render_tick, read_daytime, set_day_or_night, set_mana,
-    DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE, GOD_BLOCK_COUNT,
-    GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL, PORTAL_BLOCK_COUNT,
+    add_exp, install_game_hooks, note_render_tick, read_daytime, read_warehouse_summary,
+    set_all_items_count, set_day_or_night, set_mana, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT,
+    FREEZE_DAYTIME, FREE_DIG_MACHINE, GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS,
+    OHK_HIT_COUNT, ONE_HIT_KILL, PORTAL_BLOCK_COUNT,
 };
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 
@@ -55,6 +56,9 @@ struct OverlayApp {
     show_core_only: bool,
     exp_input: String,
     mana_input: String,
+    item_qty_input: String,
+    warehouse_cache: Option<(usize, usize)>,
+    warehouse_cache_frame: u64,
     freeze_daytime: bool,
     lock_portals: bool,
     god_mode_dwarves: bool,
@@ -82,12 +86,15 @@ impl OverlayApp {
             show_core_only: true,
             exp_input: "1000".to_string(),
             mana_input: "999".to_string(),
+            item_qty_input: "999".to_string(),
+            warehouse_cache: None,
+            warehouse_cache_frame: 0,
             freeze_daytime: false,
             lock_portals: false,
             god_mode_dwarves: false,
             one_hit_kill: false,
             free_dig_machine: false,
-            status_line: "v0.2.3 就绪 · 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.4 就绪 · 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -175,7 +182,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.3 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.4 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -188,10 +195,10 @@ impl ImguiRenderLoop for OverlayApp {
         }
 
         let mut open = self.visible;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.3")
+        ui.window("CTW-ZH 游戏内实时控制台 v0.2.4")
             .opened(&mut open)
             .position([90.0, 90.0], Condition::FirstUseEver)
-            .size([840.0, 720.0], Condition::FirstUseEver)
+            .size([840.0, 780.0], Condition::FirstUseEver)
             .build(|| {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
                 ui.text_disabled(format!(
@@ -347,6 +354,53 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.text_disabled("静态改速/容量：在 CTW-ZHRust @p9 选 items_1.xml（不是 items.xml）搜索 dig_machine_crystal；建议耗蓝写 0 而非 -1。");
 
                 ui.separator();
+                // 7. Warehouse Bulk Set to 999
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑦ 仓库物品一键改数量 (实时生效，无需退存档)");
+                if self.warehouse_cache_frame == 0
+                    || self.frame_count.saturating_sub(self.warehouse_cache_frame) >= 60
+                {
+                    self.warehouse_cache = read_warehouse_summary();
+                    self.warehouse_cache_frame = self.frame_count.max(1);
+                }
+                if let Some((total, owned)) = self.warehouse_cache {
+                    ui.text(format!("当前仓库品种：总计 {total} 种  |  已有库存（>0）：{owned} 种"));
+                } else {
+                    ui.text_disabled("请先进入游戏存档以读取仓库列表");
+                }
+                let _w3 = ui.push_item_width(100.0);
+                ui.input_text("##item_qty_in", &mut self.item_qty_input).build();
+                drop(_w3);
+                ui.same_line();
+                if ui.button("已有物品全改") {
+                    let r = self
+                        .item_qty_input
+                        .trim()
+                        .parse::<i32>()
+                        .map_err(|_| "请输入 0~99999 整数".to_string())
+                        .and_then(|q| set_all_items_count(q, true));
+                    self.report(r);
+                    self.warehouse_cache_frame = 0;
+                }
+                ui.same_line();
+                if ui.button("全部物品全改 (含未拥有)") {
+                    let r = self
+                        .item_qty_input
+                        .trim()
+                        .parse::<i32>()
+                        .map_err(|_| "请输入 0~99999 整数".to_string())
+                        .and_then(|q| set_all_items_count(q, false));
+                    self.report(r);
+                    self.warehouse_cache_frame = 0;
+                }
+                ui.same_line();
+                if ui.button("一键全 999") {
+                    self.item_qty_input = "999".to_string();
+                    let r = set_all_items_count(999, false);
+                    self.report(r);
+                    self.warehouse_cache_frame = 0;
+                }
+
+                ui.separator();
                 if ui.collapsing_header("高级：PDB 符号扫描与 M2 核心符号导出", imgui::TreeNodeFlags::empty()) {
                     if ui.button("扫描游戏 PDB 符号 (去噪)") {
                         self.pdb_report = scan_game_symbols();
@@ -428,7 +482,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.3)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.4)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

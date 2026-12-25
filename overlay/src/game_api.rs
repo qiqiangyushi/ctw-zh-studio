@@ -16,6 +16,17 @@ const RVA_WORKER_ON_ATTACK: usize = 0x0085_7960;
 const RVA_BATTLE_ON_ATTACK: usize = 0x002C_4F30;
 const RVA_DIG_UPDATE_BUILD: usize = 0x0039_7090;
 const RVA_DIG_USE_MANA: usize = 0x0039_7490;
+const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650; // WorldInstance::m_world (World*)
+const RVA_WORLD_GET_RES_COUNT: usize = 0x0089_98E0; // int __thiscall(World*, int res_id)
+const RVA_WORLD_GET_RES_PTR: usize = 0x0089_9930; // CraftResource* __thiscall(World*, int res_id)
+const RVA_WORLD_CHANGE_RES_COUNT: usize = 0x0088_67B0; // bool __thiscall(World*, int res_id, int delta, u8 f1, u8 f2)
+
+// Verified offsets inside World & CraftResource (from World::GetResourcePtr / ChangeResourceCount)
+const OFF_WORLD_RES_BEGIN: usize = 0x1C;
+const OFF_WORLD_RES_END: usize = 0x20;
+const CRAFT_RES_STRIDE: usize = 0x298;
+const OFF_RES_FLAGS: usize = 0x40;
+const FLAG_RES_SKIP: u32 = 0x0200_0000;
 
 // Verified offsets inside DayTime (from DayTime::Update / SetCurrentDayTime)
 const OFF_DT_CURRENT_TIME: usize = 0xC0;
@@ -38,6 +49,9 @@ type MPortalCloseFn = unsafe extern "thiscall" fn(*mut c_void, u32);
 type OnAttackFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void, f32, u32);
 type DigUpdateBuildFn = unsafe extern "thiscall" fn(*mut c_void) -> u8;
 type DigUseManaFn = unsafe extern "thiscall" fn(*mut c_void);
+type GetResCountFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> i32;
+type GetResPtrFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void;
+type ChangeResCountFn = unsafe extern "thiscall" fn(*mut c_void, i32, i32, u32, u32) -> u8;
 
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_OK: AtomicBool = AtomicBool::new(false);
@@ -391,4 +405,91 @@ pub fn set_mana(value: f32) -> Result<String, String> {
         set_fn(inst, value);
     }
     Ok(format!("已设置法力为 {value:.0}"))
+}
+
+fn live_world_ptr() -> Option<(*mut c_void, usize)> {
+    let base = exe_base();
+    if base == 0 {
+        return None;
+    }
+    let world = unsafe { *((base + RVA_WORLD_PTR_GLOBAL) as *const *mut c_void) };
+    if world.is_null() {
+        return None;
+    }
+    let w = world as usize;
+    let begin = unsafe { *((w + OFF_WORLD_RES_BEGIN) as *const usize) };
+    let end = unsafe { *((w + OFF_WORLD_RES_END) as *const usize) };
+    if begin == 0 || end < begin {
+        return None;
+    }
+    let count = (end - begin) / CRAFT_RES_STRIDE;
+    if count == 0 || count > 10_000 {
+        return None;
+    }
+    Some((world, count))
+}
+
+/// Return `(total_slots, owned_positive_slots)` for the live warehouse, if in a save.
+pub fn read_warehouse_summary() -> Option<(usize, usize)> {
+    let (world, count) = live_world_ptr()?;
+    let base = exe_base();
+    let get_cnt: GetResCountFn =
+        unsafe { std::mem::transmute((base + RVA_WORLD_GET_RES_COUNT) as *const c_void) };
+    let mut owned = 0usize;
+    for idx in 0..count {
+        let cur = unsafe { get_cnt(world, idx as i32) };
+        if cur > 0 {
+            owned += 1;
+        }
+    }
+    Some((count, owned))
+}
+
+/// Set warehouse items to `target` (using verified `World::ChangeResourceCount`).
+/// When `owned_only` is true, only updates items with `current > 0`.
+pub fn set_all_items_count(target: i32, owned_only: bool) -> Result<String, String> {
+    if target < 0 || target > 99_999 {
+        return Err("数量范围请填 0 ~ 99999".to_string());
+    }
+    let Some((world, count)) = live_world_ptr() else {
+        return Err("未找到 World 仓库实例（请先进入存档）".to_string());
+    };
+    let base = exe_base();
+    unsafe {
+        let get_cnt: GetResCountFn =
+            std::mem::transmute((base + RVA_WORLD_GET_RES_COUNT) as *const c_void);
+        let get_ptr: GetResPtrFn =
+            std::mem::transmute((base + RVA_WORLD_GET_RES_PTR) as *const c_void);
+        let chg_cnt: ChangeResCountFn =
+            std::mem::transmute((base + RVA_WORLD_CHANGE_RES_COUNT) as *const c_void);
+
+        let mut updated = 0usize;
+        for idx in 0..count {
+            let cur = get_cnt(world, idx as i32);
+            if cur < 0 {
+                continue;
+            }
+            if owned_only && cur <= 0 {
+                continue;
+            }
+            if cur == target {
+                continue;
+            }
+            let ptr = get_ptr(world, idx as i32);
+            if ptr.is_null() {
+                continue;
+            }
+            let flags = *((ptr as usize + OFF_RES_FLAGS) as *const u32);
+            if flags & FLAG_RES_SKIP != 0 {
+                continue;
+            }
+            let delta = target - cur;
+            let ok = chg_cnt(world, idx as i32, delta, 0, 0);
+            if ok != 0 {
+                updated += 1;
+            }
+        }
+        let scope = if owned_only { "已有物品" } else { "全部物品" };
+        Ok(format!("{scope}已设为 {target}（实际变动 {updated} 种 / 总计 {count}）"))
+    }
 }
