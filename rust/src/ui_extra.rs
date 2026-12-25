@@ -2797,22 +2797,28 @@ impl CtwApp {
                     if !extra_flags.is_empty() {
                         ui.label(egui::RichText::new("物品内置标记（一般保留即可）:").size(11.5).color(self.pal.muted));
                         ui.add_space(2.0);
-                        let max_row_w = (ui.available_width() - 28.0).max(140.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                            for (fl, dsc) in extra_flags {
-                                let label_txt = format!("{fl}  {dsc}");
-                                egui::Frame::none()
-                                    .fill(self.pal.pill_bg)
-                                    .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
-                                    .rounding(egui::Rounding::same(6.0))
-                                    .inner_margin(egui::Margin::symmetric(7.0, 3.0))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(max_row_w);
-                                        ui.add(egui::Label::new(egui::RichText::new(label_txt).size(11.0).color(self.pal.ink)).wrap());
-                                    });
-                            }
-                        });
+                        egui::Grid::new("imod_extra_flags_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 3.0])
+                            .show(ui, |ui| {
+                                for (fl, dsc) in extra_flags {
+                                    ui.label(
+                                        egui::RichText::new(fl)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(self.pal.amber_text),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(dsc)
+                                                .size(11.0)
+                                                .color(self.pal.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
                         ui.add_space(6.0);
                     }
 

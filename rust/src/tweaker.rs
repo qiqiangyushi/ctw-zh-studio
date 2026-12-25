@@ -1268,23 +1268,35 @@ pub fn save_magic_spells(game_dir: &Path, spells: &[MagicSpellEntry]) -> Result<
     Ok(total_updated)
 }
 
+fn find_mportal_span(txt: &str) -> Option<(usize, usize)> {
+    let cranges = spell_comment_ranges(txt);
+    let open_re = Regex::new(r#"<item\s+name="mportal"[^>]*>"#).unwrap();
+    for m in open_re.find_iter(txt) {
+        if spell_in_comment(m.start(), &cranges) {
+            continue;
+        }
+        let end = txt[m.end()..]
+            .find("</item>")
+            .map(|i| m.end() + i + "</item>".len())
+            .unwrap_or(m.end());
+        return Some((m.start(), end));
+    }
+    None
+}
+
 pub fn read_mportal_decrease_time(game_dir: &Path) -> String {
     let p = game_dir.join("data").join("items.xml");
     let Ok(txt) = read_utf8(&p) else {
         return String::new();
     };
-    let cranges = spell_comment_ranges(&txt);
-    let item_re = Regex::new(r#"(?s)<item\s+name="mportal"[\s>].*?</item>"#).unwrap();
+    let Some((st, ed)) = find_mportal_span(&txt) else {
+        return String::new();
+    };
     let param_re = Regex::new(r#"<param\s+name="decrease_time"\s+value="([^"]*)"\s*/>"#).unwrap();
-    for m in item_re.find_iter(&txt) {
-        if spell_in_comment(m.start(), &cranges) {
-            continue;
-        }
-        if let Some(c) = param_re.captures(m.as_str()) {
-            return c[1].to_string();
-        }
-    }
-    String::new()
+    param_re
+        .captures(&txt[st..ed])
+        .map(|c| c[1].to_string())
+        .unwrap_or_default()
 }
 
 pub fn save_mportal_decrease_time(game_dir: &Path, val: &str) -> Result<bool, String> {
@@ -1296,19 +1308,10 @@ pub fn save_mportal_decrease_time(game_dir: &Path, val: &str) -> Result<bool, St
     ensure_backups(game_dir, &mut logs)?;
     let p = game_dir.join("data").join("items.xml");
     let mut txt = read_utf8(&p)?;
-    let cranges = spell_comment_ranges(&txt);
-    let item_re = Regex::new(r#"(?s)<item\s+name="mportal"[\s>].*?</item>"#).unwrap();
-    let param_re = Regex::new(r#"(<param\s+name="decrease_time"\s+value=")[^"]*("\s*/>)"#).unwrap();
-    let mut hit: Option<(usize, usize)> = None;
-    for m in item_re.find_iter(&txt) {
-        if !spell_in_comment(m.start(), &cranges) {
-            hit = Some((m.start(), m.end()));
-            break;
-        }
-    }
-    let Some((st, ed)) = hit else {
+    let Some((st, ed)) = find_mportal_span(&txt) else {
         return Ok(false);
     };
+    let param_re = Regex::new(r#"(<param\s+name="decrease_time"\s+value=")[^"]*("\s*/>)"#).unwrap();
     let blk = &txt[st..ed];
     if !param_re.is_match(blk) {
         return Ok(false);
@@ -1342,15 +1345,10 @@ pub fn restore_magic_from_backup(game_dir: &Path) -> Result<(usize, HashMap<Stri
     }
     // Restore mportal decrease_time from backup items.xml
     if let Ok(it_txt) = read_utf8(&bak.join("items.xml")) {
-        let cranges = spell_comment_ranges(&it_txt);
-        let item_re = Regex::new(r#"(?s)<item\s+name="mportal"[\s>].*?</item>"#).unwrap();
-        let param_re = Regex::new(r#"<param\s+name="decrease_time"\s+value="([^"]*)"\s*/>"#).unwrap();
-        for m in item_re.find_iter(&it_txt) {
-            if !spell_in_comment(m.start(), &cranges) {
-                if let Some(c) = param_re.captures(m.as_str()) {
-                    let _ = save_mportal_decrease_time(game_dir, &c[1]);
-                }
-                break;
+        if let Some((st, ed)) = find_mportal_span(&it_txt) {
+            let param_re = Regex::new(r#"<param\s+name="decrease_time"\s+value="([^"]*)"\s*/>"#).unwrap();
+            if let Some(c) = param_re.captures(&it_txt[st..ed]) {
+                let _ = save_mportal_decrease_time(game_dir, &c[1]);
             }
         }
     }
