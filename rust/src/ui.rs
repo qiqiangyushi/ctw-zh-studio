@@ -177,7 +177,7 @@ pub struct CtwApp {
     worker_orig: HashMap<String, String>,
     skill_vals: HashMap<String, String>,
     skill_orig: HashMap<String, String>,
-    mod_profile: ModProfile,
+    pub(crate) mod_profile: ModProfile,
     diff_rows: Vec<(String, String)>,
     world_vals: HashMap<String, String>,
     magic_spells: Vec<MagicSpellEntry>,
