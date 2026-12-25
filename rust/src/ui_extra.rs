@@ -1218,7 +1218,7 @@ impl CtwApp {
     }
 
     /// Beginner-friendly All-XML Browser (162+ top-level + 150+ Components) + Components + Lua editor.
-    pub(crate) fn draw_extras_page(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn draw_extras_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("全能 XML / 组件与脚本");
             ui.add_space(10.0);
@@ -1259,13 +1259,13 @@ impl CtwApp {
         ui.add_space(4.0);
 
         match self.extra_tab {
-            0 => self.draw_xml_browser_tab(ui),
+            0 => self.draw_xml_browser_tab(ui, ctx),
             1 => self.draw_components_tab(ui),
             _ => self.draw_lua_tab(ui),
         }
     }
 
-    fn draw_xml_browser_tab(&mut self, ui: &mut egui::Ui) {
+    fn draw_xml_browser_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Lazy load on first visit
         if self.xml_files.is_empty() && self.game_dir.is_some() {
             self.reload_xml_browser();
@@ -1419,8 +1419,8 @@ impl CtwApp {
         ui.add_space(6.0);
 
         let total_w = ui.available_width();
-        let col1_w = (total_w * 0.215).clamp(196.0, 232.0);
-        let col2_w = (total_w * 0.185).clamp(170.0, 210.0);
+        let col1_w = (total_w * 0.21).clamp(192.0, 224.0);
+        let col2_w = (total_w * 0.215).clamp(196.0, 238.0);
         let col3_w = (total_w - col1_w - col2_w - 16.0).max(360.0);
         let pane_h = (ui.available_height() - 6.0).max(360.0);
         let inner_h = (pane_h - 24.0).max(330.0);
@@ -1581,22 +1581,41 @@ impl CtwApp {
                                     } else {
                                         tg.clone()
                                     };
+                                    let icon_path_opt = self
+                                        .xml_entry_icons
+                                        .get(&id_show.to_lowercase())
+                                        .cloned();
+                                    let tex_opt = icon_path_opt
+                                        .as_deref()
+                                        .and_then(|p| self.get_path_icon(ctx, p));
                                     let resp = egui::Frame::none()
                                         .fill(fill)
                                         .rounding(egui::Rounding::same(6.0))
                                         .inner_margin(egui::Margin::symmetric(6.0, 3.5))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                ui.add(
-                                                    egui::Label::new(egui::RichText::new(line1).size(11.5).strong().color(fg))
-                                                        .truncate(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(egui::RichText::new(&line2).size(10.0).color(self.pal.muted))
-                                                        .truncate(),
-                                                );
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 7.0;
+                                                if let Some(tid) = tex_opt {
+                                                    egui::Frame::none()
+                                                        .fill(self.pal.slot_bg)
+                                                        .rounding(egui::Rounding::same(6.0))
+                                                        .inner_margin(egui::Margin::same(2.0))
+                                                        .show(ui, |ui| {
+                                                            ui.add(egui::Image::new((tid, egui::vec2(28.0, 28.0))));
+                                                        });
+                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.add(
+                                                        egui::Label::new(egui::RichText::new(line1).size(11.5).strong().color(fg))
+                                                            .truncate(),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(egui::RichText::new(&line2).size(10.0).color(self.pal.muted))
+                                                            .truncate(),
+                                                    );
+                                                });
                                             });
                                         })
                                         .response
@@ -1644,18 +1663,38 @@ impl CtwApp {
                         } else {
                             format!("{id_disp}  ({})", tag_cn(&ent.tag))
                         };
-                        ui.label(egui::RichText::new(title).strong().size(14.0));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "来源：{}  |  说明注释 {} 条（已过滤旧配置 {} 条）",
-                                    ent.cn_source, doc.comment_count, doc.disabled_comment_count
-                                ))
-                                .size(10.5)
-                                .color(self.pal.muted),
-                            )
-                            .wrap(),
-                        );
+                        let hdr_icon = self
+                            .xml_entry_icons
+                            .get(&id_disp.to_lowercase())
+                            .cloned()
+                            .and_then(|p| self.get_path_icon(ctx, &p));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if let Some(tid) = hdr_icon {
+                                egui::Frame::none()
+                                    .fill(self.pal.slot_bg)
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::same(3.0))
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Image::new((tid, egui::vec2(38.0, 38.0))));
+                                    });
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(egui::RichText::new(title).strong().size(14.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "来源：{}  |  说明注释 {} 条（已过滤旧配置 {} 条）",
+                                            ent.cn_source, doc.comment_count, doc.disabled_comment_count
+                                        ))
+                                        .size(10.5)
+                                        .color(self.pal.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
                         if !ent.comment_above.is_empty() {
                             ui.add(
                                 egui::Label::new(
@@ -1703,7 +1742,7 @@ impl CtwApp {
                         let v_col_w = 140.0_f32;
                         let d_col_w = (content_w - p_col_w - v_col_w - 30.0).max(110.0);
 
-                        // Header bar (same inner margin + strict left alignment as data rows!)
+                        // Header bar (strict fixed pixel widths so columns align 1:1 with data rows!)
                         egui::Frame::none()
                             .inner_margin(egui::Margin::symmetric(4.0, 2.0))
                             .show(ui, |ui| {
@@ -1712,17 +1751,26 @@ impl CtwApp {
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(p_col_w - 4.0, 18.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| { ui.label(egui::RichText::new("参数").strong().size(11.5)); },
+                                        |ui| {
+                                            ui.set_min_width(p_col_w - 4.0);
+                                            ui.label(egui::RichText::new("参数").strong().size(11.5));
+                                        },
                                     );
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(v_col_w, 18.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| { ui.label(egui::RichText::new("值").strong().size(11.5)); },
+                                        |ui| {
+                                            ui.set_min_width(v_col_w);
+                                            ui.label(egui::RichText::new("值").strong().size(11.5));
+                                        },
                                     );
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(d_col_w - 6.0, 18.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| { ui.label(egui::RichText::new("新手说明").strong().size(11.5)); },
+                                        |ui| {
+                                            ui.set_min_width(d_col_w - 6.0);
+                                            ui.label(egui::RichText::new("新手说明").strong().size(11.5));
+                                        },
                                     );
                                 });
                             });

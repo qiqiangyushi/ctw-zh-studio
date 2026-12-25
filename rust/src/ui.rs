@@ -162,6 +162,7 @@ pub struct CtwApp {
     pub(crate) xml_redo_stack: Vec<String>,
     pub(crate) xml_backup_modal: bool,
     pub(crate) xml_backups: Vec<XmlBackupInfo>,
+    pub(crate) xml_entry_icons: HashMap<String, PathBuf>,
     worker_vals: HashMap<String, String>,
     worker_orig: HashMap<String, String>,
     skill_vals: HashMap<String, String>,
@@ -229,7 +230,7 @@ impl CtwApp {
         let bridge_log = bridge.as_ref().map(|b| {
             format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.16（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.17（纯原生 Rust + egui，零 WebView）！".to_string()];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -316,6 +317,7 @@ impl CtwApp {
             xml_redo_stack: Vec::new(),
             xml_backup_modal: false,
             xml_backups: Vec::new(),
+            xml_entry_icons: HashMap::new(),
             worker_vals: HashMap::new(),
             worker_orig: HashMap::new(),
             skill_vals: HashMap::new(),
@@ -611,7 +613,42 @@ impl CtwApp {
         if self.xml_selected_file >= self.xml_files.len() {
             self.xml_selected_file = 0;
         }
+        self.ensure_xml_entry_icons();
         self.load_selected_xml_doc();
+    }
+
+    pub(crate) fn ensure_xml_entry_icons(&mut self) {
+        let Some(ref d) = self.game_dir.clone() else {
+            return;
+        };
+        if !self.xml_entry_icons.is_empty() {
+            return;
+        }
+        let col = self.cfg.lang.csv_column();
+        // 1. Item catalog icons
+        for it in &self.catalog {
+            if let Some(ref p) = it.icon_path {
+                self.xml_entry_icons
+                    .entry(it.item_id.to_lowercase())
+                    .or_insert_with(|| p.clone());
+            }
+        }
+        // 2. Block icons from cached drop index
+        let (blocks, _, _) = load_or_build_drop_index(d, col, DropKind::Block, false);
+        for b in blocks {
+            if let Some(p) = b.icon_path {
+                self.xml_entry_icons
+                    .entry(b.name.to_lowercase())
+                    .or_insert(p);
+            }
+        }
+        // 3. Creature icons (override so e.g. worker gets dwarf_base_02.png)
+        let (creatures, _, _) = load_or_build_drop_index(d, col, DropKind::Creature, false);
+        for c in creatures {
+            if let Some(p) = c.icon_path {
+                self.xml_entry_icons.insert(c.name.to_lowercase(), p);
+            }
+        }
     }
 
     pub(crate) fn load_selected_xml_doc(&mut self) {
@@ -919,7 +956,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.16").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.17").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1166,7 +1203,7 @@ impl eframe::App for CtwApp {
                         if self.comp_files.is_empty() && self.lua_files.is_empty() && self.game_dir.is_some() {
                             self.reload_extras();
                         }
-                        self.draw_extras_page(ui);
+                        self.draw_extras_page(ui, ctx);
                     }
                     Page::SaveEditor => self.draw_save_editor(ui, ctx),
                     Page::Dwarves => self.draw_dwarves(ui, ctx),
@@ -1325,7 +1362,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.16", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.17", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }

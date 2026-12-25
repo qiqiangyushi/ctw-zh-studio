@@ -346,6 +346,13 @@ pub fn tag_cn(tag: &str) -> &'static str {
         "extract" => "挖掘耗时",
         "shop_count" => "商店一次卖几个",
         "shop_cost" => "商店单价",
+        "spawn" => "刷怪袭击配置",
+        "level" => "出现/触发等级",
+        "spawn_count" => "刷怪数量/倍率",
+        "distance" => "刷怪距离(格)",
+        "success_raid_time" => "袭击成功后冷却",
+        "killed_raid_time" => "被消灭后冷却",
+        "raid_time" => "袭击持续/间隔",
         "properties" => "属性与标记串",
         "ingredients" => "所需材料",
         "produce" => "产出物品",
@@ -467,6 +474,12 @@ pub fn attr_cn_and_desc_with_name(tag: &str, attr: &str, name_hint: &str) -> (&'
         "chance" | "prob" => ("触发概率", "出现或掉落概率"),
         "count" => ("数量", "一次生成或触发的数量"),
         "all" => ("全图通用", "true 表示所有地图均启用"),
+        "level" => ("触发等级", "玩家达到该等级后才会刷新/出现"),
+        "spawn_count" => ("刷怪数量", "单次刷怪数量或百分比倍率（如 120%）"),
+        "distance" => ("刷怪距离", "距离基地/矮人的刷新距离（格）"),
+        "success_raid_time" => ("成功冷却", "该怪物袭击成功后下次间隔时间"),
+        "killed_raid_time" => ("击杀冷却", "消灭该波袭击后的下次间隔时间"),
+        "raid_time" => ("袭击间隔", "两波袭击之间的时间范围（最小-最大）"),
         _ => ("属性", "XML 原始属性（修改后会自动原地替换，保留原文件格式）"),
     }
 }
@@ -732,8 +745,8 @@ fn prev_real_comment(pos: usize, raw: &str, comments: &[(usize, usize, String, b
     }
     if let Some(c) = best {
         let between = &raw[c.1..pos];
-        // Allow only whitespace or short closing tags between comment and entry
-        if between.len() < 160 && !between.contains("<resource") && !between.contains("<block") && !between.contains("<creature") && !between.contains("<item") && !between.contains("<param") {
+        // Strictly match comments directly above this entry (only whitespace between comment and tag)
+        if between.len() < 80 && between.chars().all(|ch| ch.is_whitespace()) {
             return c.2.clone();
         }
     }
