@@ -194,7 +194,7 @@ impl CtwApp {
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.6（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.7（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -762,157 +762,202 @@ impl eframe::App for CtwApp {
         if self.dl_rx.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
         let tr = strings(self.cfg.lang);
         let has_new_ver = matches!(self.update_status, Some(UpdateResult::Available { .. }));
-        // Left Sidebar
+        // Left Sidebar (compact & grouped)
         egui::SidePanel::left("sidebar")
-            .exact_width(196.0)
+            .exact_width(162.0)
             .frame(
                 egui::Frame::none()
                     .fill(self.pal.card)
                     .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
-                    .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
+                    .inner_margin(egui::Margin::symmetric(10.0, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(
                         egui::RichText::new("CTW-ZHRust")
-                            .size(18.0)
+                            .size(15.0)
                             .strong()
                             .color(self.pal.amber_text),
                     );
                     egui::Frame::none()
                         .fill(self.pal.amber_soft)
                         .rounding(egui::Rounding::same(99.0))
-                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                        .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.6").size(11.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.7").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
                     egui::RichText::new(tr.subtitle)
-                        .size(11.0)
+                        .size(10.5)
                         .color(self.pal.muted),
                 );
-                ui.add_space(16.0);
+                ui.add_space(10.0);
 
-                let nav_items = [
-                    (Page::Overview, tr.nav_overview),
-                    (Page::ExpLevels, tr.nav_exp),
-                    (Page::TechTree, tr.nav_tech),
-                    (Page::WorkerSkills, tr.nav_worker),
-                    (Page::Multipliers, tr.nav_mul),
-                    (Page::DropsEditor, tr.nav_drops),
-                    (Page::ItemsMod, tr.nav_items_mod),
-                    (Page::BackpackRewards, tr.nav_bp),
-                    (Page::Extras, tr.nav_extras),
-                    (Page::SaveEditor, tr.nav_save),
-                    (Page::Dwarves, tr.nav_dwarves),
-                    (Page::Settings, tr.nav_settings),
+                let groups: &[(&str, &[(Page, &str)])] = &[
+                    (
+                        "基础",
+                        &[
+                            (Page::Overview, tr.nav_overview),
+                            (Page::ExpLevels, tr.nav_exp),
+                            (Page::TechTree, tr.nav_tech),
+                        ],
+                    ),
+                    (
+                        "玩法与物品",
+                        &[
+                            (Page::WorkerSkills, tr.nav_worker),
+                            (Page::Multipliers, tr.nav_mul),
+                            (Page::DropsEditor, tr.nav_drops),
+                            (Page::ItemsMod, tr.nav_items_mod),
+                            (Page::BackpackRewards, tr.nav_bp),
+                            (Page::Extras, tr.nav_extras),
+                        ],
+                    ),
+                    (
+                        "存档",
+                        &[
+                            (Page::SaveEditor, tr.nav_save),
+                            (Page::Dwarves, tr.nav_dwarves),
+                        ],
+                    ),
+                    ("系统", &[(Page::Settings, tr.nav_settings)]),
                 ];
-                for (p, label) in nav_items {
-                    let active = self.page == p;
-                    let fill = if active { self.pal.amber_soft } else { egui::Color32::TRANSPARENT };
-                    let fg = if active { self.pal.amber_text } else { self.pal.pill_fg };
-                    let display = if p == Page::Settings && has_new_ver {
-                        format!("{label}  [{}]", tr.update_badge)
-                    } else {
-                        label.to_string()
-                    };
-                    let btn = egui::Button::new(egui::RichText::new(display).size(13.5).color(fg).strong())
-                        .fill(fill)
-                        .stroke(egui::Stroke::NONE)
-                        .rounding(egui::Rounding::same(10.0))
-                        .min_size(egui::vec2(ui.available_width(), 36.0));
-                    if ui.add(btn).clicked() {
-                        self.page = p;
+
+                for (gi, (gname, items)) in groups.iter().enumerate() {
+                    if gi > 0 {
+                        ui.add_space(6.0);
                     }
-                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(*gname)
+                            .size(10.0)
+                            .color(self.pal.muted),
+                    );
+                    ui.add_space(2.0);
+                    for &(p, label) in *items {
+                        let active = self.page == p;
+                        let fill = if active { self.pal.amber_soft } else { egui::Color32::TRANSPARENT };
+                        let fg = if active { self.pal.amber_text } else { self.pal.pill_fg };
+                        let display = if p == Page::Settings && has_new_ver {
+                            format!("{label} [{}]", tr.update_badge)
+                        } else {
+                            label.to_string()
+                        };
+                        let btn = egui::Button::new(egui::RichText::new(display).size(12.5).color(fg).strong())
+                            .fill(fill)
+                            .stroke(egui::Stroke::NONE)
+                            .rounding(egui::Rounding::same(8.0))
+                            .min_size(egui::vec2(ui.available_width(), 29.0));
+                        if ui.add(btn).clicked() {
+                            self.page = p;
+                        }
+                        ui.add_space(2.0);
+                    }
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new("MITNC-1.0 · 系统自带字体")
-                            .size(10.5)
+                        egui::RichText::new("MITNC-1.0 · 系统字体")
+                            .size(10.0)
                             .color(self.pal.muted),
                     );
                     ui.label(
-                        egui::RichText::new("qiqiangyushi / ctw-zh-studio")
-                            .size(10.5)
+                        egui::RichText::new("ctw-zh-studio")
+                            .size(10.0)
                             .color(self.pal.muted),
                     );
                 });
             });
 
-        // Top Bar
+        // Top Bar (strictly non-overlapping left controls + right theme icons)
         egui::TopBottomPanel::top("topbar")
             .frame(
                 egui::Frame::none()
                     .fill(self.pal.bg)
                     .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+                    .inner_margin(egui::Margin::symmetric(14.0, 9.0)),
             )
             .show(ctx, |ui| {
+                let total_w = ui.available_width();
+                let theme_reserve = 104.0_f32;
+                let left_w = (total_w - theme_reserve - 8.0).max(200.0);
+
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(tr.game_dir).strong());
-                    let cur_label = self
-                        .installs
-                        .get(self.selected_install)
-                        .map(|i| i.display_text())
-                        .or_else(|| self.game_dir.as_ref().map(|p| p.display().to_string()))
-                        .unwrap_or_else(|| "未选择游戏目录".to_string());
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 30.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(egui::RichText::new(tr.game_dir).strong());
+                            let cur_label = self
+                                .installs
+                                .get(self.selected_install)
+                                .map(|i| i.display_text())
+                                .or_else(|| self.game_dir.as_ref().map(|p| p.display().to_string()))
+                                .unwrap_or_else(|| "未选择游戏目录".to_string());
 
-                    let mut pick_idx: Option<usize> = None;
-                    egui::ComboBox::from_id_salt("game_dir_combo")
-                        .width(370.0)
-                        .selected_text(cur_label)
-                        .show_ui(ui, |ui| {
-                            for (i, inst) in self.installs.iter().enumerate() {
-                                if ui
-                                    .selectable_label(i == self.selected_install, inst.display_text())
-                                    .clicked()
-                                {
-                                    pick_idx = Some(i);
-                                }
-                            }
-                        });
-                    if let Some(i) = pick_idx {
-                        self.selected_install = i;
-                        let p = self.installs[i].path.clone();
-                        self.select_game(p);
-                        self.persist_game_dirs();
-                    }
+                            // Reserve width for the 4 action buttons on the right of the ComboBox
+                            let btn_reserve = 328.0_f32;
+                            let combo_w = (ui.available_width() - btn_reserve).clamp(120.0, 440.0);
 
-                    if ui.add(self.pill_btn(tr.deep_scan, false)).clicked() {
-                        self.rescan_games(true);
-                    }
-                    if ui.add(self.pill_btn(tr.browse, false)).clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            if let Some(inst) = inspect_install(&folder, "手动") {
-                                let key = folder.display().to_string().to_lowercase();
-                                if let Some(pos) = self.installs.iter().position(|x| x.path.display().to_string().to_lowercase() == key) {
-                                    self.selected_install = pos;
-                                } else {
-                                    self.installs.insert(0, inst);
-                                    self.selected_install = 0;
-                                }
-                                self.select_game(folder);
+                            let mut pick_idx: Option<usize> = None;
+                            egui::ComboBox::from_id_salt("game_dir_combo")
+                                .width(combo_w)
+                                .selected_text(cur_label)
+                                .show_ui(ui, |ui| {
+                                    for (i, inst) in self.installs.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(i == self.selected_install, inst.display_text())
+                                            .clicked()
+                                        {
+                                            pick_idx = Some(i);
+                                        }
+                                    }
+                                });
+                            if let Some(i) = pick_idx {
+                                self.selected_install = i;
+                                let p = self.installs[i].path.clone();
+                                self.select_game(p);
                                 self.persist_game_dirs();
-                            } else {
-                                self.log("所选目录不是有效的《打造世界》目录（需含 CraftWorld.exe 与 data/ 或 main.pak）。");
                             }
-                        }
-                    }
-                    if ui.add(self.pill_btn(tr.open_dir, false)).clicked() {
-                        if let Some(ref p) = self.game_dir {
-                            Self::open_in_explorer(p);
-                        }
-                    }
-                    if ui.add(self.pill_btn("重建索引", false)).clicked() {
-                        self.rebuild_all_index();
-                    }
+
+                            if ui.add(self.pill_btn(tr.deep_scan, false)).clicked() {
+                                self.rescan_games(true);
+                            }
+                            if ui.add(self.pill_btn(tr.browse, false)).clicked() {
+                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                    if let Some(inst) = inspect_install(&folder, "手动") {
+                                        let key = folder.display().to_string().to_lowercase();
+                                        if let Some(pos) = self.installs.iter().position(|x| x.path.display().to_string().to_lowercase() == key) {
+                                            self.selected_install = pos;
+                                        } else {
+                                            self.installs.insert(0, inst);
+                                            self.selected_install = 0;
+                                        }
+                                        self.select_game(folder);
+                                        self.persist_game_dirs();
+                                    } else {
+                                        self.log("所选目录不是有效的《打造世界》目录（需含 CraftWorld.exe 与 data/ 或 main.pak）。");
+                                    }
+                                }
+                            }
+                            if ui.add(self.pill_btn(tr.open_dir, false)).clicked() {
+                                if let Some(ref p) = self.game_dir {
+                                    Self::open_in_explorer(p);
+                                }
+                            }
+                            if ui.add(self.pill_btn("重建索引", false)).clicked() {
+                                self.rebuild_all_index();
+                            }
+                        },
+                    );
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.theme_icon_btn(ui, ctx, ThemeMode::System, 28.0, tr.tip_system);
-                        self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 28.0, tr.tip_dark);
-                        self.theme_icon_btn(ui, ctx, ThemeMode::Light, 28.0, tr.tip_light);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        self.theme_icon_btn(ui, ctx, ThemeMode::System, 26.0, tr.tip_system);
+                        self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 26.0, tr.tip_dark);
+                        self.theme_icon_btn(ui, ctx, ThemeMode::Light, 26.0, tr.tip_light);
                     });
                 });
             });

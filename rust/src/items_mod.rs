@@ -523,6 +523,25 @@ pub fn safe_unlock_binds(entries: &mut [BindEntry]) -> (usize, usize) {
     (unlocked_rows, skipped_conflict)
 }
 
+/// Flips every `false` attribute -> `true` directly in the current game's `resource_bind.xml`
+/// (including new DLC tags like `primalcraft` / `dlc_temples`), preserving all existing bindings.
+pub fn force_unlock_all_binds(entries: &mut [BindEntry]) -> usize {
+    let mut unlocked_rows = 0usize;
+    for e in entries.iter_mut() {
+        let mut changed = false;
+        for (_, v) in &mut e.attrs {
+            if !*v {
+                *v = true;
+                changed = true;
+            }
+        }
+        if changed {
+            unlocked_rows += 1;
+        }
+    }
+    unlocked_rows
+}
+
 pub fn unlock_binds_for_map(entries: &mut [BindEntry], map_key: &str) -> (usize, usize) {
     let mut unlocked = 0usize;
     let mut skipped_conflict = 0usize;

@@ -3,9 +3,9 @@ use eframe::egui;
 use crate::catalog::CATEGORIES;
 use crate::drops::{save_drop_target, DropItem, DropKind};
 use crate::items_mod::{
-    dlc_label, map_label, restore_resource_bind, restore_single_item_from_backup,
-    safe_unlock_binds, save_bind_entries, save_item_mod, unlock_binds_for_map, DLC_FILTERS,
-    MAP_FILTERS,
+    dlc_label, force_unlock_all_binds, map_label, restore_resource_bind,
+    restore_single_item_from_backup, safe_unlock_binds, save_bind_entries, save_item_mod,
+    unlock_binds_for_map, DLC_FILTERS, MAP_FILTERS,
 };
 use crate::extras::{
     component_param_cn, lua_script_hint, parse_component_fields, read_component_raw,
@@ -1935,17 +1935,23 @@ impl CtwApp {
                 ui.set_width(ui.available_width());
                 ui.label(
                     egui::RichText::new(
-                        "安全说明：直接用网上的旧版 2021 resource_bind.xml 覆盖 Steam 版会丢失 53 条新版本/primal_* 绑定，且强开 dlc_temples 互斥项会导致“双木桌/双木椅”配方冲突。",
+                        "原理：直接修改当前新版 data/resource_bind.xml 的限制开关（false→true），不覆盖任何旧文件，完整保留全部新版本绑定。",
                     )
                     .size(12.0)
-                    .color(self.pal.amber_text),
+                    .color(self.pal.muted),
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(self.pill_btn("安全全图解锁（跳过冲突项）", false)).clicked() {
+                    if ui.add(self.pill_btn("安全解锁（跳过冲突项）", false)).clicked() {
                         let (rows, skipped) = safe_unlock_binds(&mut self.bind_entries);
                         self.log(format!(
                             "已安全解锁 {rows} 条跨图绑定，自动跳过 {skipped} 条互斥冲突项（点击保存生效）。"
+                        ));
+                    }
+                    if ui.add(self.pill_btn("一键全改 true（含新版 DLC）", false)).clicked() {
+                        let rows = force_unlock_all_binds(&mut self.bind_entries);
+                        self.log(format!(
+                            "已将当前新版 resource_bind.xml 中 {rows} 条记录的所有开关改为 true（点击保存生效，可随时还原）。"
                         ));
                     }
                     if ui.add(self.primary_btn("保存 resource_bind.xml")).clicked() {
@@ -2054,47 +2060,64 @@ impl CtwApp {
                                 },
                             ))
                             .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        if let Some(t) = tid {
-                                            ui.image((t, egui::vec2(24.0, 24.0)));
-                                        }
-                                        ui.label(egui::RichText::new(&e.cn_name).strong().size(12.5));
-                                        ui.label(
-                                            egui::RichText::new(format!("({})", e.res))
-                                                .size(11.0)
-                                                .color(self.pal.muted),
-                                        );
-                                        if !e.conflict_note.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(format!("[!] {}", e.conflict_note))
-                                                    .size(11.0)
-                                                    .color(self.pal.amber_text),
-                                            );
-                                        }
+                                let is_dark = self.pal.is_dark;
+                                let true_fg = if is_dark {
+                                    egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
+                                } else {
+                                    egui::Color32::from_rgb(0x15, 0x80, 0x3D)
+                                };
+                                let true_bg = if is_dark {
+                                    egui::Color32::from_rgba_unmultiplied(0x4A, 0xDE, 0x80, 26)
+                                } else {
+                                    egui::Color32::from_rgb(0xDC, 0xFC, 0xE7)
+                                };
+                                ui.horizontal(|ui| {
+                                    if let Some(t) = tid {
+                                        ui.image((t, egui::vec2(22.0, 22.0)));
+                                    }
+                                    ui.add_sized(
+                                        [220.0, 20.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("{} ({})", e.cn_name, e.res))
+                                                .size(12.0)
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(if e.conflict_note.is_empty() {
+                                        format!("{} ({})", e.cn_name, e.res)
+                                    } else {
+                                        format!("{} ({})\n[!] {}", e.cn_name, e.res, e.conflict_note)
                                     });
-                                    ui.add_space(3.0);
+                                    if !e.conflict_note.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("[!] 冲突项")
+                                                .size(10.5)
+                                                .color(self.pal.amber_text),
+                                        )
+                                        .on_hover_text(e.conflict_note);
+                                    }
                                     egui::ScrollArea::horizontal()
                                         .id_salt(("bind_tags_h", idx))
                                         .auto_shrink([false, true])
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                ui.spacing_mut().item_spacing.x = 4.0;
                                                 for (k, v) in &mut e.attrs {
                                                     let lbl = format!("{k}={}", if *v { "true" } else { "false" });
-                                                    let fg = if *v {
-                                                        egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
+                                                    let (fg, bg) = if *v {
+                                                        (true_fg, true_bg)
                                                     } else {
-                                                        self.pal.muted
+                                                        (self.pal.muted, egui::Color32::TRANSPARENT)
                                                     };
                                                     if ui
                                                         .add(
                                                             egui::Button::new(egui::RichText::new(lbl).size(10.5).color(fg))
                                                                 .rounding(egui::Rounding::same(99.0))
-                                                                .fill(egui::Color32::TRANSPARENT)
+                                                                .fill(bg)
                                                                 .stroke(egui::Stroke::new(1.0_f32, self.pal.border)),
                                                         )
                                                         .clicked()
@@ -2106,7 +2129,7 @@ impl CtwApp {
                                         });
                                 });
                             });
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                     }
                 });
         });
