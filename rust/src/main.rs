@@ -317,7 +317,7 @@ pub fn get_window_hwnd(frame: &eframe::Frame) -> isize {
 }
 
 #[cfg(windows)]
-pub fn apply_qa_stealth_window(frame: &eframe::Frame) {
+pub fn ensure_qa_stealth_hwnd(hwnd: isize) -> (bool, i32) {
     #[link(name = "user32")]
     extern "system" {
         fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
@@ -338,22 +338,28 @@ pub fn apply_qa_stealth_window(frame: &eframe::Frame) {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
 
-    let hwnd = get_window_hwnd(frame);
     if hwnd == 0 {
-        return;
+        return (false, 0);
     }
+    let req_bits = WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
     unsafe {
         let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let next = (cur & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        if (cur & req_bits) == req_bits && (cur & WS_EX_APPWINDOW) == 0 {
+            return (false, cur);
+        }
+        let next = (cur & !WS_EX_APPWINDOW) | req_bits;
         let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
         // Alpha=1 keeps OpenGL swapchain actively rendering on-screen while invisible & click-through!
         let _ = SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
         let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        (true, GetWindowLongW(hwnd, GWL_EXSTYLE))
     }
 }
 
 #[cfg(not(windows))]
-pub fn apply_qa_stealth_window(_frame: &eframe::Frame) {}
+pub fn ensure_qa_stealth_hwnd(_hwnd: isize) -> (bool, i32) {
+    (false, 0)
+}
 
 #[cfg(not(windows))]
 pub fn get_window_hwnd(_frame: &eframe::Frame) -> isize {
@@ -380,9 +386,9 @@ fn main() -> eframe::Result<()> {
     let offscreen = args.iter().any(|a| a == "--offscreen");
 
     let title = if is_qa {
-        "CTW-ZHRust · v2.5.21 [AI后台检测空间]"
+        "CTW-ZHRust · v2.5.22 [AI后台检测空间]"
     } else {
-        "CTW-ZHRust · v2.5.21"
+        "CTW-ZHRust · v2.5.22"
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)

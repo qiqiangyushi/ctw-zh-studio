@@ -41,7 +41,7 @@ use ctw_core::xml_browser::{
 use crate::bridge::BridgeHandle;
 use crate::updater::{apply_downloaded_update, build_exe_url, check_latest_async, download_exe_async, open_url, DownloadMsg, UpdateResult, MIRRORS, RELEASES_URL, REPO_URL};
 use crate::{
-    apply_palette, apply_qa_stealth_window, apply_windows_titlebar, get_window_hwnd,
+    apply_palette, apply_windows_titlebar, ensure_qa_stealth_hwnd, get_window_hwnd,
     resolve_palette, save_config, AppConfig, Palette, ThemeMode,
 };
 
@@ -237,7 +237,7 @@ pub struct CtwApp {
     pending_viewport_size: Option<egui::Vec2>,
     pending_close: bool,
     last_viewport_size: [f32; 2],
-    qa_stealth_applied: bool,
+    qa_stealth_exstyle: i32,
     pub(crate) ui_refs: Vec<UiRefEntry>,
 }
 
@@ -251,9 +251,9 @@ impl CtwApp {
             )
         });
         let mut logs = vec![if is_qa {
-            "CTW-ZHRust v2.5.21 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
+            "CTW-ZHRust v2.5.22 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
         } else {
-            "欢迎使用 CTW-ZHRust v2.5.21（纯原生 Rust + egui，零 WebView）！".to_string()
+            "欢迎使用 CTW-ZHRust v2.5.22（纯原生 Rust + egui，零 WebView）！".to_string()
         }];
         if let Some(bl) = bridge_log {
             logs.push(bl);
@@ -395,7 +395,7 @@ impl CtwApp {
             pending_viewport_size: None,
             pending_close: false,
             last_viewport_size: [1200.0, 760.0],
-            qa_stealth_applied: false,
+            qa_stealth_exstyle: 0,
             ui_refs: Vec::new(),
         };
         app.rescan_games(false);
@@ -999,9 +999,9 @@ impl eframe::App for CtwApp {
         if self.last_hwnd == 0 {
             self.last_hwnd = get_window_hwnd(frame);
         }
-        if self.is_qa && !self.qa_stealth_applied && self.last_hwnd != 0 {
-            apply_qa_stealth_window(frame);
-            self.qa_stealth_applied = true;
+        if self.is_qa && self.last_hwnd != 0 {
+            let (_applied, ex) = ensure_qa_stealth_hwnd(self.last_hwnd);
+            self.qa_stealth_exstyle = ex;
         }
         let sr = ctx.screen_rect();
         self.last_viewport_size = [sr.width(), sr.height()];
@@ -1051,7 +1051,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.21").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.22").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1460,7 +1460,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.21", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.22", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -3716,6 +3716,7 @@ impl CtwApp {
             "version": env!("CARGO_PKG_VERSION"),
             "space": if self.is_qa { "qa" } else { "user" },
             "read_only": self.is_qa,
+            "stealth_exstyle": format!("0x{:08X}", self.qa_stealth_exstyle),
             "window_size": self.last_viewport_size,
             "page_ref": meta.ref_id,
             "page_key": meta.page_key,
