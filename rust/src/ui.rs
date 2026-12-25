@@ -258,9 +258,9 @@ impl CtwApp {
             )
         });
         let mut logs = vec![if is_qa {
-            "CTW-ZHRust v2.5.23 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
+            concat!("CTW-ZHRust v", env!("CARGO_PKG_VERSION"), " [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。").to_string()
         } else {
-            "欢迎使用 CTW-ZHRust v2.5.23（纯原生 Rust + egui，零 WebView）！".to_string()
+            concat!("欢迎使用 CTW-ZHRust v", env!("CARGO_PKG_VERSION"), "（纯原生 Rust + egui，零 WebView）！").to_string()
         }];
         if let Some(bl) = bridge_log {
             logs.push(bl);
@@ -1059,7 +1059,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.23").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1468,7 +1468,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.23", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, concat!("v", env!("CARGO_PKG_VERSION")), &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }

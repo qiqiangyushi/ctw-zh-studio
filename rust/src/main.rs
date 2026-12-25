@@ -386,9 +386,9 @@ fn main() -> eframe::Result<()> {
     let offscreen = args.iter().any(|a| a == "--offscreen");
 
     let title = if is_qa {
-        "CTW-ZHRust · v2.5.23 [AI后台检测空间]"
+        concat!("CTW-ZHRust · v", env!("CARGO_PKG_VERSION"), " [AI后台检测空间]")
     } else {
-        "CTW-ZHRust · v2.5.23"
+        concat!("CTW-ZHRust · v", env!("CARGO_PKG_VERSION"))
     };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
