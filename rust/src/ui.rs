@@ -204,7 +204,7 @@ impl CtwApp {
         let bridge_log = bridge.as_ref().map(|b| {
             format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.10（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.11（纯原生 Rust + egui，零 WebView）！".to_string()];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -816,7 +816,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.10").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.11").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1196,7 +1196,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.10", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.11", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -3332,6 +3332,15 @@ impl CtwApp {
                 let target = req.get("page").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(p) = Self::resolve_page_token(target) {
                     self.page = p;
+                    match p {
+                        Page::ItemsMod if self.imod_items.is_empty() || self.bind_entries.is_empty() => {
+                            self.reload_items_mod();
+                        }
+                        Page::DropsEditor if self.drop_targets.is_empty() => {
+                            self.reload_drops_mode(false);
+                        }
+                        _ => {}
+                    }
                     let meta = page_meta(Self::page_index(p));
                     self.log(format!("AI 桥接已切换到 {} ({})", meta.title, meta.ref_id));
                     serde_json::json!({ "ok": true, "page_ref": meta.ref_id, "page_key": meta.page_key })
@@ -3377,6 +3386,9 @@ impl CtwApp {
                         }
                     }
                     "bind" => {
+                        if self.bind_entries.is_empty() {
+                            self.reload_items_mod();
+                        }
                         self.page = Page::ItemsMod;
                         self.imod_tab = 1;
                         self.bind_filter = 0;
@@ -3386,6 +3398,9 @@ impl CtwApp {
                         serde_json::json!({ "ok": true, "page_ref": "@p7", "filter": id_q })
                     }
                     _ => {
+                        if self.imod_items.is_empty() {
+                            self.reload_items_mod();
+                        }
                         self.page = Page::ItemsMod;
                         self.imod_tab = 0;
                         self.imod_cat = "all";
