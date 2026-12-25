@@ -778,8 +778,14 @@ impl CtwApp {
             }
             let idx = self.drop_selected.min(self.drop_targets.len() - 1);
             let kind = self.drop_targets[idx].kind;
-            let disp = self.drop_targets[idx].display_name.clone();
+            let raw_disp = self.drop_targets[idx].display_name.clone();
             let tname = self.drop_targets[idx].name.clone();
+            let disp = if raw_disp == tname {
+                let cn = self.item_cn(&tname).to_string();
+                if !cn.is_empty() && cn != tname { cn } else { raw_disp }
+            } else {
+                raw_disp
+            };
             let fname = self.drop_targets[idx].file_name.clone();
             let tgt_icon_path = self.drop_targets[idx].icon_path.clone();
             let tgt_tid = tgt_icon_path.as_deref().and_then(|p| self.get_path_icon(ctx, p));

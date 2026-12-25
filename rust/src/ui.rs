@@ -10,6 +10,7 @@ use crate::extras::{
     list_component_files, list_lua_scripts, load_tech_trees_lang, read_tech_params, CompField,
     TechParams, TechTreeFile,
 };
+use crate::help::{format_ai_ref, page_meta};
 use crate::index::{load_or_build_core_index, load_or_build_drop_index, rebuild_full_index};
 use crate::items_mod::{load_bind_entries, load_item_mods, BindEntry, ItemModEntry};
 use crate::profile::{
@@ -65,6 +66,7 @@ pub struct CtwApp {
     pub(crate) cfg: AppConfig,
     pub(crate) pal: Palette,
     page: Page,
+    show_page_help: bool,
     installs: Vec<GameInstall>,
     selected_install: usize,
     pub(crate) game_dir: Option<PathBuf>,
@@ -198,10 +200,11 @@ impl CtwApp {
             cfg,
             pal,
             page: Page::Overview,
+            show_page_help: false,
             installs: Vec::new(),
             selected_install: 0,
             game_dir: None,
-            logs: vec!["欢迎使用 CTW-ZHRust v2.5.8（纯原生 Rust + egui，零 WebView）！".to_string()],
+            logs: vec!["欢迎使用 CTW-ZHRust v2.5.9（纯原生 Rust + egui，零 WebView）！".to_string()],
             toast: String::new(),
             catalog: Vec::new(),
             catalog_map: HashMap::new(),
@@ -797,7 +800,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.8").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.9").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1000,39 +1003,225 @@ impl eframe::App for CtwApp {
                     .fill(self.pal.bg)
                     .inner_margin(egui::Margin::same(14.0)),
             )
-            .show(ctx, |ui| match self.page {
-                Page::Overview => self.draw_overview(ui),
-                Page::ExpLevels => self.draw_exp_levels(ui),
-                Page::TechTree => self.draw_tech_tree_page(ui, ctx),
-                Page::WorkerSkills => self.draw_worker_skills(ui),
-                Page::Multipliers => self.draw_multipliers(ui),
-                Page::DropsEditor => {
-                    if self.drop_targets.is_empty() && self.game_dir.is_some() {
-                        self.reload_drops();
+            .show(ctx, |ui| {
+                self.draw_page_ref_and_help_bar(ui, ctx);
+                match self.page {
+                    Page::Overview => self.draw_overview(ui),
+                    Page::ExpLevels => self.draw_exp_levels(ui),
+                    Page::TechTree => self.draw_tech_tree_page(ui, ctx),
+                    Page::WorkerSkills => self.draw_worker_skills(ui),
+                    Page::Multipliers => self.draw_multipliers(ui),
+                    Page::DropsEditor => {
+                        if self.drop_targets.is_empty() && self.game_dir.is_some() {
+                            self.reload_drops();
+                        }
+                        self.draw_drops_editor(ui, ctx);
                     }
-                    self.draw_drops_editor(ui, ctx);
-                }
-                Page::ItemsMod => {
-                    if self.imod_items.is_empty() && self.bind_entries.is_empty() && self.game_dir.is_some() {
-                        self.reload_items_mod();
+                    Page::ItemsMod => {
+                        if self.imod_items.is_empty() && self.bind_entries.is_empty() && self.game_dir.is_some() {
+                            self.reload_items_mod();
+                        }
+                        self.draw_items_mod_page(ui, ctx);
                     }
-                    self.draw_items_mod_page(ui, ctx);
-                }
-                Page::BackpackRewards => self.draw_backpack_rewards(ui, ctx),
-                Page::Extras => {
-                    if self.comp_files.is_empty() && self.lua_files.is_empty() && self.game_dir.is_some() {
-                        self.reload_extras();
+                    Page::BackpackRewards => self.draw_backpack_rewards(ui, ctx),
+                    Page::Extras => {
+                        if self.comp_files.is_empty() && self.lua_files.is_empty() && self.game_dir.is_some() {
+                            self.reload_extras();
+                        }
+                        self.draw_extras_page(ui);
                     }
-                    self.draw_extras_page(ui);
+                    Page::SaveEditor => self.draw_save_editor(ui, ctx),
+                    Page::Dwarves => self.draw_dwarves(ui, ctx),
+                    Page::Settings => self.draw_settings(ui, ctx),
                 }
-                Page::SaveEditor => self.draw_save_editor(ui, ctx),
-                Page::Dwarves => self.draw_dwarves(ui, ctx),
-                Page::Settings => self.draw_settings(ui, ctx),
             });
     }
 }
 
 impl CtwApp {
+    fn page_index(p: Page) -> usize {
+        match p {
+            Page::Overview => 0,
+            Page::ExpLevels => 1,
+            Page::TechTree => 2,
+            Page::WorkerSkills => 3,
+            Page::Multipliers => 4,
+            Page::DropsEditor => 5,
+            Page::ItemsMod => 6,
+            Page::BackpackRewards => 7,
+            Page::Extras => 8,
+            Page::SaveEditor => 9,
+            Page::Dwarves => 10,
+            Page::Settings => 11,
+        }
+    }
+
+    fn current_ai_state_summary(&self) -> String {
+        match self.page {
+            Page::DropsEditor => {
+                if let Some(t) = self.drop_targets.get(self.drop_selected) {
+                    let items: Vec<String> = t.items.iter().map(|d| d.format_token()).collect();
+                    format!(
+                        "kind={:?}, target={} ({}), file={}, extract={}, items={}",
+                        t.kind,
+                        t.name,
+                        t.display_name,
+                        t.file_name,
+                        t.extract,
+                        items.join(",")
+                    )
+                } else {
+                    "target=none".to_string()
+                }
+            }
+            Page::ItemsMod => {
+                if self.imod_tab == 0 {
+                    if let Some(it) = self.imod_items.get(self.imod_selected) {
+                        format!(
+                            "tab=props, item={} ({}), file={}, dlc={}, shop={}/{}, props={}",
+                            it.name,
+                            it.cn_name,
+                            it.file_name,
+                            it.dlc,
+                            it.shop_count,
+                            it.shop_cost,
+                            it.properties
+                        )
+                    } else {
+                        "tab=props, item=none".to_string()
+                    }
+                } else {
+                    format!(
+                        "tab=resource_bind, total={}, map_filter={}, search={}",
+                        self.bind_entries.len(),
+                        self.bind_map_filter,
+                        self.bind_search
+                    )
+                }
+            }
+            Page::TechTree => {
+                let fname = self
+                    .tech_trees
+                    .get(self.tech_tree_idx)
+                    .map(|t| t.file_name.as_str())
+                    .unwrap_or("none");
+                format!(
+                    "tree={fname}, view_mode={}, selected={:?}",
+                    self.tech_tree_view_mode, self.tech_selected_node
+                )
+            }
+            Page::Extras => {
+                if self.extra_tab == 0 {
+                    let f = self.comp_files.get(self.comp_selected).map(|s| s.as_str()).unwrap_or("none");
+                    format!("tab=components, file={f}")
+                } else {
+                    let f = self.lua_files.get(self.lua_selected).map(|s| s.as_str()).unwrap_or("none");
+                    format!("tab=lua, file={f}")
+                }
+            }
+            Page::SaveEditor | Page::Dwarves => {
+                let s = self
+                    .sav_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                format!("save={s}, dwarves={}, sel_dwarf={}", self.dwarves.len(), self.selected_dwarf)
+            }
+            Page::WorkerSkills => format!(
+                "worker_fields={}, skill_fields={}, profile_saved={}",
+                self.worker_vals.len(),
+                self.skill_vals.len(),
+                !self.mod_profile.is_empty()
+            ),
+            Page::ExpLevels => format!(
+                "levels={}, mode={}, scope={}",
+                self.levels.len(),
+                self.lv_curve_mode,
+                self.lv_batch_scope
+            ),
+            _ => format!("catalog={}", self.catalog.len()),
+        }
+    }
+
+    fn draw_page_ref_and_help_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p_idx = Self::page_index(self.page);
+        let meta = page_meta(p_idx);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            egui::Frame::none()
+                .fill(self.pal.pill_bg)
+                .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
+                .rounding(egui::Rounding::same(99.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} · {}", meta.ref_id, meta.title))
+                            .size(11.0)
+                            .color(self.pal.muted),
+                    );
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(self.pill_btn("? 帮助", self.show_page_help))
+                    .on_hover_text("展开/收起当前页面的功能说明与操作例子")
+                    .clicked()
+                {
+                    self.show_page_help = !self.show_page_help;
+                }
+                if ui
+                    .add(self.pill_btn("AI 定位", false))
+                    .on_hover_text("类似 ego-browser 的 @ref：复制当前页面、源码函数、数据文件与选中项给 AI，省 Token 快速定位")
+                    .clicked()
+                {
+                    let gdir = self
+                        .game_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    let state = self.current_ai_state_summary();
+                    let snippet = format_ai_ref(p_idx, "v2.5.9", &gdir, &state);
+                    ctx.copy_text(snippet);
+                    self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
+                }
+            });
+        });
+
+        if self.show_page_help {
+            ui.add_space(4.0);
+            self.card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} 帮助 · {} ({})", meta.ref_id, meta.title, meta.page_key))
+                            .strong()
+                            .color(self.pal.amber_text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("收起").clicked() {
+                            self.show_page_help = false;
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(format!("作用：{}", meta.what)).size(12.0));
+                ui.label(egui::RichText::new(meta.controls).size(12.0).color(self.pal.muted));
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new("常见例子：").strong().size(12.0));
+                for ex in meta.examples {
+                    ui.label(egui::RichText::new(format!("• {ex}")).size(12.0));
+                }
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(format!("源码位置：{}  |  业务：{}", meta.ui_loc, meta.logic_loc))
+                        .size(10.5)
+                        .color(self.pal.muted),
+                );
+            });
+        }
+        ui.add_space(6.0);
+    }
+
     fn draw_overview(&mut self, ui: &mut egui::Ui) {
         ui.heading(strings(self.cfg.lang).overview_title);
         ui.add_space(6.0);
