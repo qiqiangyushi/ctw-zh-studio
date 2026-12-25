@@ -196,6 +196,7 @@ pub struct CtwApp {
     // Local MCP / AI bridge
     bridge: Option<BridgeHandle>,
     last_bridge_sync: Option<std::time::Instant>,
+    mcp_show_real_path: bool,
 }
 
 impl CtwApp {
@@ -204,7 +205,7 @@ impl CtwApp {
         let bridge_log = bridge.as_ref().map(|b| {
             format!("已启用 AI & MCP 本地桥接：127.0.0.1:{}（仅本机 Token 访问）", b.port)
         });
-        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.11（纯原生 Rust + egui，零 WebView）！".to_string()];
+        let mut logs = vec!["欢迎使用 CTW-ZHRust v2.5.12（纯原生 Rust + egui，零 WebView）！".to_string()];
         if let Some(bl) = bridge_log {
             logs.push(bl);
         }
@@ -319,6 +320,7 @@ impl CtwApp {
             last_titlebar_dark: None,
             bridge,
             last_bridge_sync: None,
+            mcp_show_real_path: false,
         };
         app.rescan_games(false);
         app.refresh_saves();
@@ -816,7 +818,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.11").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.12").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -901,7 +903,7 @@ impl eframe::App for CtwApp {
                 });
             });
 
-        // Top Bar (strictly non-overlapping left controls + right theme icons)
+        // Top Bar: pin 3 theme icons on the right FIRST so long paths can NEVER push them off-screen
         egui::TopBottomPanel::top("topbar")
             .frame(
                 egui::Frame::none()
@@ -910,42 +912,68 @@ impl eframe::App for CtwApp {
                     .inner_margin(egui::Margin::symmetric(14.0, 9.0)),
             )
             .show(ctx, |ui| {
-                let total_w = ui.available_width();
-                let theme_reserve = 104.0_f32;
-                let left_w = (total_w - theme_reserve - 8.0).max(200.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // Right-pinned theme mode icons (always visible at any window width)
+                    self.theme_icon_btn(ui, ctx, ThemeMode::System, 26.0, tr.tip_system);
+                    self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 26.0, tr.tip_dark);
+                    self.theme_icon_btn(ui, ctx, ThemeMode::Light, 26.0, tr.tip_light);
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
 
-                ui.horizontal(|ui| {
+                    // Left area occupies ONLY the remaining width and truncates long game paths
+                    let rem_w = ui.available_width().max(180.0);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(left_w, 30.0),
+                        egui::vec2(rem_w, 28.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            ui.set_max_width(rem_w);
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(egui::RichText::new(tr.game_dir).strong());
-                            let cur_label = self
+
+                            let full_label = self
                                 .installs
                                 .get(self.selected_install)
                                 .map(|i| i.display_text())
                                 .or_else(|| self.game_dir.as_ref().map(|p| p.display().to_string()))
                                 .unwrap_or_else(|| "未选择游戏目录".to_string());
 
-                            // Reserve width for the 4 action buttons on the right of the ComboBox
-                            let btn_reserve = 328.0_f32;
-                            let combo_w = (ui.available_width() - btn_reserve).clamp(120.0, 440.0);
+                            // Strictly reserve room for the 4 action buttons + label so ComboBox never overflows
+                            let btn_reserve = 336.0_f32;
+                            let combo_w = (ui.available_width() - btn_reserve).clamp(110.0, 420.0);
+                            let max_chars = ((combo_w / 7.2) as usize).max(12);
+                            let short_label = if full_label.chars().count() > max_chars {
+                                let head: String = full_label.chars().take(max_chars.saturating_sub(1)).collect();
+                                format!("{head}…")
+                            } else {
+                                full_label.clone()
+                            };
 
                             let mut pick_idx: Option<usize> = None;
-                            egui::ComboBox::from_id_salt("game_dir_combo")
-                                .width(combo_w)
-                                .selected_text(cur_label)
-                                .show_ui(ui, |ui| {
-                                    for (i, inst) in self.installs.iter().enumerate() {
-                                        if ui
-                                            .selectable_label(i == self.selected_install, inst.display_text())
-                                            .clicked()
-                                        {
-                                            pick_idx = Some(i);
-                                        }
-                                    }
-                                });
+                            let cb_resp = ui.allocate_ui_with_layout(
+                                egui::vec2(combo_w, 26.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("game_dir_combo")
+                                        .width(combo_w)
+                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                        .selected_text(short_label)
+                                        .show_ui(ui, |ui| {
+                                            for (i, inst) in self.installs.iter().enumerate() {
+                                                if ui
+                                                    .selectable_label(i == self.selected_install, inst.display_text())
+                                                    .clicked()
+                                                {
+                                                    pick_idx = Some(i);
+                                                }
+                                            }
+                                        })
+                                        .response
+                                },
+                            );
+                            cb_resp.inner.on_hover_text(full_label);
+
                             if let Some(i) = pick_idx {
                                 self.selected_install = i;
                                 let p = self.installs[i].path.clone();
@@ -983,13 +1011,6 @@ impl eframe::App for CtwApp {
                             }
                         },
                     );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        self.theme_icon_btn(ui, ctx, ThemeMode::System, 26.0, tr.tip_system);
-                        self.theme_icon_btn(ui, ctx, ThemeMode::Dark, 26.0, tr.tip_dark);
-                        self.theme_icon_btn(ui, ctx, ThemeMode::Light, 26.0, tr.tip_light);
-                    });
                 });
             });
 
@@ -1196,7 +1217,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.11", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.12", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -3145,28 +3166,54 @@ impl CtwApp {
 
                 let mcp_exe = Self::detect_mcp_exe_path();
                 let mcp_exists = mcp_exe.is_file();
-                let mcp_disp = mcp_exe.to_string_lossy().replace('\\', "/");
+                let mcp_real = mcp_exe.to_string_lossy().replace('\\', "/");
+                let mcp_placeholder = "<你的程序目录>/ctw-mcp.exe";
+                let mcp_preview = if self.mcp_show_real_path {
+                    mcp_real.as_str()
+                } else {
+                    mcp_placeholder
+                };
                 ui.add_space(4.0);
                 let bridge_status = if let Some(ref b) = self.bridge {
-                    format!("桥接在线：http://127.0.0.1:{}（已启用 Token 校验）", b.port)
+                    format!("桥接在线：http://127.0.0.1:{}（已启用本机 Token 校验）", b.port)
                 } else {
                     "桥接未启动（可在上方勾选并重启）".to_string()
                 };
                 ui.label(egui::RichText::new(bridge_status).size(12.0));
                 ui.label(
                     egui::RichText::new(format!(
-                        "MCP 程序：{mcp_disp} ({})",
+                        "MCP 程序：{}（{}，自动识别同目录，每人电脑路径不同）",
+                        if self.mcp_show_real_path { mcp_real.as_str() } else { "ctw-mcp.exe" },
                         if mcp_exists { "已找到" } else { "未找到，请与 CTW-ZHRust.exe 放同目录" }
                     ))
                     .size(11.5)
                     .color(if mcp_exists { self.pal.ink } else { self.pal.amber_text }),
                 );
-                ui.add_space(6.0);
+                ui.checkbox(&mut self.mcp_show_real_path, "预览显示本机真实路径（默认脱敏，方便截图分享）");
+                ui.add_space(4.0);
 
-                let mcp_json = serde_json::to_string_pretty(&serde_json::json!({
+                let mcp_json_preview = serde_json::to_string_pretty(&serde_json::json!({
                     "mcpServers": {
                         "ctw": {
-                            "command": mcp_disp,
+                            "command": mcp_preview,
+                            "args": []
+                        }
+                    }
+                }))
+                .unwrap_or_default();
+                let mcp_json_local = serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        "ctw": {
+                            "command": mcp_real,
+                            "args": []
+                        }
+                    }
+                }))
+                .unwrap_or_default();
+                let mcp_json_template = serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        "ctw": {
+                            "command": mcp_placeholder,
                             "args": []
                         }
                     }
@@ -3180,7 +3227,7 @@ impl CtwApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new(&mcp_json)
+                            egui::RichText::new(&mcp_json_preview)
                                 .monospace()
                                 .size(11.0)
                                 .color(egui::Color32::from_rgb(0xE5, 0xE7, 0xEB)),
@@ -3188,9 +3235,13 @@ impl CtwApp {
                     });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(self.primary_btn("复制 MCP 配置 JSON")).clicked() {
-                        ctx.copy_text(mcp_json.clone());
-                        self.log("已复制通用 MCP 配置 JSON，粘贴到任意支持 MCP 的 AI 客户端即可使用。");
+                    if ui.add(self.primary_btn("复制本机可用 MCP 配置")).clicked() {
+                        ctx.copy_text(mcp_json_local);
+                        self.log("已复制本机实际路径的 MCP 配置到剪贴板（仅本机使用，不会上传）。");
+                    }
+                    if ui.add(self.pill_btn("复制通用模板（脱敏）", false)).clicked() {
+                        ctx.copy_text(mcp_json_template);
+                        self.log("已复制脱敏通用模板（含 <你的程序目录> 占位符），可直接分享给其他人。");
                     }
                     if ui.add(self.pill_btn("复制 AI 调用示例", false)).clicked() {
                         let demo = "请先调用 ctw_status 检查我的《打造世界》目录和桥接状态，然后帮我把骑士剑改成吸血20%且攻击x3，再切到物品与属性页定位骑士剑给我看。";
@@ -3207,7 +3258,7 @@ impl CtwApp {
                             }))
                             .unwrap_or_default();
                             ctx.copy_text(info);
-                            self.log("已复制本地 HTTP 桥接地址与 Token（仅限本机访问）。");
+                            self.log("已复制本地 HTTP 桥接地址与 Token（仅限本机访问，勿公开截图）。");
                         }
                     }
                 });
