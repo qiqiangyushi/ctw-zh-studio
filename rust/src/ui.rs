@@ -37,6 +37,9 @@ use ctw_core::tweaker::{
 };
 use std::sync::mpsc::Receiver;
 use ctw_core::i18n::{strings, Lang};
+use ctw_core::workshop::{
+    export_workshop_mod, WorkshopExportOptions, WorkshopPreset,
+};
 use ctw_core::xml_browser::{
     list_data_xml_files, parse_xml_doc, read_xml_raw, XmlBackupInfo, XmlDoc, XmlFileInfo,
 };
@@ -190,6 +193,12 @@ pub struct CtwApp {
     craft_bench_eff: String,
     craft_ftp_ing: String,
     craft_ftp_ratio: String,
+    ws_preset: WorkshopPreset,
+    ws_mod_name: String,
+    ws_title_cn: String,
+    ws_title_en: String,
+    ws_author: String,
+    ws_version: String,
 
     mul_extract: String,
     mul_bdrop: String,
@@ -373,6 +382,12 @@ impl CtwApp {
             craft_bench_eff: "10".to_string(),
             craft_ftp_ing: "1".to_string(),
             craft_ftp_ratio: "1".to_string(),
+            ws_preset: WorkshopPreset::Turbo,
+            ws_mod_name: WorkshopPreset::Turbo.default_mod_name().to_string(),
+            ws_title_cn: WorkshopPreset::Turbo.default_title_cn().to_string(),
+            ws_title_en: WorkshopPreset::Turbo.default_title_en().to_string(),
+            ws_author: "YourName".to_string(),
+            ws_version: "1.000".to_string(),
             mul_extract: init_me,
             mul_bdrop: init_mb,
             mul_cdrop: init_mc,
@@ -1540,6 +1555,10 @@ impl CtwApp {
     fn draw_overview(&mut self, ui: &mut egui::Ui) {
         ui.heading(strings(self.cfg.lang).overview_title);
         ui.add_space(6.0);
+        let sa_ov = egui::ScrollArea::vertical()
+            .id_salt("overview_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
 
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1673,10 +1692,78 @@ impl CtwApp {
         ui.add_space(10.0);
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("导出 Steam 创意工坊 Mod 包（纯数据，不含 .exe / 个人路径）").strong());
+            ui.label(
+                egui::RichText::new("选「当前游戏改动」打包你现在的全部修改；选「轻度版 / 爽玩版」基于原版备份生成干净 Mod，不改动你当前游戏目录。")
+                    .size(11.0)
+                    .color(self.pal.muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("预设档位：");
+                for pr in [WorkshopPreset::Current, WorkshopPreset::Lite, WorkshopPreset::Turbo] {
+                    if ui.add(self.pill_btn(pr.label_cn(), self.ws_preset == pr)).clicked() {
+                        self.ws_preset = pr;
+                        self.ws_mod_name = pr.default_mod_name().to_string();
+                        self.ws_title_cn = pr.default_title_cn().to_string();
+                        self.ws_title_en = pr.default_title_en().to_string();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("ws_export_grid").num_columns(4).spacing([8.0, 5.0]).show(ui, |ui| {
+                ui.label("模组文件夹名:");
+                ui.add(egui::TextEdit::singleline(&mut self.ws_mod_name).desired_width(150.0));
+                ui.label("版本号:");
+                ui.add(egui::TextEdit::singleline(&mut self.ws_version).desired_width(72.0));
+                ui.end_row();
+
+                ui.label("中文标题:");
+                ui.add(egui::TextEdit::singleline(&mut self.ws_title_cn).desired_width(230.0));
+                ui.label("作者:");
+                ui.add(egui::TextEdit::singleline(&mut self.ws_author).desired_width(110.0));
+                ui.end_row();
+
+                ui.label("英文标题:");
+                ui.add(egui::TextEdit::singleline(&mut self.ws_title_en).desired_width(230.0));
+                ui.label("");
+                ui.label("");
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let b_pick = ui.add(self.pill_btn("导出到选择目录...", false));
+                self.reg_ref("@b_ws_export_pick", "button", "导出创意工坊Mod到目录", b_pick.rect);
+                if b_pick.clicked() {
+                    if let Some(ref gdir) = self.game_dir.clone() {
+                        if let Some(parent) = rfd::FileDialog::new().set_title("选择 Mod 导出父目录").pick_folder() {
+                            self.run_workshop_export(gdir, &parent);
+                        }
+                    } else {
+                        self.log("[提示] 请先扫描或选择《打造世界》游戏目录。");
+                    }
+                }
+                let b_mods = ui.add(self.primary_btn("一键导出到游戏 mods\\ 目录"));
+                self.reg_ref("@b_ws_export_mods", "button", "一键导出到游戏mods目录", b_mods.rect);
+                if b_mods.clicked() {
+                    if let Some(ref gdir) = self.game_dir.clone() {
+                        let mods_dir = gdir.join("mods");
+                        let _ = std::fs::create_dir_all(&mods_dir);
+                        self.run_workshop_export(gdir, &mods_dir);
+                    } else {
+                        self.log("[提示] 请先扫描或选择《打造世界》游戏目录。");
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(egui::RichText::new(strings(self.cfg.lang).log_title).strong());
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
-                .max_height(ui.available_height() - 10.0)
+                .max_height(180.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     for line in &self.logs {
@@ -1684,6 +1771,55 @@ impl CtwApp {
                     }
                 });
         });
+        });
+        self.reg_ref("@s_overview", "scroll", "总览页滚动区", sa_ov.inner_rect);
+    }
+
+    fn run_workshop_export(&mut self, game_dir: &std::path::Path, target_parent: &std::path::Path) {
+        let icon_bytes = Self::build_workshop_icon_640();
+        let opts = WorkshopExportOptions {
+            preset: self.ws_preset,
+            mod_name: self.ws_mod_name.clone(),
+            title_cn: self.ws_title_cn.clone(),
+            title_en: self.ws_title_en.clone(),
+            author: self.ws_author.clone(),
+            version: self.ws_version.clone(),
+        };
+        match export_workshop_mod(game_dir, target_parent, &opts, icon_bytes.as_deref()) {
+            Ok(res) => {
+                self.log(format!(
+                    "已导出创意工坊 Mod 包：{}（共 {} 个文件，{} KB，预设：{}）",
+                    res.out_dir.display(),
+                    res.file_count,
+                    res.total_kb,
+                    self.ws_preset.label_cn()
+                ));
+            }
+            Err(e) => self.log(format!("[导出 Mod 失败] {e}")),
+        }
+    }
+
+    fn build_workshop_icon_640() -> Option<Vec<u8>> {
+        let raw = include_bytes!("../assets/icon.png");
+        let img = image::load_from_memory(raw).ok()?.to_rgba8();
+        let resized =
+            image::imageops::resize(&img, 460, 460, image::imageops::FilterType::Lanczos3);
+        let mut canvas = image::RgbaImage::from_pixel(640, 640, image::Rgba([253, 246, 236, 255]));
+        let border = image::Rgba([234, 88, 12, 255]);
+        for y in 14..626u32 {
+            for x in 14..626u32 {
+                if x < 28 || x >= 612 || y < 28 || y >= 612 {
+                    canvas.put_pixel(x, y, border);
+                }
+            }
+        }
+        image::imageops::overlay(&mut canvas, &resized, 90, 90);
+        let mut buf = Vec::new();
+        let mut cur = std::io::Cursor::new(&mut buf);
+        image::DynamicImage::ImageRgba8(canvas)
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .ok()?;
+        Some(buf)
     }
 
     fn draw_exp_levels(&mut self, ui: &mut egui::Ui) {
