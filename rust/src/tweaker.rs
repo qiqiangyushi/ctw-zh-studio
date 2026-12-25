@@ -965,6 +965,44 @@ pub fn apply_multipliers(
     Ok(())
 }
 
+/// Inspects live game files vs `data_backup_orig` to give a quick honest hint
+/// of whether extract/drop/recipe multipliers are currently active on disk.
+pub fn detect_applied_multipliers_hint(game_dir: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    let grab = |path: &Path, re_str: &str| -> Option<String> {
+        let txt = read_utf8(path).ok()?;
+        let re = Regex::new(re_str).ok()?;
+        re.captures(&txt).map(|c| c[1].to_string())
+    };
+    let cur_blk = game_dir.join("data").join("blocks.xml");
+    let orig_blk = game_dir.join("data_backup_orig").join("blocks.xml");
+    if let (Some(c), Some(o)) = (
+        grab(&cur_blk, r#"<block\s+name="dirt"[^>]*\bextract="([0-9.]+)""#),
+        grab(&orig_blk, r#"<block\s+name="dirt"[^>]*\bextract="([0-9.]+)""#),
+    ) {
+        parts.push(format!("挖矿 dirt.extract={c}（原版 {o}）"));
+    }
+    if let (Some(c), Some(o)) = (
+        grab(&cur_blk, r#"<block\s+name="dirt"[^>]*\bresource="([^",]+)"#),
+        grab(&orig_blk, r#"<block\s+name="dirt"[^>]*\bresource="([^",]+)"#),
+    ) {
+        parts.push(format!("掉落 dirt={c}（原版 {o}）"));
+    }
+    let cur_rec = game_dir.join("data").join("recipes.xml");
+    let orig_rec = game_dir.join("data_backup_orig").join("recipes.xml");
+    if let (Some(c), Some(o)) = (
+        grab(&cur_rec, r#"<recipe\s+name="torch"[^>]*\bproduce="([^"]+)""#),
+        grab(&orig_rec, r#"<recipe\s+name="torch"[^>]*\bproduce="([^"]+)""#),
+    ) {
+        parts.push(format!("合成 torch={c}（原版 {o}）"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  |  "))
+    }
+}
+
 // ---------- Magic spells (items*.xml with use_mana=) ----------
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MagicSpellEntry {

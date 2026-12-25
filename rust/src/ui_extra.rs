@@ -39,7 +39,11 @@ impl CtwApp {
                     if ui.add(self.primary_btn("保存科技参数")).clicked() {
                         if let Some(ref p) = self.game_dir.clone() {
                             match save_tech_params(p, &self.tech_params) {
-                                Ok(()) => self.log("已保存科技树参数（world.xml / freetoplay.xml / craft_resources_1,10.xml）。"),
+                                Ok(()) => {
+                                    self.mod_profile.tech_params = Some(self.tech_params.clone());
+                                    let _ = ctw_core::profile::save_profile(&self.mod_profile);
+                                    self.log("已保存科技树参数（并同步到方案快照）。");
+                                }
                                 Err(e) => self.log(format!("[错误] {e}")),
                             }
                         }
@@ -2576,9 +2580,21 @@ impl CtwApp {
                     ui.separator();
                     ui.add_space(6.0);
 
-                    // Quick preset buttons
+                    // Pinned action row (ALWAYS visible at top — never pushed off-screen!)
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("一键预设:").strong());
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        if ui.add(self.primary_btn("保存当前物品修改到 XML")).clicked() {
+                            if let Some(ref gdir) = self.game_dir.clone() {
+                                let entry = self.imod_items[idx].clone();
+                                match save_item_mod(gdir, &entry) {
+                                    Ok(()) => self.log(format!(
+                                        "已保存 {} ({}) 到 data/{}！",
+                                        entry.cn_name, entry.name, entry.file_name
+                                    )),
+                                    Err(e) => self.log(format!("[保存失败] {e}")),
+                                }
+                            }
+                        }
                         if ui.add(self.pill_btn("强力 3x + 吸血15%", false)).clicked() {
                             let it = &mut self.imod_items[idx];
                             it.set_prop_kv("attack", "x3");
@@ -2606,8 +2622,14 @@ impl CtwApp {
                             }
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
+                    let detail_h = (ui.available_height() - 4.0).max(180.0);
+                    let sa_imod_detail = egui::ScrollArea::vertical()
+                        .id_salt("imod_detail_scroll")
+                        .max_height(detail_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                     let mut v_atk = self.imod_items[idx].prop_get("attack").unwrap_or_default();
                     let mut v_spd = self.imod_items[idx].prop_get("speed").unwrap_or_default();
                     let mut v_bld = self.imod_items[idx].prop_get("build").unwrap_or_default();
@@ -2695,68 +2717,91 @@ impl CtwApp {
                     }
 
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new("原始 properties 字段（可直接精修）:").size(12.0).color(self.pal.muted));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.imod_items[idx].properties)
-                            .desired_rows(2)
-                            .desired_width(ui.available_width()),
-                    );
+                    // Split remaining properties into clean per-row numeric/value editors (no more vertical text overflow!)
+                    const KNOWN_KEYS: &[&str] = &[
+                        "attack", "speed", "build", "get_healt", "regen_healt", "armor",
+                        "generate_mana", "mana", "no_shop",
+                    ];
                     let prop_pairs = translate_properties_cn(&self.imod_items[idx].properties);
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("中文逐项翻译（随上方修改实时更新）:").size(12.0).strong());
-                    if prop_pairs.is_empty() {
-                        ui.label(egui::RichText::new("（当前物品没有 properties 标记）").size(11.0).color(self.pal.muted));
-                    } else {
-                        egui::Frame::none()
-                            .fill(if self.pal.is_dark {
-                                egui::Color32::from_rgb(0x1C, 0x1C, 0x22)
-                            } else {
-                                egui::Color32::from_rgb(0xFA, 0xF4, 0xEC)
-                            })
-                            .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
-                            .rounding(egui::Rounding::same(8.0))
-                            .inner_margin(egui::Margin::same(8.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                                    for (tok, dsc) in prop_pairs {
-                                        egui::Frame::none()
-                                            .fill(self.pal.pill_bg)
-                                            .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
-                                            .rounding(egui::Rounding::same(6.0))
-                                            .inner_margin(egui::Margin::symmetric(6.0, 3.0))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!("{tok}"))
-                                                        .monospace()
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(self.pal.amber_text),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(dsc)
-                                                        .size(11.0)
-                                                        .color(self.pal.ink),
-                                                );
-                                            });
-                                    }
-                                });
-                            });
-                    }
-                    ui.add_space(8.0);
-                    if ui.add(self.primary_btn("保存当前物品修改到 XML")).clicked() {
-                        if let Some(ref gdir) = self.game_dir.clone() {
-                            let entry = self.imod_items[idx].clone();
-                            match save_item_mod(gdir, &entry) {
-                                Ok(()) => self.log(format!(
-                                    "已保存 {} ({}) 到 data/{}！",
-                                    entry.cn_name, entry.name, entry.file_name
-                                )),
-                                Err(e) => self.log(format!("[保存失败] {e}")),
+                    let mut extra_kvs: Vec<(String, String, String)> = Vec::new();
+                    let mut extra_flags: Vec<(String, String)> = Vec::new();
+                    for (tok, dsc) in prop_pairs {
+                        if let Some((k, v)) = tok.split_once('=') {
+                            let kl = k.trim().to_lowercase();
+                            if !KNOWN_KEYS.contains(&kl.as_str()) {
+                                extra_kvs.push((k.trim().to_string(), v.trim().to_string(), dsc));
+                            }
+                        } else {
+                            let fl = tok.trim().to_lowercase();
+                            if fl != "no_shop" && !fl.is_empty() {
+                                extra_flags.push((tok.trim().to_string(), dsc));
                             }
                         }
                     }
+
+                    if !extra_kvs.is_empty() {
+                        ui.label(egui::RichText::new("其它数值参数（直接填数字/值，改完点顶部「保存」）:").size(12.0).strong());
+                        ui.add_space(4.0);
+                        let mut edit_kv: Option<(String, String)> = None;
+                        let mut del_key: Option<String> = None;
+                        egui::Grid::new("imod_extra_kv_grid")
+                            .num_columns(4)
+                            .spacing([8.0, 5.0])
+                            .show(ui, |ui| {
+                                for (k, mut v, dsc) in extra_kvs {
+                                    ui.label(egui::RichText::new(&k).monospace().size(11.5).strong().color(self.pal.amber_text));
+                                    if ui.add_sized([110.0, 22.0], egui::TextEdit::singleline(&mut v)).changed() {
+                                        edit_kv = Some((k.clone(), v));
+                                    }
+                                    if ui.small_button("×").on_hover_text("移除此参数").clicked() {
+                                        del_key = Some(k.clone());
+                                    }
+                                    ui.label(egui::RichText::new(dsc).size(11.0).color(self.pal.muted));
+                                    ui.end_row();
+                                }
+                            });
+                        if let Some((ek, ev)) = edit_kv {
+                            self.imod_items[idx].set_prop_kv(&ek, &ev);
+                        }
+                        if let Some(dk) = del_key {
+                            self.imod_items[idx].set_prop_kv(&dk, "");
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if !extra_flags.is_empty() {
+                        ui.label(egui::RichText::new("物品内置标记（一般保留即可）:").size(11.5).color(self.pal.muted));
+                        ui.add_space(2.0);
+                        let max_row_w = ui.available_width();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            for (fl, dsc) in extra_flags {
+                                let label_txt = format!("{fl}  {dsc}");
+                                egui::Frame::none()
+                                    .fill(self.pal.pill_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, self.pal.border))
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((max_row_w - 24.0).max(160.0));
+                                        ui.add(egui::Label::new(egui::RichText::new(label_txt).size(11.0).color(self.pal.ink)).wrap());
+                                    });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+
+                    egui::CollapsingHeader::new("高级：查看 / 精修原始 properties 字符串")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.imod_items[idx].properties)
+                                    .desired_rows(2)
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                    });
+                    self.reg_ref("@s_imod_detail", "scroll", "物品属性详情", sa_imod_detail.inner_rect);
                 });
             });
         });

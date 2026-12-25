@@ -24,7 +24,8 @@ use ctw_core::scanner::{
     inspect_install, restore_all_backups, scan_game_installs, unpack_main_pak, GameInstall,
 };
 use ctw_core::tweaker::{
-    append_levels_strict, apply_comfort_preset_all, apply_multipliers, fix_levels_strict,
+    append_levels_strict, apply_comfort_preset_all, apply_multipliers,
+    detect_applied_multipliers_hint, fix_levels_strict,
     generate_increasing_curve, read_difficulty, read_exp, read_levels, read_levels_backup,
     read_magic_spells, read_magic_spells_backup, read_quest_award, read_skills,
     read_skills_backup, read_starting_items, read_worker, read_worker_backup, read_world,
@@ -244,6 +245,11 @@ pub struct CtwApp {
 impl CtwApp {
     pub fn new(cfg: AppConfig, bridge: Option<BridgeHandle>, is_qa: bool) -> Self {
         let pal = resolve_palette(cfg.theme_mode);
+        let loaded_profile = load_profile();
+        let [init_me, init_mb, init_mc, init_mr] = loaded_profile
+            .multipliers
+            .clone()
+            .unwrap_or_else(|| ["1".to_string(), "1".to_string(), "1".to_string(), "1".to_string()]);
         let bridge_log = bridge.as_ref().map(|b| {
             format!(
                 "已启用 AI & MCP 本地桥接 [{}]：127.0.0.1:{}（仅本机 Token 访问）",
@@ -251,9 +257,9 @@ impl CtwApp {
             )
         });
         let mut logs = vec![if is_qa {
-            "CTW-ZHRust v2.5.22 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
+            "CTW-ZHRust v2.5.23 [AI后台检测空间] 已启动（隐形穿透、无任务栏、不抢焦点）。".to_string()
         } else {
-            "欢迎使用 CTW-ZHRust v2.5.22（纯原生 Rust + egui，零 WebView）！".to_string()
+            "欢迎使用 CTW-ZHRust v2.5.23（纯原生 Rust + egui，零 WebView）！".to_string()
         }];
         if let Some(bl) = bridge_log {
             logs.push(bl);
@@ -346,15 +352,15 @@ impl CtwApp {
             worker_orig: HashMap::new(),
             skill_vals: HashMap::new(),
             skill_orig: HashMap::new(),
-            mod_profile: load_profile(),
+            mod_profile: loaded_profile,
             diff_rows: Vec::new(),
             world_vals: HashMap::new(),
             magic_spells: Vec::new(),
             magic_orig: Vec::new(),
-            mul_extract: "1".to_string(),
-            mul_bdrop: "1".to_string(),
-            mul_cdrop: "1".to_string(),
-            mul_recipe: "1".to_string(),
+            mul_extract: init_me,
+            mul_bdrop: init_mb,
+            mul_cdrop: init_mc,
+            mul_recipe: init_mr,
             start_items: Vec::new(),
             qa_enabled: false,
             qa_exp: "99999".to_string(),
@@ -1051,7 +1057,7 @@ impl eframe::App for CtwApp {
                         .rounding(egui::Rounding::same(99.0))
                         .inner_margin(egui::Margin::symmetric(5.0, 1.5))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("v2.5.22").size(10.0).color(self.pal.amber_text));
+                            ui.label(egui::RichText::new("v2.5.23").size(10.0).color(self.pal.amber_text));
                         });
                 });
                 ui.label(
@@ -1460,7 +1466,7 @@ impl CtwApp {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string());
                     let state = self.current_ai_state_summary();
-                    let snippet = format_ai_ref(p_idx, "v2.5.22", &gdir, &state);
+                    let snippet = format_ai_ref(p_idx, "v2.5.23", &gdir, &state);
                     ctx.copy_text(snippet);
                     self.log(format!("已复制 {} 定位码到剪贴板（直接粘贴给 AI 即可直达代码位置）。", meta.ref_id));
                 }
@@ -1734,7 +1740,11 @@ impl CtwApp {
                                     if ui.add(self.primary_btn("保存 exp.xml")).clicked() {
                                         if let Some(ref p) = self.game_dir.clone() {
                                             match save_exp(p, &self.exp_vals) {
-                                                Ok(()) => self.log("已保存 data/exp.xml。"),
+                                                Ok(()) => {
+                                                    self.mod_profile.exp = self.exp_vals.clone();
+                                                    let _ = save_profile(&self.mod_profile);
+                                                    self.log("已保存 data/exp.xml（并同步到方案快照）。");
+                                                }
                                                 Err(e) => self.log(format!("[错误] {e}")),
                                             }
                                         }
@@ -1803,10 +1813,14 @@ impl CtwApp {
                                     ));
                                 } else if let Some(ref p) = self.game_dir.clone() {
                                     match save_levels(p, &self.levels) {
-                                        Ok(()) => self.log(format!(
-                                            "已保存 data/char_levels.txt（共 {} 级，严格递增校验通过）。",
-                                            self.levels.len()
-                                        )),
+                                        Ok(()) => {
+                                            self.mod_profile.levels = self.levels.clone();
+                                            let _ = save_profile(&self.mod_profile);
+                                            self.log(format!(
+                                                "已保存 data/char_levels.txt（共 {} 级，已同步到方案快照）。",
+                                                self.levels.len()
+                                            ));
+                                        }
                                         Err(e) => self.log(format!("[错误] {e}")),
                                     }
                                 }
@@ -2339,7 +2353,22 @@ impl CtwApp {
 
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("全局一键倍率（始终基于 data_backup_orig 重算，不滚雪球且保留中文注释）").strong());
+            ui.label(egui::RichText::new("全局一键倍率（始终基于 data_backup_orig 重算，保留中文注释与矮人属性）").strong());
+            if let Some(ref gdir) = self.game_dir {
+                if let Some(hint) = detect_applied_multipliers_hint(gdir) {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!("当前游戏文件实测：{hint}"))
+                            .size(11.5)
+                            .color(self.pal.amber_text),
+                    );
+                }
+            }
+            ui.label(
+                egui::RichText::new("注意：点击应用会从原版备份重算 blocks*/creatures*/recipes*（会覆盖在「掉落编辑器」里对这三个文件的单独手改；输入框已自动记住上次倍率）。")
+                    .size(11.0)
+                    .color(self.pal.muted),
+            );
             ui.add_space(8.0);
             egui::Grid::new("mul_grid").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("挖掘速度倍率（extract 除以倍率）");
@@ -2372,7 +2401,16 @@ impl CtwApp {
                         let mr = self.mul_recipe.parse::<f32>().unwrap_or(1.0).max(0.01);
                         let mut l = Vec::new();
                         match apply_multipliers(p, me, mb, mc, mr, &mut l) {
-                            Ok(()) => { for m in l { self.log(m); } }
+                            Ok(()) => {
+                                self.mod_profile.multipliers = Some([
+                                    self.mul_extract.clone(),
+                                    self.mul_bdrop.clone(),
+                                    self.mul_cdrop.clone(),
+                                    self.mul_recipe.clone(),
+                                ]);
+                                let _ = save_profile(&self.mod_profile);
+                                for m in l { self.log(m); }
+                            }
                             Err(e) => self.log(format!("[错误] {e}")),
                         }
                     }
@@ -2403,7 +2441,11 @@ impl CtwApp {
             if ui.add(self.primary_btn("保存难度倍率")).clicked() {
                 if let Some(ref p) = self.game_dir.clone() {
                     match save_difficulty(p, &self.diff_rows) {
-                        Ok(()) => self.log("已保存 difficulty.csv。"),
+                        Ok(()) => {
+                            self.mod_profile.difficulty = self.diff_rows.clone();
+                            let _ = save_profile(&self.mod_profile);
+                            self.log("已保存 difficulty.csv（并同步到方案快照）。");
+                        }
                         Err(e) => self.log(format!("[错误] {e}")),
                     }
                 }
@@ -2483,7 +2525,11 @@ impl CtwApp {
                     if ui.add(self.primary_btn("保存世界参数")).clicked() {
                         if let Some(ref p) = self.game_dir.clone() {
                             match save_world(p, &self.world_vals) {
-                                Ok(()) => self.log("已保存 world.xml 参数。"),
+                                Ok(()) => {
+                                    self.mod_profile.world = self.world_vals.clone();
+                                    let _ = save_profile(&self.mod_profile);
+                                    self.log("已保存 world.xml 参数（并同步到方案快照）。");
+                                }
                                 Err(e) => self.log(format!("[错误] {e}")),
                             }
                         }

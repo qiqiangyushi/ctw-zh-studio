@@ -19,6 +19,8 @@ pub struct ModProfile {
     pub world: HashMap<String, String>,
     pub difficulty: Vec<(String, String)>,
     pub tech_params: Option<TechParams>,
+    #[serde(default)]
+    pub multipliers: Option<[String; 4]>,
 }
 
 impl ModProfile {
@@ -30,21 +32,27 @@ impl ModProfile {
             && self.world.is_empty()
             && self.difficulty.is_empty()
             && self.tech_params.is_none()
+            && self.multipliers.is_none()
     }
 
     pub fn summary(&self) -> String {
         if self.is_empty() {
             return "尚未保存自定义方案".to_string();
         }
+        let mul_txt = match self.multipliers {
+            Some(ref m) => format!(" · 倍率({}/{}/{}/{})", m[0], m[1], m[2], m[3]),
+            None => String::new(),
+        };
         format!(
-            "矮人 {} 项 · 技能 {} 项 · 行为经验 {} 项 · 等级 {} 级 · 世界 {} 项 · 难度 {} 项{}",
+            "矮人 {} 项 · 技能 {} 项 · 行为经验 {} 项 · 等级 {} 级 · 世界 {} 项 · 难度 {} 项{}{}",
             self.worker.len(),
             self.skills.len(),
             self.exp.len(),
             self.levels.len(),
             self.world.len(),
             self.difficulty.len(),
-            if self.tech_params.is_some() { " · 科技参数" } else { "" }
+            if self.tech_params.is_some() { " · 科技参数" } else { "" },
+            mul_txt
         )
     }
 }
@@ -76,6 +84,7 @@ pub fn save_profile(profile: &ModProfile) -> Result<(), String> {
 }
 
 pub fn capture_profile_from_game(game_dir: &Path) -> ModProfile {
+    let prev = load_profile();
     ModProfile {
         worker: read_worker(game_dir),
         skills: read_skills(game_dir),
@@ -84,6 +93,7 @@ pub fn capture_profile_from_game(game_dir: &Path) -> ModProfile {
         world: read_world(game_dir),
         difficulty: read_difficulty(game_dir),
         tech_params: Some(read_tech_params(game_dir)),
+        multipliers: prev.multipliers,
     }
 }
 
