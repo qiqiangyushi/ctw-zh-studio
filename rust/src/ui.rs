@@ -213,6 +213,7 @@ pub struct CtwApp {
     sav_page: usize,
     sav_selected: Option<String>,
     sav_qty: String,
+    sav_bulk_qty: String,
 
     // Dwarves viewer
     dwarves: Vec<DwarfRecord>,
@@ -382,6 +383,7 @@ impl CtwApp {
             sav_page: 0,
             sav_selected: None,
             sav_qty: "0".to_string(),
+            sav_bulk_qty: "999".to_string(),
             dwarves: Vec::new(),
             selected_dwarf: 0,
             update_rx: None,
@@ -2940,7 +2942,9 @@ impl CtwApp {
                 self.sav_page = 0;
             }
             for &(cid, clbl) in CATEGORIES {
-                if ui.add(self.pill_btn(clbl, self.sav_cat == cid)).clicked() {
+                let r = ui.add(self.pill_btn(clbl, self.sav_cat == cid));
+                self.reg_ref(&format!("@c_sav_{cid}"), "tab", clbl, r.rect);
+                if r.clicked() {
                     self.sav_cat = cid;
                     self.sav_page = 0;
                 }
@@ -2985,9 +2989,9 @@ impl CtwApp {
         let s1 = (s0 + page_size).min(filtered.len());
         let page_items = if s0 < filtered.len() { filtered[s0..s1].to_vec() } else { Vec::new() };
 
-        egui::ScrollArea::vertical()
+        let sav_grid_out = egui::ScrollArea::vertical()
             .id_salt("sav_grid_scroll")
-            .max_height((ui.available_height() - 96.0).max(200.0))
+            .max_height((ui.available_height() - 138.0).max(200.0))
             .show(ui, |ui| {
                 egui::Frame::none()
                     .fill(self.pal.slot_panel)
@@ -3047,6 +3051,12 @@ impl CtwApp {
                         }
                     });
             });
+        self.reg_ref(
+            "@s_sav_grid",
+            "scroll",
+            "存档背包网格",
+            sav_grid_out.inner_rect,
+        );
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -3055,8 +3065,22 @@ impl CtwApp {
             if ui.add(self.pill_btn(strings(self.cfg.lang).next_page, false)).clicked() && self.sav_page + 1 < total_pages { self.sav_page += 1; }
         });
 
+        let cat_label = CATEGORIES
+            .iter()
+            .find(|&&(cid, _)| cid == self.sav_cat)
+            .map(|&(_, clbl)| clbl)
+            .unwrap_or("全部");
+        let bulk_ids: Vec<String> = filtered.iter().map(|(id, _)| id.clone()).collect();
+        let bulk_scope = if !kw.is_empty() {
+            format!("批量改「{cat_label}」搜索结果（{} 项）：", bulk_ids.len())
+        } else if self.sav_only_owned {
+            format!("批量改「{cat_label}」现有库存（{} 项）：", bulk_ids.len())
+        } else {
+            format!("批量改「{cat_label}」全部（{} 项）：", bulk_ids.len())
+        };
+
         self.card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let lbl = self
                     .sav_selected
                     .as_deref()
@@ -3073,7 +3097,21 @@ impl CtwApp {
                 if ui.add(self.pill_btn("暂存", false)).clicked() {
                     self.stage_sav_qty();
                 }
+                ui.separator();
                 ui.label(egui::RichText::new(format!("待保存: {}", self.sav_pending.len())).color(self.pal.amber_text));
+                if !self.sav_pending.is_empty() && ui.add(self.pill_btn("清空暂存", false)).clicked() {
+                    self.sav_pending.clear();
+                    if let Some(sel) = self.sav_selected.as_deref() {
+                        let orig = self
+                            .sav_records
+                            .iter()
+                            .find(|r| r.item_id == sel)
+                            .map(|r| r.count)
+                            .unwrap_or(0);
+                        self.sav_qty = orig.to_string();
+                    }
+                    self.log("已清空所有待保存的背包暂存修改。");
+                }
                 if ui.add(self.primary_btn(strings(self.cfg.lang).save_btn)).clicked() {
                     if let Some(p) = self.sav_path.clone() {
                         match save_inventory_changes(&p, &self.sav_pending) {
@@ -3086,7 +3124,97 @@ impl CtwApp {
                     }
                 }
             });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(&bulk_scope)
+                        .strong()
+                        .color(self.pal.amber_text),
+                )
+                .on_hover_text("会统一修改上方当前分类与筛选条件下的全部物品（跨所有分页），先暂存到「待保存」，点「保存修改到存档」才写入硬盘。");
+                ui.add(egui::TextEdit::singleline(&mut self.sav_bulk_qty).desired_width(88.0))
+                    .on_hover_text("输入任意非负整数数量，点右侧「一键修改本类」即可批量暂存。");
+                for q in [0u32, 50, 99, 999, 9999] {
+                    let tip = if q == 0 {
+                        "将当前筛选全部物品设为 0（仅暂存，可点「清空暂存」撤销）"
+                    } else {
+                        "一键将当前筛选全部物品暂存为此数量"
+                    };
+                    if ui
+                        .add(self.pill_btn(&q.to_string(), false))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.sav_bulk_qty = q.to_string();
+                        self.stage_sav_bulk(&bulk_ids);
+                    }
+                }
+                let btn_txt = format!("一键修改本类 ({} 项)", bulk_ids.len());
+                let resp = ui
+                    .add_enabled(
+                        !bulk_ids.is_empty(),
+                        self.primary_btn(&btn_txt),
+                    )
+                    .on_hover_text("将当前分类筛选结果中的所有物品数量统一暂存为左侧输入的数量；确认无误后点上方「保存修改到存档」写入硬盘。");
+                self.reg_ref("@b_sav_bulk", "button", &btn_txt, resp.rect);
+                if resp.clicked() {
+                    self.stage_sav_bulk(&bulk_ids);
+                }
+            });
         });
+    }
+
+    fn stage_sav_bulk(&mut self, item_ids: &[String]) {
+        if item_ids.is_empty() {
+            self.log("当前分类筛选结果为空，没有可批量修改的物品。");
+            return;
+        }
+        let Ok(nq) = self.sav_bulk_qty.trim().parse::<u32>() else {
+            self.log("批量修改失败：请输入有效的非负整数数量。");
+            return;
+        };
+        let nq = nq.min(99_999_999);
+        let orig_map: HashMap<&str, u32> = self
+            .sav_records
+            .iter()
+            .map(|r| (r.item_id.as_str(), r.count))
+            .collect();
+        let mut staged = 0usize;
+        let mut reverted = 0usize;
+        for id in item_ids {
+            let orig = orig_map.get(id.as_str()).copied().unwrap_or(0);
+            if nq == orig {
+                if self.sav_pending.remove(id).is_some() {
+                    reverted += 1;
+                }
+            } else {
+                self.sav_pending.insert(id.clone(), nq);
+                staged += 1;
+            }
+        }
+        if let Some(sel) = self.sav_selected.as_deref() {
+            if item_ids.iter().any(|id| id == sel) {
+                self.sav_qty = nq.to_string();
+            }
+        }
+        let cat_label = CATEGORIES
+            .iter()
+            .find(|&&(cid, _)| cid == self.sav_cat)
+            .map(|&(_, clbl)| clbl)
+            .unwrap_or("全部");
+        if reverted > 0 {
+            self.log(format!(
+                "已批量暂存「{cat_label}」{staged} 项为 {nq}（还原原值 {reverted} 项），点「保存修改到存档」生效。"
+            ));
+        } else {
+            self.log(format!(
+                "已批量暂存「{cat_label}」{staged} 项为 {nq}，点「保存修改到存档」生效。"
+            ));
+        }
     }
 
     fn stage_sav_qty(&mut self) {

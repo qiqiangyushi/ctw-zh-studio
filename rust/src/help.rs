@@ -160,9 +160,10 @@ pub const PAGES: &[PageMeta] = &[
         logic_loc: "rust/src/save_ed.rs::parse_save_inventory/save_inventory_changes",
         data_files: "%APPDATA%/dekovir/crafttheworld/saves/slot1/*.sav (自动备份 .ctwzh_orig)",
         what: "直接读取并修改你现有存档里的背包库存数量，改完立刻进游戏生效。",
-        controls: "顶部下拉切换不同存档（如 game5.sav、game7.sav），建议修改前先退出游戏。\n勾选「仅显示有库存 (>0)」快速找已有物资；取消勾选可给没有的物品强行加数量。",
+        controls: "顶部下拉切换不同存档（如 game5.sav、game7.sav），建议修改前先退出游戏。\n勾选「仅显示有库存 (>0)」快速找已有物资；取消勾选可给没有的物品强行加数量。\n底部第一行改单个选中物品，第二行可按当前分类/筛选一键批量改全部物品数量（先暂存，点「保存修改到存档」才写入硬盘）。",
         examples: &[
             "存档里金币不够：选当前存档，搜索「金币」，数量改 999，点「保存修改到存档」。",
+            "全部材料一键改 999：点顶部「资源/材料」，底部批量栏选 999 或输入数字点「一键修改本类」，再点「保存修改到存档」。",
             "不小心改坏存档：点顶部「还原此存档」，自动从 .ctwzh_orig 恢复。",
         ],
     },
