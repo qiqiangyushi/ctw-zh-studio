@@ -201,6 +201,7 @@ impl ImguiRenderLoop for OverlayApp {
         }
 
         let mut open = self.visible;
+        let mut hide_clicked = false;
         ui.window("CTW-ZH 游戏内实时控制台 v0.2.6")
             .opened(&mut open)
             .position([90.0, 90.0], Condition::FirstUseEver)
@@ -510,10 +511,10 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 if ui.button("隐藏面板 (F8)") {
-                    open = false;
+                    hide_clicked = true;
                 }
             });
-        self.visible = open;
+        self.visible = open && !hide_clicked;
     }
 
     fn message_filter(&self, io: &Io) -> MessageFilter {
