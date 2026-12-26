@@ -19,9 +19,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
 
 use crate::game_api::{
     add_exp, install_game_hooks, note_render_tick, read_daytime, read_warehouse_summary,
-    set_all_items_count, set_day_or_night, set_mana, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT,
-    FREEZE_DAYTIME, FREE_DIG_MACHINE, GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS,
-    OHK_HIT_COUNT, ONE_HIT_KILL, PORTAL_BLOCK_COUNT,
+    read_workers_hp_summary, set_all_items_count, set_all_workers_hp, set_day_or_night, set_mana,
+    DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE, GOD_BLOCK_COUNT,
+    GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL, PORTAL_BLOCK_COUNT,
 };
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 
@@ -57,8 +57,11 @@ struct OverlayApp {
     exp_input: String,
     mana_input: String,
     item_qty_input: String,
+    hp_input: String,
     warehouse_cache: Option<(usize, usize)>,
     warehouse_cache_frame: u64,
+    workers_hp_cache: Option<(usize, f32, f32)>,
+    workers_hp_cache_frame: u64,
     freeze_daytime: bool,
     lock_portals: bool,
     god_mode_dwarves: bool,
@@ -87,14 +90,17 @@ impl OverlayApp {
             exp_input: "1000".to_string(),
             mana_input: "999".to_string(),
             item_qty_input: "999".to_string(),
+            hp_input: "200".to_string(),
             warehouse_cache: None,
             warehouse_cache_frame: 0,
+            workers_hp_cache: None,
+            workers_hp_cache_frame: 0,
             freeze_daytime: false,
             lock_portals: false,
             god_mode_dwarves: false,
             one_hit_kill: false,
             free_dig_machine: false,
-            status_line: "v0.2.4 就绪 · 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.5 就绪 · 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -182,7 +188,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.4 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.5 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -195,10 +201,10 @@ impl ImguiRenderLoop for OverlayApp {
         }
 
         let mut open = self.visible;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.4")
+        ui.window("CTW-ZH 游戏内实时控制台 v0.2.5")
             .opened(&mut open)
             .position([90.0, 90.0], Condition::FirstUseEver)
-            .size([840.0, 780.0], Condition::FirstUseEver)
+            .size([860.0, 840.0], Condition::FirstUseEver)
             .build(|| {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
                 ui.text_disabled(format!(
@@ -401,6 +407,54 @@ impl ImguiRenderLoop for OverlayApp {
                 }
 
                 ui.separator();
+                // 8. Live Dwarf/Hero HP Editor (works on existing saves!)
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑧ 实时修改全部矮人/英雄血量 (老存档直接生效)");
+                if self.workers_hp_cache_frame == 0
+                    || self.frame_count.saturating_sub(self.workers_hp_cache_frame) >= 60
+                {
+                    self.workers_hp_cache = read_workers_hp_summary();
+                    self.workers_hp_cache_frame = self.frame_count.max(1);
+                }
+                if let Some((cnt, avg_cur, avg_max)) = self.workers_hp_cache {
+                    ui.text(format!(
+                        "当前矮人/英雄：{cnt} 人  |  平均血量：{avg_cur:.0} / {avg_max:.0}"
+                    ));
+                } else {
+                    ui.text_disabled("请先进入游戏存档以读取矮人/英雄列表");
+                }
+                let _w4 = ui.push_item_width(100.0);
+                ui.input_text("##hp_in", &mut self.hp_input).build();
+                drop(_w4);
+                ui.same_line();
+                if ui.button("全部设为此血量(当前+上限)") {
+                    let r = self
+                        .hp_input
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| "请输入 1~99999 数字".to_string())
+                        .and_then(|v| set_all_workers_hp(Some(v)));
+                    self.report(r);
+                    self.workers_hp_cache_frame = 0;
+                }
+                ui.same_line();
+                if ui.button("一键回满血") {
+                    let r = set_all_workers_hp(None);
+                    self.report(r);
+                    self.workers_hp_cache_frame = 0;
+                }
+                for preset in [100i32, 200, 500, 999] {
+                    if ui.button(format!("全员{preset}血")) {
+                        self.hp_input = preset.to_string();
+                        let r = set_all_workers_hp(Some(preset as f32));
+                        self.report(r);
+                        self.workers_hp_cache_frame = 0;
+                    }
+                    ui.same_line();
+                }
+                ui.new_line();
+                ui.text_disabled("提示：穿脱装备可能按基础值重算上限，可再点一次或同时开「⑤ 无敌」。");
+
+                ui.separator();
                 if ui.collapsing_header("高级：PDB 符号扫描与 M2 核心符号导出", imgui::TreeNodeFlags::empty()) {
                     if ui.button("扫描游戏 PDB 符号 (去噪)") {
                         self.pdb_report = scan_game_symbols();
@@ -482,7 +536,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.4)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.5)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

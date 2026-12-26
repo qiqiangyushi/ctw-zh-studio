@@ -20,6 +20,7 @@ const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650; // WorldInstance::m_world (Worl
 const RVA_WORLD_GET_RES_COUNT: usize = 0x0089_98E0; // int __thiscall(World*, int res_id)
 const RVA_WORLD_GET_RES_PTR: usize = 0x0089_9930; // CraftResource* __thiscall(World*, int res_id)
 const RVA_WORLD_CHANGE_RES_COUNT: usize = 0x0088_67B0; // bool __thiscall(World*, int res_id, int delta, u8 f1, u8 f2)
+const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C; // AIManager* (from IInstance<AIManager>::GetInstance)
 
 // Verified offsets inside World & CraftResource (from World::GetResourcePtr / ChangeResourceCount)
 const OFF_WORLD_RES_BEGIN: usize = 0x1C;
@@ -27,6 +28,12 @@ const OFF_WORLD_RES_END: usize = 0x20;
 const CRAFT_RES_STRIDE: usize = 0x298;
 const OFF_RES_FLAGS: usize = 0x40;
 const FLAG_RES_SKIP: u32 = 0x0200_0000;
+
+// Verified offsets inside AIManager & Worker/BattleEntity (from GetWorkersCount / GetHealt / GetHealtMax)
+const OFF_AI_WORKERS_BEGIN: usize = 0x40;
+const OFF_AI_WORKERS_END: usize = 0x44;
+const OFF_ENTITY_HEALT: usize = 0x68;
+const OFF_ENTITY_HEALT_MAX: usize = 0x6C;
 
 // Verified offsets inside DayTime (from DayTime::Update / SetCurrentDayTime)
 const OFF_DT_CURRENT_TIME: usize = 0xC0;
@@ -492,4 +499,97 @@ pub fn set_all_items_count(target: i32, owned_only: bool) -> Result<String, Stri
         let scope = if owned_only { "已有物品" } else { "全部物品" };
         Ok(format!("{scope}已设为 {target}（实际变动 {updated} 种 / 总计 {count}）"))
     }
+}
+
+fn live_workers_slice() -> Option<(*const *mut c_void, usize)> {
+    let base = exe_base();
+    if base == 0 {
+        return None;
+    }
+    let ai = unsafe { *((base + RVA_AI_MANAGER_PTR_GLOBAL) as *const *mut c_void) };
+    if ai.is_null() {
+        return None;
+    }
+    let a = ai as usize;
+    let begin = unsafe { *((a + OFF_AI_WORKERS_BEGIN) as *const usize) };
+    let end = unsafe { *((a + OFF_AI_WORKERS_END) as *const usize) };
+    if begin == 0 || end < begin {
+        return None;
+    }
+    let count = (end - begin) / std::mem::size_of::<usize>();
+    if count == 0 || count > 512 {
+        return None;
+    }
+    Some((begin as *const *mut c_void, count))
+}
+
+/// Return `(count, avg_cur_hp, avg_max_hp)` across live dwarves/heroes in AIManager.
+pub fn read_workers_hp_summary() -> Option<(usize, f32, f32)> {
+    let (ptr, count) = live_workers_slice()?;
+    let mut valid = 0usize;
+    let mut sum_cur = 0.0_f32;
+    let mut sum_max = 0.0_f32;
+    for i in 0..count {
+        let w = unsafe { *ptr.add(i) };
+        if w.is_null() {
+            continue;
+        }
+        let wa = w as usize;
+        let cur = unsafe { *((wa + OFF_ENTITY_HEALT) as *const f32) };
+        let mx = unsafe { *((wa + OFF_ENTITY_HEALT_MAX) as *const f32) };
+        if cur.is_finite() && mx.is_finite() && mx > 0.1 && mx < 100_000.0 {
+            valid += 1;
+            sum_cur += cur;
+            sum_max += mx;
+        }
+    }
+    if valid == 0 {
+        return None;
+    }
+    Some((valid, sum_cur / valid as f32, sum_max / valid as f32))
+}
+
+/// Set live HP (and max HP when `target_hp` is `Some`) for all dwarves/heroes in the current save.
+pub fn set_all_workers_hp(target_hp: Option<f32>) -> Result<String, String> {
+    if let Some(v) = target_hp {
+        if !v.is_finite() || v < 1.0 || v > 99_999.0 {
+            return Err("血量范围请填 1 ~ 99999".to_string());
+        }
+    }
+    let Some((ptr, count)) = live_workers_slice() else {
+        return Err("未找到 AIManager 矮人列表（请先进入存档）".to_string());
+    };
+    let mut updated = 0usize;
+    for i in 0..count {
+        let w = unsafe { *ptr.add(i) };
+        if w.is_null() {
+            continue;
+        }
+        let wa = w as usize;
+        unsafe {
+            let cur_p = (wa + OFF_ENTITY_HEALT) as *mut f32;
+            let max_p = (wa + OFF_ENTITY_HEALT_MAX) as *mut f32;
+            let mx = *max_p;
+            if !mx.is_finite() || mx <= 0.1 || mx >= 100_000.0 {
+                continue;
+            }
+            match target_hp {
+                Some(v) => {
+                    *max_p = v;
+                    *cur_p = v;
+                }
+                None => {
+                    *cur_p = mx;
+                }
+            }
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return Err("当前存档未找到可修改的矮人/英雄".to_string());
+    }
+    Ok(match target_hp {
+        Some(v) => format!("已将 {updated} 名矮人/英雄血量与上限设为 {v:.0}"),
+        None => format!("已将 {updated} 名矮人/英雄全部回满血"),
+    })
 }
