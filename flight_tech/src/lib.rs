@@ -1,19 +1,24 @@
-//! Standalone low-end-friendly smart-targeting helper DLL for **Flight Tech (`飞行科技`)**.
+//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.500.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
-//! - Fixes the `v0.430` zero-hit bug: `ID_CREATURE (0x0400)` is a shared bit on *all* monsters
-//!   (verified from `StringToIdentifier` 0x00671160); hostile monsters carry `0x8000 | 0x0800`.
-//! - Replaces vanilla's expensive `QuadTree::QueryRadius` + `Searcher::LineView` with a
-//!   throttled, zero-churn shared enemy snapshot + adaptive FPS governor (`High/Mid/Low`):
-//!     * Squared-distance only (no `sqrt`, no `LineView` raycast)
-//!     * Anti-overkill spreading (`assigned_count` penalty)
-//!     * Target hysteresis (prevents jitter and redundant pathfinding)
-//!     * Shelter & boss priority
-//!     * Syncs `BaseMob + 0x1F4` (`m_radius`) so native range matches
-//! - Keeps infinite battery, blocks item pickup (`HasResourceForCollect = false`), fires
-//!   through-wall attacks inside shelter (+10 tiles), and handles exact `CastMagic` `+0x5C`
-//!   **叉号 (`flight_dismiss`)** + `F9` whole-map clear hotkey.
+//! - Features:
+//!   * **Positive `dmg.abs(), 0x00`** (byte-verified in `Creature::OnAttack` 0x0036BBB0).
+//!   * **RTS Dynamic Reserve + Threat Matching + 1:1 Role Mixing + Hysteresis** scheduler:
+//!       - Computes home threat & rally threat (boss=4.0, normal=1.0).
+//!       - Reserves a small fog-of-war defense squad (20% clamped 1..8, or 35% if home threatened)
+//!         plus `ceil(home_threat * 1.2)`, sends only `min(avail, max(2, ceil(rally_threat * 1.5)))`.
+//!       - Interleaves orange (`flying_turret_drone`) and blue (`flying_tesla_drone`) 1:1.
+//!   * **3 Expedition Triggers** (zero extra fragile hooks):
+//!       - `Game::CastMagic`: War Horn (`*horn*`) & Portal Spell (`*portal*` outside shelter >20t).
+//!       - `F10` hotkey: point anywhere in the world (e.g., after using a Portal Building) to rally;
+//!         press `F10` again near the rally point or inside shelter to recall home.
+//!       - Auto front-line follow: when >=2 dwarves fight monsters >20t outside shelter.
+//!   * **Instant Portal Transit**: when transitioning HOME <-> RALLY across >22 tiles,
+//!     drones warp directly through to the target perimeter (+/-2t spread) instead of slogging.
+//!   * **Smart low-end-friendly targeting**: shared throttled snapshot, zero `LineView`,
+//!     360-deg origin radius, anti-overkill spreading, hysteresis, FPS governor (`HIGH/MID/LOW`).
+//!   * **`叉号` (`flight_dismiss`)** exact `CastMagic` `+0x5C` clear + **`F9`** whole-map clear.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -34,28 +39,30 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 // Byte-verified RVAs & offsets for CraftWorld.exe (Steam v1.11.016, PE32 x86)
-const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650; // WorldInstance::m_world (World*)
-const RVA_WORLD_GET_RES_PTR: usize = 0x0089_9930; // CraftResource* __thiscall(World*, i32 res_id)
-const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C; // AIManager*
-const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18; // MonstersManager*
-const RVA_MONSTERS_UPDATE: usize = 0x005D_EFD0; // void __thiscall(MonstersManager*, f32 dt)
-const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0; // void __thiscall(AlienDroneLogic*, f32 dt)
-const RVA_ALIEN_DRONE_GET_ENEMY: usize = 0x0026_4F40; // IEnemyBase* __thiscall(AlienDroneLogic*)
-const RVA_DRONE_HAS_COLLECT: usize = 0x0026_8290; // bool __thiscall(AlienDroneLogic*)
-const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050; // void __thiscall(Game*, const vec2*, CraftResource*)
-const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770; // const [f32;2]* __thiscall(Transform*)
-const RVA_TRANSFORM_SET_POS: usize = 0x007C_9E20; // void __thiscall(Transform*, f32 x, f32 y)
-const RVA_IENEMY_CHECK_ID: usize = 0x003E_9730; // bool __thiscall(IEnemyBase*, u32 id)
-const RVA_BATTLE_GET_HEALT: usize = 0x0027_1DF0; // f32 __thiscall(IEnemyBase*)
-const RVA_BATTLE_GET_HEALT_MAX: usize = 0x0027_1E00; // f32 __thiscall(IEnemyBase*)
-const RVA_CREATURE_KILL: usize = 0x0036_9E20; // void __thiscall(Creature*)
-const OFF_IENEMY_VTABLE_ON_ATTACK: usize = 0x58; // void __thiscall(IEnemyBase*, attacker, f32 dmg, u32 flags)
+const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;
+const RVA_WORLD_GET_RES_PTR: usize = 0x0089_9930;
+const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C;
+const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18;
+const RVA_MONSTERS_UPDATE: usize = 0x005D_EFD0;
+const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0;
+const RVA_ALIEN_DRONE_GET_ENEMY: usize = 0x0026_4F40;
+const RVA_DRONE_HAS_COLLECT: usize = 0x0026_8290;
+const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050;
+const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770;
+const RVA_TRANSFORM_SET_POS: usize = 0x007C_9E20;
+const RVA_IENEMY_CHECK_ID: usize = 0x003E_9730;
+const RVA_BATTLE_GET_HEALT: usize = 0x0027_1DF0;
+const RVA_BATTLE_GET_HEALT_MAX: usize = 0x0027_1E00;
+const RVA_CREATURE_KILL: usize = 0x0036_9E20;
+const OFF_IENEMY_VTABLE_ON_ATTACK: usize = 0x58;
 
 const OFF_WORLD_RES_BEGIN: usize = 0x1C;
 const OFF_WORLD_RES_END: usize = 0x20;
+const OFF_WORLD_MOUSE_X: usize = 0x240;
+const OFF_WORLD_MOUSE_Y: usize = 0x244;
 const CRAFT_RESOURCE_STRIDE: usize = 0x298;
-const OFF_RES_ID: usize = 0x50; // i32 m_id (verified at 0x451F18)
-const OFF_RES_NAME_SSO: usize = 0x5C; // std::string m_name (verified at CraftResource::GetName 0x35BA00)
+const OFF_RES_ID: usize = 0x50;
+const OFF_RES_NAME_SSO: usize = 0x5C;
 
 const OFF_WORLD_HOUSES: usize = 0x1A0;
 const OFF_HOUSES_BEGIN: usize = 0x08;
@@ -70,15 +77,15 @@ const OFF_AI_WORKERS_BEGIN: usize = 0x40;
 const OFF_AI_WORKERS_END: usize = 0x44;
 const OFF_MM_CREATURES_BEGIN: usize = 0x0C;
 const OFF_MM_CREATURES_END: usize = 0x10;
-const OFF_CREATURE_TRANSFORM: usize = 0x74; // Transform* (verified at AI::SetPositionCell 0x222405)
-const OFF_CREATURE_NAME_SSO: usize = 0x158; // verified via Battle::GetName (c+0x568-0x410)
-const OFF_BASEMOB_RADIUS: usize = 0x1F4; // i32 m_radius in tiles (verified at BaseMob::GetEnemyDefaultBehaviour 0x2B5624)
+const OFF_CREATURE_TRANSFORM: usize = 0x74;
+const OFF_CREATURE_NAME_SSO: usize = 0x158;
+const OFF_BASEMOB_RADIUS: usize = 0x1F4;
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
 
-const OFF_DRONE_GET_ENEMY_SUB: usize = 0x148; // IBaseMobGetEnemy subobject (verified at 0x0026646A)
-const OFF_DRONE_OWNER_MOB: usize = 0x168; // BaseMob* (verified in Awake/Start/Update & GetEnemy +0x20)
-const OFF_DRONE_ENERGY: usize = 0x15C; // f32 energy
-const OFF_DRONE_ACTIVITY_RADIUS: usize = 0x170; // i32 activity_radius
+const OFF_DRONE_GET_ENEMY_SUB: usize = 0x148;
+const OFF_DRONE_OWNER_MOB: usize = 0x168;
+const OFF_DRONE_ENERGY: usize = 0x15C;
+const OFF_DRONE_ACTIVITY_RADIUS: usize = 0x170;
 const OFF_DRONE_WEIGHT_PATROL: usize = 0x174;
 const OFF_DRONE_WEIGHT_DIG: usize = 0x178;
 const OFF_DRONE_WEIGHT_RETURN: usize = 0x17C;
@@ -88,8 +95,7 @@ const OFF_DRONE_WEIGHT_TREE: usize = 0x188;
 const OFF_DRONE_PATROL_MIN: usize = 0x190;
 const OFF_DRONE_PATROL_MAX: usize = 0x194;
 
-// Verified from StringToIdentifier (0x00671160):
-// zombie=0x8C03, skeleton=0x8C0A, goblin=0x8C0C, spider=0x8C0F, beholder=0x8C0E, slug=0x0C09
+// Verified from StringToIdentifier (0x00671160)
 const ID_MONSTER: u32 = 0x0000_8000;
 const ID_WORKERS_ENEMIES: u32 = 0x0000_0800;
 const ID_DWARF_ALLY: u32 = 0x0000_0040;
@@ -104,6 +110,9 @@ const ATTACK_COOLDOWN_SEC: f32 = 0.6;
 const DMG_TURRET: f32 = 10.0;
 const DMG_TESLA: f32 = 8.0;
 const DISMISS_RADIUS_TILES: f32 = 14.0;
+const RALLY_ENGAGE_RADIUS_TILES: f32 = 28.0;
+const PORTAL_WARP_DIST_PX: f32 = 22.0 * PX_PER_TILE;
+const RALLY_OUTSIDE_MIN_PX: f32 = 20.0 * PX_PER_TILE;
 const CROWD_PENALTY_SQ: f32 = (18.0 * PX_PER_TILE) * (18.0 * PX_PER_TILE);
 const HYSTERESIS_RATIO: f32 = 0.80;
 
@@ -122,9 +131,9 @@ type CreatureKillFn = unsafe extern "thiscall" fn(*mut c_void);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PerfTier {
-    High, // >= 45 FPS: 0.25s snapshot, cap 48 tiles
-    Mid,  // 25..45 FPS: 0.50s snapshot, cap 28 tiles
-    Low,  // < 25 FPS: 1.00s snapshot, cap 16 tiles
+    High,
+    Mid,
+    Low,
 }
 
 impl PerfTier {
@@ -171,17 +180,27 @@ struct EnemySnap {
     name: String,
 }
 
+#[derive(Clone)]
+struct RallyPoint {
+    x: f32,
+    y: f32,
+    idle_sec: f32,
+    max_idle_sec: f32,
+    manual: bool,
+    source: &'static str,
+}
+
 struct State {
     tracked: HashSet<usize>,
     ignored: HashSet<usize>,
-    // Reused buffers (zero per-frame heap churn)
     guards: Vec<GuardSnap>,
     enemies: Vec<EnemySnap>,
-    drone_target: HashMap<usize, usize>, // drone_ptr -> enemy_ptr
-    enemy_assigned: HashMap<usize, u32>, // enemy_ptr -> assigned drone count
+    drone_target: HashMap<usize, usize>,
+    enemy_assigned: HashMap<usize, u32>,
+    rally_squad: HashSet<usize>,
+    rally: Option<RallyPoint>,
     shelter_bbox: Option<(f32, f32, f32, f32, usize)>,
     active_radius: i32,
-    // Timers & adaptive FPS governor
     ema_dt: f32,
     tier: PerfTier,
     good_fps_sec: f32,
@@ -189,7 +208,6 @@ struct State {
     attack_timer: f32,
     perf_log_timer: f32,
     last_scan_us: u64,
-    // Logging & frame counters
     hit_log_count: u32,
     lock_log_count: u32,
     mm_frames: u32,
@@ -200,6 +218,7 @@ static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static CACHE_DONE: AtomicBool = AtomicBool::new(false);
 static F9_HELD: AtomicBool = AtomicBool::new(false);
+static F10_HELD: AtomicBool = AtomicBool::new(false);
 static DISMISS_RES_ID: AtomicI32 = AtomicI32::new(-1);
 static QPC_FREQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -220,8 +239,10 @@ fn default_state() -> State {
         enemies: Vec::with_capacity(128),
         drone_target: HashMap::with_capacity(64),
         enemy_assigned: HashMap::with_capacity(64),
+        rally_squad: HashSet::with_capacity(64),
+        rally: None,
         shelter_bbox: None,
-        active_radius: 36,
+        active_radius: 40,
         ema_dt: 1.0 / 60.0,
         tier: PerfTier::High,
         good_fps_sec: 0.0,
@@ -284,6 +305,20 @@ fn exe_base() -> usize {
     let b = unsafe { GetModuleHandleA(std::ptr::null()) as usize };
     EXE_BASE.store(b, Ordering::Relaxed);
     b
+}
+
+unsafe fn read_world_mouse_px(base: usize) -> Option<(f32, f32)> {
+    let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
+    if world < 0x10000 {
+        return None;
+    }
+    let mx = *((world + OFF_WORLD_MOUSE_X) as *const i32);
+    let my = *((world + OFF_WORLD_MOUSE_Y) as *const i32);
+    if mx > 0 && my > 0 && mx < 100_000 && my < 100_000 {
+        Some((mx as f32, my as f32))
+    } else {
+        None
+    }
 }
 
 unsafe fn read_msvc_string(addr: usize) -> Option<String> {
@@ -373,7 +408,6 @@ unsafe fn is_hostile_monster(c: usize, cname: Option<&str>) -> bool {
     if creature_has_id(c, ID_DWARF_ALLY) || creature_has_id(c, ID_ANIMAL) || creature_has_id(c, ID_FISH) {
         return false;
     }
-    // Byte-verified via StringToIdentifier (0x00671160): real monsters carry BOTH 0x8000 and 0x0800.
     creature_has_id(c, ID_MONSTER) && creature_has_id(c, ID_WORKERS_ENEMIES)
 }
 
@@ -402,7 +436,7 @@ unsafe fn apply_enemy_damage(c: usize, dmg: f32) {
     }
     let on_attack: OnAttackFn = std::mem::transmute(fn_addr);
     // Byte-verified in Creature::OnAttack (0x0036BBB0 +0x0DF) & BattleEntity::OnAttack (0x002C4F30):
-    // HP = HP - dmg, so POSITIVE dmg deals damage (negative dmg HEALS the monster!).
+    // HP = HP - dmg, so POSITIVE dmg deals damage (negative dmg HEALS!).
     on_attack(ie, std::ptr::null(), dmg.abs(), 0x00);
 }
 
@@ -436,10 +470,7 @@ unsafe fn is_creature_still_live(base: usize, target: usize) -> bool {
             break;
         }
     }
-    if !found {
-        return false;
-    }
-    matches!(read_creature_hp(base, target), Some((hp, _)) if hp > 0.0)
+    found && matches!(read_creature_hp(base, target), Some((hp, _)) if hp > 0.0)
 }
 
 unsafe fn read_shelter_bbox() -> Option<(f32, f32, f32, f32, usize)> {
@@ -460,10 +491,7 @@ unsafe fn read_shelter_bbox() -> Option<(f32, f32, f32, f32, usize)> {
     if begin < 0x10000 || end <= begin || (end - begin) % 4 != 0 {
         return None;
     }
-    let count = (end - begin) / 4;
-    if count > 512 {
-        return None;
-    }
+    let count = ((end - begin) / 4).min(512);
     let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
     let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
     let mut valid_count = 0usize;
@@ -490,6 +518,149 @@ unsafe fn read_shelter_bbox() -> Option<(f32, f32, f32, f32, usize)> {
     } else {
         Some((min_x, min_y, max_x, max_y, valid_count))
     }
+}
+
+fn shelter_center_px(bbox: Option<(f32, f32, f32, f32, usize)>) -> Option<(f32, f32)> {
+    bbox.map(|(x0, y0, x1, y1, _)| ((x0 + x1) * 0.5 * PX_PER_TILE, (y0 + y1) * 0.5 * PX_PER_TILE))
+}
+
+unsafe fn warp_squad_via_portal(base: usize, targets: &[(usize, f32, f32)], dest_x: f32, dest_y: f32, tag: &str) {
+    let mut warped = 0usize;
+    for (idx, &(c, gx, gy)) in targets.iter().enumerate() {
+        let d = (dest_x - gx).hypot(dest_y - gy);
+        if d <= PORTAL_WARP_DIST_PX {
+            continue;
+        }
+        if !is_creature_still_live(base, c) {
+            continue;
+        }
+        let tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
+        let ox = ((idx as i32 % 5) - 2) as f32 * 48.0;
+        let oy = (((idx as i32 / 5) % 3) - 1) as f32 * 44.0 - 30.0;
+        let nx = (dest_x + ox).max(60.0);
+        let ny = (dest_y + oy).max(60.0);
+        set_transform_pos(tf, nx, ny);
+        warped += 1;
+    }
+    if warped > 0 {
+        log_line(&format!(
+            "Portal transit ({tag}): {warped} drone(s) warped to ({dest_x:.0},{dest_y:.0})"
+        ));
+    }
+}
+
+/// RTS Dynamic Reserve + Threat Matching + 1:1 Role Mixing scheduler.
+/// Returns `(to_rally, to_home)` warp lists for drones switching zones across >22 tiles.
+fn rebalance_squads(st: &mut State) -> (Vec<(usize, f32, f32)>, Vec<(usize, f32, f32)>) {
+    let n = st.guards.len();
+    if n == 0 {
+        st.rally_squad.clear();
+        return (Vec::new(), Vec::new());
+    }
+    let Some(ref rally) = st.rally else {
+        let home_list: Vec<(usize, f32, f32)> = st
+            .guards
+            .iter()
+            .filter(|g| st.rally_squad.contains(&g.ptr))
+            .map(|g| (g.ptr, g.x, g.y))
+            .collect();
+        st.rally_squad.clear();
+        return (Vec::new(), home_list);
+    };
+
+    let rx = rally.x;
+    let ry = rally.y;
+    let r_rad_sq = (RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE).powi(2);
+
+    let mut home_threat = 0.0f32;
+    let mut rally_threat = 0.0f32;
+    for e in &st.enemies {
+        let w = if e.is_boss { 4.0 } else { 1.0 };
+        if e.in_shelter {
+            home_threat += w;
+        }
+        let dx = e.x - rx;
+        let dy = e.y - ry;
+        if dx * dx + dy * dy <= r_rad_sq {
+            rally_threat += w;
+        }
+    }
+
+    // Dynamic fog-of-war reserve + home threat matching
+    let base_pct = if home_threat > 0.0 { 0.35 } else { 0.20 };
+    let fog_reserve = ((n as f32 * base_pct).ceil() as usize).clamp(1, 8);
+    let threat_reserve = (home_threat * 1.2).ceil() as usize;
+    let mut reserve = (fog_reserve + threat_reserve).min(n);
+    if rally.manual && home_threat == 0.0 && n <= 3 {
+        reserve = 1.min(n);
+    }
+
+    let avail = n.saturating_sub(reserve);
+    let rally_need = ((rally_threat * 1.5).ceil() as usize).max(2);
+    let target_dispatch = avail.min(rally_need);
+
+    // 1:1 alternating role mixing (stable sorted by pointer)
+    let mut turrets: Vec<&GuardSnap> = st
+        .guards
+        .iter()
+        .filter(|g| g.name == "flying_turret_drone")
+        .collect();
+    let mut teslas: Vec<&GuardSnap> = st
+        .guards
+        .iter()
+        .filter(|g| g.name == "flying_tesla_drone")
+        .collect();
+    turrets.sort_by_key(|g| g.ptr);
+    teslas.sort_by_key(|g| g.ptr);
+
+    let mut new_squad: HashSet<usize> = HashSet::with_capacity(target_dispatch);
+    let (mut ti, mut si) = (0usize, 0usize);
+    while new_squad.len() < target_dispatch && (ti < turrets.len() || si < teslas.len()) {
+        if ti < turrets.len() {
+            new_squad.insert(turrets[ti].ptr);
+            ti += 1;
+        }
+        if new_squad.len() < target_dispatch && si < teslas.len() {
+            new_squad.insert(teslas[si].ptr);
+            si += 1;
+        }
+    }
+
+    let to_rally: Vec<(usize, f32, f32)> = st
+        .guards
+        .iter()
+        .filter(|g| new_squad.contains(&g.ptr) && !st.rally_squad.contains(&g.ptr))
+        .map(|g| (g.ptr, g.x, g.y))
+        .collect();
+    let to_home: Vec<(usize, f32, f32)> = st
+        .guards
+        .iter()
+        .filter(|g| st.rally_squad.contains(&g.ptr) && !new_squad.contains(&g.ptr))
+        .map(|g| (g.ptr, g.x, g.y))
+        .collect();
+
+    if st.rally_squad.len() != new_squad.len() || !to_rally.is_empty() || !to_home.is_empty() {
+        log_line(&format!(
+            "Squad ({}): total={n} reserve={reserve} dispatch={} (homeT={home_threat:.0}, rallyT={rally_threat:.0})",
+            rally.source,
+            new_squad.len()
+        ));
+    }
+    st.rally_squad = new_squad;
+    (to_rally, to_home)
+}
+
+fn set_rally_point(st: &mut State, x: f32, y: f32, manual: bool, source: &'static str) {
+    let max_idle = if manual { 60.0 } else { 30.0 };
+    st.rally = Some(RallyPoint {
+        x,
+        y,
+        idle_sec: 0.0,
+        max_idle_sec: max_idle,
+        manual,
+        source,
+    });
+    log_line(&format!("Rally SET ({source}): ({x:.0},{y:.0}) idle_limit={max_idle:.0}s"));
 }
 
 unsafe fn cache_dismiss_res_id(base: usize) {
@@ -593,6 +764,7 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>) -> u
                 st.enemies.clear();
                 st.drone_target.clear();
                 st.enemy_assigned.clear();
+                st.rally_squad.clear();
                 if center.is_none() {
                     st.tracked.clear();
                 }
@@ -602,9 +774,7 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>) -> u
     killed
 }
 
-/// Refreshes the shared, zero-churn guard & hostile-monster snapshot.
-/// Called at the adaptive tier interval (0.25s / 0.50s / 1.00s) and timed in microseconds.
-unsafe fn refresh_snapshot(base: usize, st: &mut State) {
+unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (Option<(f32, f32)>, Vec<(usize, f32, f32)>, Vec<(usize, f32, f32)>) {
     let t0 = qpc_now();
     st.guards.clear();
     st.enemies.clear();
@@ -636,13 +806,13 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State) {
     let mm = *((base + RVA_MONSTERS_PTR_GLOBAL) as *const usize);
     if mm < 0x10000 {
         st.last_scan_us = qpc_elapsed_us(t0, qpc_now());
-        return;
+        return (None, Vec::new(), Vec::new());
     }
     let cb = *((mm + OFF_MM_CREATURES_BEGIN) as *const usize);
     let ce = *((mm + OFF_MM_CREATURES_END) as *const usize);
     if cb < 0x10000 || ce <= cb || (ce - cb) % 4 != 0 {
         st.last_scan_us = qpc_elapsed_us(t0, qpc_now());
-        return;
+        return (None, Vec::new(), Vec::new());
     }
     let ccnt = ((ce - cb) / 4).min(512);
 
@@ -692,7 +862,72 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State) {
         st.enemies.push(EnemySnap { ptr: c, x: cx, y: cy, hp, in_shelter, is_boss, name: nm });
     }
 
-    // Prune stale drone assignments whose enemy died or vanished
+    // Auto front-line follow: when no manual rally is active, detect >=2 dwarves fighting outside shelter
+    if st.rally.as_ref().map(|r| !r.manual).unwrap_or(true) && !st.enemies.is_empty() && wc >= 2 {
+        if let Some((sx, sy)) = shelter_center_px(st.shelter_bbox) {
+            let mut sum_x = 0.0f32;
+            let mut sum_y = 0.0f32;
+            let mut fighters = 0usize;
+            for j in 0..wc {
+                let w = *((wb + j * 4) as *const usize);
+                if w < 0x10000 {
+                    continue;
+                }
+                let wtf = *((w + OFF_CREATURE_TRANSFORM) as *const usize);
+                let Some((wx, wy)) = get_transform_pos(wtf) else { continue };
+                if (wx - sx).hypot(wy - sy) < RALLY_OUTSIDE_MIN_PX {
+                    continue;
+                }
+                let near_enemy = st
+                    .enemies
+                    .iter()
+                    .any(|e| (e.x - wx).hypot(e.y - wy) <= 15.0 * PX_PER_TILE);
+                if near_enemy {
+                    sum_x += wx;
+                    sum_y += wy;
+                    fighters += 1;
+                }
+            }
+            if fighters >= 2 {
+                let fx = sum_x / fighters as f32;
+                let fy = sum_y / fighters as f32;
+                let update_auto = st
+                    .rally
+                    .as_ref()
+                    .map(|r| (r.x - fx).hypot(r.y - fy) > 10.0 * PX_PER_TILE)
+                    .unwrap_or(true);
+                if update_auto {
+                    set_rally_point(st, fx, fy, false, "dwarfs");
+                } else if let Some(ref mut r) = st.rally {
+                    r.idle_sec = 0.0;
+                }
+            }
+        }
+    }
+
+    // Update rally idle expiration (auto-return home when battle is over)
+    let mut recall_now = false;
+    if let Some(ref mut r) = st.rally {
+        let r_rad_sq = (RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE).powi(2);
+        let has_enemy = st
+            .enemies
+            .iter()
+            .any(|e| (e.x - r.x).powi(2) + (e.y - r.y).powi(2) <= r_rad_sq);
+        if has_enemy {
+            r.idle_sec = 0.0;
+        } else {
+            r.idle_sec += dt_since_last;
+            if r.idle_sec >= r.max_idle_sec {
+                recall_now = true;
+            }
+        }
+    }
+    if recall_now {
+        log_line("Rally CLEARED (idle timeout) -> returning home via portal.");
+        st.rally = None;
+    }
+
+    // Prune stale drone assignments
     if st.enemies.is_empty() {
         st.drone_target.clear();
         st.enemy_assigned.clear();
@@ -705,11 +940,12 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State) {
         }
     }
 
+    let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
+    let (to_rally, to_home) = rebalance_squads(st);
     st.last_scan_us = qpc_elapsed_us(t0, qpc_now());
+    (rally_pos, to_rally, to_home)
 }
 
-/// Computes utility score for `(drone -> enemy)` radiating 360 deg from the drone itself.
-/// Zero `sqrt`, zero `LineView`, zero facing cone: squared distance + anti-overkill + gentle priority.
 fn score_enemy(gx: f32, gy: f32, e: &EnemySnap, assigned: u32, is_current: bool) -> f32 {
     let dx = e.x - gx;
     let dy = e.y - gy;
@@ -725,8 +961,6 @@ fn score_enemy(gx: f32, gy: f32, e: &EnemySnap, assigned: u32, is_current: bool)
     s
 }
 
-/// Picks the best live hostile monster strictly within a 360-degree circle (`radius_px`)
-/// centered on the drone's own origin `(gx, gy)`. Skips already-lethal snapshot targets.
 fn pick_smart_target(
     st: &mut State,
     drone_key: usize,
@@ -766,7 +1000,6 @@ fn pick_smart_target(
 
     let (mut chosen_ptr, mut cx, mut cy, mut chp, mut cname, chosen_score) = best?;
 
-    // Target hysteresis: keep current target unless the new one is >= 20% better
     if let (Some(p), Some(ps)) = (prev, prev_score) {
         if p != chosen_ptr && chosen_score >= ps * HYSTERESIS_RATIO {
             if let Some(pe) = st.enemies.iter().find(|e| e.ptr == p) {
@@ -792,7 +1025,6 @@ fn pick_smart_target(
     Some((chosen_ptr, cx, cy, chp, cname))
 }
 
-/// Fires through-wall attacks from every live Flight Tech drone using the shared snapshot.
 unsafe fn run_through_wall_defense(base: usize) {
     let (hits, logs) = {
         let Ok(mut guard) = STATE.try_lock() else { return };
@@ -806,7 +1038,6 @@ unsafe fn run_through_wall_defense(base: usize) {
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
             if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, radius_px, true) {
-                // True 360-degree origin-centered attack: hit any live enemy within active_radius of THIS drone
                 let mut should_hit = false;
                 if let Some(en) = st.enemies.iter_mut().find(|e| e.ptr == ec) {
                     if en.hp > 0.0 {
@@ -845,7 +1076,6 @@ unsafe fn run_through_wall_defense(base: usize) {
     }
 }
 
-/// Blocks our Flight Tech drones from ever picking up ground resources.
 unsafe extern "thiscall" fn hook_drone_has_collect(this: *mut c_void) -> bool {
     if !this.is_null() {
         let key = this as usize;
@@ -871,9 +1101,6 @@ unsafe extern "thiscall" fn hook_drone_has_collect(this: *mut c_void) -> bool {
     }
 }
 
-/// Smart, zero-`LineView`, 360-degree target acquisition for our Flight Tech drones.
-/// NOTE: `AlienDroneLogic::GetEnemy` is an `IBaseMobGetEnemy` virtual method; `this` points to
-/// the subobject at `AlienDroneLogic + 0x148` (verified at 0x0026646A), so `mob` is `*(this + 0x20)`.
 unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_void {
     if !this.is_null() {
         let sub_ptr = this as usize;
@@ -926,7 +1153,6 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
                 log_line(&msg);
             }
             if let Some(ec) = picked.0 {
-                // UAF-proof check before returning raw IEnemyBase* (c + 0x568)
                 if is_creature_still_live(base, ec) {
                     return (ec + OFF_CREATURE_BATTLE_ENTITY) as *mut c_void;
                 }
@@ -942,14 +1168,11 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
     }
 }
 
-/// Keeps battery infinite, disables non-combat chores, syncs both radii,
-/// smoothly glides engaged drones toward their assigned target (stops at 2.8-tile ring),
-/// and keeps idle drones from drifting too high into the sky above the shelter.
 unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
-    let mut glide_goal: Option<(usize, f32, f32, f32)> = None; // (tf, tx, ty, speed)
+    let mut glide_goal: Option<(usize, f32, f32, f32)> = None;
     if !this.is_null() {
         let key = this as usize;
-        let (is_ours, radius, target_pos, shelter_top_px) = {
+        let (is_ours, radius, target_pos, rally_pos, shelter_top_px) = {
             if let Ok(mut guard) = STATE.try_lock() {
                 let st = guard.get_or_insert_with(default_state);
                 let ours = if st.tracked.contains(&key) {
@@ -966,19 +1189,26 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         false
                     }
                 };
-                let tpos = if ours {
+                let (tpos, rpos) = if ours {
                     let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
-                    st.drone_target
+                    let tp = st
+                        .drone_target
                         .get(&mob)
                         .and_then(|&ec| st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0))
-                        .map(|e| (e.x, e.y))
+                        .map(|e| (e.x, e.y));
+                    let rp = if st.rally_squad.contains(&mob) {
+                        st.rally.as_ref().map(|r| (r.x, r.y))
+                    } else {
+                        None
+                    };
+                    (tp, rp)
                 } else {
-                    None
+                    (None, None)
                 };
                 let stop = st.shelter_bbox.map(|(_, y0, _, y1, _)| y0.min(y1) * PX_PER_TILE);
-                (ours, st.active_radius, tpos, stop)
+                (ours, st.active_radius, tpos, rpos, stop)
             } else {
-                (false, 24, None, None)
+                (false, 24, None, None, None)
             }
         };
         if is_ours {
@@ -998,9 +1228,10 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                 *((mob + OFF_BASEMOB_RADIUS) as *mut i32) = radius;
                 let tf = *((mob + OFF_CREATURE_TRANSFORM) as *const usize);
                 if let Some((tx, ty)) = target_pos {
-                    glide_goal = Some((tf, tx, ty, 175.0));
+                    glide_goal = Some((tf, tx, ty, 180.0));
+                } else if let Some((rx, ry)) = rally_pos {
+                    glide_goal = Some((tf, rx, ry, 180.0));
                 } else if let Some(top_y) = shelter_top_px {
-                    // Gently pull idle sky-drifting drones down to within 8 tiles above shelter roof
                     let max_sky_y = top_y - 10.0 * PX_PER_TILE;
                     if let Some((gx, gy)) = get_transform_pos(tf) {
                         if gy < max_sky_y {
@@ -1016,7 +1247,6 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         orig(this, dt);
     }
 
-    // Apply gentle post-update glide so vanilla patrol doesn't trap drones high in the sky
     if let Some((tf, tx, ty, speed)) = glide_goal {
         let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.08 { dt } else { 0.016 };
         if let Some((gx, gy)) = get_transform_pos(tf) {
@@ -1045,20 +1275,68 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
     let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.25 { dt } else { 0.016 };
 
     // F9 whole-map instant-clear hotkey
-    let down = (GetAsyncKeyState(0x78) as u16 & 0x8000) != 0;
-    if down && !F9_HELD.swap(true, Ordering::SeqCst) {
+    let f9 = (GetAsyncKeyState(0x78) as u16 & 0x8000) != 0;
+    if f9 && !F9_HELD.swap(true, Ordering::SeqCst) {
         let killed = clear_flying_guards(base, None);
         log_line(&format!("F9 hotkey pressed -> cleared {killed} flying guard(s)."));
-    } else if !down {
+    } else if !f9 {
         F9_HELD.store(false, Ordering::SeqCst);
     }
 
-    let (frames, do_snap, do_attack, tier_msg, perf_msg) = {
+    // F10 rally/recall hotkey (uses live world mouse position)
+    let f10 = (GetAsyncKeyState(0x79) as u16 & 0x8000) != 0;
+    if f10 && !F10_HELD.swap(true, Ordering::SeqCst) {
+        let mpos = read_world_mouse_px(base);
+        let warp_info = {
+            if let Ok(mut guard) = STATE.try_lock() {
+                let st = guard.get_or_insert_with(default_state);
+                if let Some((mx, my)) = mpos {
+                    let near_cur = st
+                        .rally
+                        .as_ref()
+                        .map(|r| (r.x - mx).hypot(r.y - my) < 12.0 * PX_PER_TILE)
+                        .unwrap_or(false);
+                    let in_home = st
+                        .shelter_bbox
+                        .map(|(x0, y0, x1, y1, _)| {
+                            mx >= (x0 - 6.0) * PX_PER_TILE
+                                && mx <= (x1 + 6.0) * PX_PER_TILE
+                                && my >= (y0 - 6.0) * PX_PER_TILE
+                                && my <= (y1 + 6.0) * PX_PER_TILE
+                        })
+                        .unwrap_or(false);
+                    if st.rally.is_some() && (near_cur || in_home) {
+                        log_line("F10 hotkey -> RECALL home via portal.");
+                        st.rally = None;
+                    } else {
+                        set_rally_point(st, mx, my, true, "F10");
+                    }
+                    let (tr, th) = rebalance_squads(st);
+                    Some((st.rally.as_ref().map(|r| (r.x, r.y)), tr, th, shelter_center_px(st.shelter_bbox)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_info {
+            if let Some((rx, ry)) = rally_opt {
+                warp_squad_via_portal(base, &to_rally, rx, ry, "F10-out");
+            }
+            if let Some((hx, hy)) = home_opt {
+                warp_squad_via_portal(base, &to_home, hx, hy, "F10-home");
+            }
+        }
+    } else if !f10 {
+        F10_HELD.store(false, Ordering::SeqCst);
+    }
+
+    let (frames, do_attack, tier_msg, perf_msg, warp_data) = {
         let Ok(mut guard) = STATE.try_lock() else { return };
         let st = guard.get_or_insert_with(default_state);
         st.mm_frames = st.mm_frames.saturating_add(1);
 
-        // Adaptive FPS governor with hysteresis (smooth dt EMA, tuned to avoid flapping near 45 FPS)
         st.ema_dt = st.ema_dt * 0.96 + clamped_dt * 0.04;
         let fps = if st.ema_dt > 0.001 { 1.0 / st.ema_dt } else { 60.0 };
         let old_tier = st.tier;
@@ -1091,11 +1369,13 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         };
 
         st.snap_timer += clamped_dt;
-        let snap = if st.snap_timer >= st.tier.snapshot_interval() {
+        let warp_data = if st.snap_timer >= st.tier.snapshot_interval() {
+            let elapsed = st.snap_timer;
             st.snap_timer = 0.0;
-            true
+            let (rp, tr, th) = refresh_snapshot(base, st, elapsed);
+            Some((rp, tr, th, shelter_center_px(st.shelter_bbox)))
         } else {
-            false
+            None
         };
 
         st.attack_timer += clamped_dt;
@@ -1106,15 +1386,16 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
             false
         };
 
-        if snap {
-            refresh_snapshot(base, st);
-        }
-
         st.perf_log_timer += clamped_dt;
         let perf_msg = if st.perf_log_timer >= 15.0 && !st.guards.is_empty() {
             st.perf_log_timer = 0.0;
+            let rtag = st
+                .rally
+                .as_ref()
+                .map(|r| format!("{}({:.0},{:.0},sq={})", r.source, r.x, r.y, st.rally_squad.len()))
+                .unwrap_or_else(|| "home".to_owned());
             Some(format!(
-                "Perf: fps={fps:.1} tier={} scan={}us guards={} enemies={} shelter_enemies={} radius={}",
+                "Perf: fps={fps:.1} tier={} scan={}us guards={} enemies={} shelter={} radius={} mode={rtag}",
                 st.tier.label(),
                 st.last_scan_us,
                 st.guards.len(),
@@ -1126,10 +1407,17 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
             None
         };
 
-        (st.mm_frames, snap, atk, tier_msg, perf_msg)
+        (st.mm_frames, atk, tier_msg, perf_msg, warp_data)
     };
 
-    let _ = do_snap;
+    if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_data {
+        if let Some((rx, ry)) = rally_opt {
+            warp_squad_via_portal(base, &to_rally, rx, ry, "out");
+        }
+        if let Some((hx, hy)) = home_opt {
+            warp_squad_via_portal(base, &to_home, hx, hy, "home");
+        }
+    }
     if let Some(msg) = tier_msg {
         log_line(&msg);
     }
@@ -1144,8 +1432,6 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
     }
 }
 
-/// Intercepts `Game::CastMagic` using exact `CraftResource->m_name` at `+0x5C`
-/// so **叉号 (`flight_dismiss`)** clears all guards within 14 tiles of the cursor.
 unsafe extern "thiscall" fn hook_game_cast_magic(
     this: *mut c_void,
     pos_ptr: *const u8,
@@ -1153,6 +1439,7 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
 ) -> u32 {
     let base = exe_base();
     let mut is_dismiss = false;
+    let mut rally_req: Option<(&'static str, f32, f32)> = None;
     let mut target_px: Option<(f32, f32)> = None;
 
     if !pos_ptr.is_null() {
@@ -1173,6 +1460,13 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
             log_line(&format!(
                 "CastMagic MATCH flight_dismiss: res_id={res_id} name={res_name:?} target_px={target_px:?}"
             ));
+        } else if let (Some(ref nm), Some((tx, ty))) = (&res_name, target_px) {
+            let low = nm.to_ascii_lowercase();
+            if low.contains("horn") {
+                rally_req = Some(("horn", tx, ty));
+            } else if low.contains("portal") {
+                rally_req = Some(("portal", tx, ty));
+            }
         }
     }
 
@@ -1188,6 +1482,30 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
         log_line(&format!(
             "Dismiss spell cleared {killed} flying guard(s) within {DISMISS_RADIUS_TILES:.0} tiles."
         ));
+    } else if let Some((src, tx, ty)) = rally_req {
+        let warp_info = {
+            if let Ok(mut guard) = STATE.try_lock() {
+                let st = guard.get_or_insert_with(default_state);
+                let far = shelter_center_px(st.shelter_bbox)
+                    .map(|(sx, sy)| (tx - sx).hypot(ty - sy) >= RALLY_OUTSIDE_MIN_PX)
+                    .unwrap_or(true);
+                if src == "horn" || far {
+                    set_rally_point(st, tx, ty, true, src);
+                    let (tr, th) = rebalance_squads(st);
+                    Some((tr, th, shelter_center_px(st.shelter_bbox)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((to_rally, to_home, home_opt)) = warp_info {
+            warp_squad_via_portal(base, &to_rally, tx, ty, src);
+            if let Some((hx, hy)) = home_opt {
+                warp_squad_via_portal(base, &to_home, hx, hy, "home");
+            }
+        }
     }
     ret
 }
@@ -1250,14 +1568,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.490 installed (base=0x{base:08X}, fixed +dmg sign + target-glide + sky-cap + 360deg through-wall attack + FPS governor)."
+            "Flight Tech v0.500 installed (base=0x{base:08X}, RTS dynamic reserve + portal transit + horn/portal/F10/dwarfs rally + +dmg fix)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.490).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.500).");
     install_hook_once();
     0
 }
