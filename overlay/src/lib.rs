@@ -31,7 +31,7 @@ use crate::game_api::{
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 use crate::smart_ai::{
     install_smart_ai_hook, note_frame_dt, read_stats as read_smart_ai_stats, SMART_AI_ENABLED,
-    SMART_AI_IGNORE_WALLS, SMART_AI_RADIUS_TILES,
+    SMART_AI_IGNORE_WALLS, SMART_AI_RADIUS_TILES, TASK_SHORT_EXCLUDE,
 };
 
 static MODULE_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -181,7 +181,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.14 就绪（全矮人/英雄智能寻敌 + F7 鼠标直刷 + 落点准星）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.15 就绪（智能寻敌回退原版 + 任务防拉黑短冷却 1.5s）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -300,10 +300,10 @@ impl ImguiRenderLoop for OverlayApp {
             }
         }
         match install_smart_ai_hook() {
-            Ok(()) => log_line("Smart AI hook installed on Worker::GetEnemy (0x0084A900)."),
+            Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.2.14 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.15 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -341,7 +341,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.2.14")
+        ui.window("CTW增强 游戏内实时控制台 v0.2.15")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -445,6 +445,11 @@ impl ImguiRenderLoop for OverlayApp {
                 if ui.checkbox("忽略墙体视线(360°穿墙索敌)", &mut iw) {
                     SMART_AI_IGNORE_WALLS.store(iw, Ordering::Relaxed);
                 }
+                ui.same_line();
+                let mut ts = TASK_SHORT_EXCLUDE.load(Ordering::Relaxed);
+                if ui.checkbox("任务防卡死短冷却(1.5s重试)", &mut ts) {
+                    TASK_SHORT_EXCLUDE.store(ts, Ordering::Relaxed);
+                }
                 let mut r_val = SMART_AI_RADIUS_TILES.load(Ordering::Relaxed);
                 ui.set_next_item_width(180.0);
                 if ui.slider("寻敌半径(格)", 4, 40, &mut r_val) {
@@ -453,8 +458,8 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.same_line();
                 let st = read_smart_ai_stats();
                 ui.text_disabled(format!(
-                    "FPS:{:.0} 档:{} 扫描:{}us 怪:{} 分火:{} 锁定:{}",
-                    st.fps, st.tier_label, st.scan_us, st.enemies, st.assigned_targets, st.lock_count
+                    "FPS:{:.0} 档:{} 扫描:{}us 怪:{} 分火:{} 锁定:{} 解锁:{}",
+                    st.fps, st.tier_label, st.scan_us, st.enemies, st.assigned_targets, st.lock_count, st.exclude_shortened
                 ));
                 ui.separator();
 
@@ -869,7 +874,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.14)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.15)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

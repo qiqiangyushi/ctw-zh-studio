@@ -24,6 +24,7 @@ const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;
 const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C;
 const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18;
 const RVA_WORKER_GET_ENEMY: usize = 0x0084_A900; // IEnemyBase* __thiscall(Worker*)
+const RVA_WORKER_EXCLUDE_TASK: usize = 0x0084_8080; // void __thiscall(Worker*, const Task*, f32 duration)
 const RVA_WORKER_CAN_SIEGE: usize = 0x0083_B5C0; // bool __thiscall(Worker*, const [i32;2]*)
 const RVA_SEARCHER_LINE_VIEW: usize = 0x006C_6B30; // bool __cdecl(World*, i32, i32, const [i32;2]*)
 const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770; // const [f32;2]* __thiscall(Transform*)
@@ -64,6 +65,7 @@ const CROWD_PENALTY_SQ: f32 = (12.0 * PX_PER_TILE) * (12.0 * PX_PER_TILE);
 const HYSTERESIS_RATIO: f32 = 0.80;
 
 type WorkerGetEnemyFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
+type WorkerExcludeTaskFn = unsafe extern "thiscall" fn(*mut c_void, *const c_void, f32);
 type WorkerCanSiegeFn = unsafe extern "thiscall" fn(*mut c_void, *const [i32; 2]) -> bool;
 type LineViewFn = unsafe extern "cdecl" fn(*const c_void, i32, i32, *const [i32; 2]) -> bool;
 type TransformGetPosFn = unsafe extern "thiscall" fn(*const c_void) -> *const [f32; 2];
@@ -73,6 +75,8 @@ type GetHealtFn = unsafe extern "thiscall" fn(*const c_void) -> f32;
 pub static SMART_AI_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static SMART_AI_IGNORE_WALLS: AtomicBool = AtomicBool::new(false);
 pub static SMART_AI_RADIUS_TILES: AtomicI32 = AtomicI32::new(16);
+pub static TASK_SHORT_EXCLUDE: AtomicBool = AtomicBool::new(true);
+static EXCLUDE_SHORTENED_COUNT: AtomicU32 = AtomicU32::new(0);
 static SMART_AI_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static EMA_FPS_X10: AtomicU32 = AtomicU32::new(600);
 static LAST_SCAN_US: AtomicU32 = AtomicU32::new(0);
@@ -82,6 +86,7 @@ static LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
 static CUR_TIER: AtomicU32 = AtomicU32::new(0); // 0=HIGH, 1=MID, 2=LOW
 
 static mut ORIG_WORKER_GET_ENEMY: Option<WorkerGetEnemyFn> = None;
+static mut ORIG_WORKER_EXCLUDE_TASK: Option<WorkerExcludeTaskFn> = None;
 
 #[derive(Clone, Copy)]
 struct EnemySnap {
@@ -122,6 +127,7 @@ pub struct SmartAiStats {
     pub enemies: u32,
     pub assigned_targets: u32,
     pub lock_count: u32,
+    pub exclude_shortened: u32,
 }
 
 pub fn read_stats() -> SmartAiStats {
@@ -137,6 +143,7 @@ pub fn read_stats() -> SmartAiStats {
         enemies: LAST_ENEMY_CNT.load(Ordering::Relaxed),
         assigned_targets: LAST_ASSIGNED_CNT.load(Ordering::Relaxed),
         lock_count: LOCK_COUNT.load(Ordering::Relaxed),
+        exclude_shortened: EXCLUDE_SHORTENED_COUNT.load(Ordering::Relaxed),
     }
 }
 
@@ -445,16 +452,38 @@ unsafe fn refresh_snapshot_if_stale(base: usize, st: &mut SmartAiState) -> i32 {
     eff_r
 }
 
+unsafe fn call_orig_get_enemy(this: *mut c_void) -> *mut c_void {
+    if let Some(orig) = ORIG_WORKER_GET_ENEMY {
+        orig(this)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Shortens long task-exclusion cooldowns (e.g., 5s-30s -> 1.5s) so dwarves retry
+/// nearby blocked/stuck tasks quickly instead of standing idle.
+unsafe extern "thiscall" fn hk_worker_exclude_task(
+    this: *mut c_void,
+    task: *const c_void,
+    duration: f32,
+) {
+    let eff_dur = if TASK_SHORT_EXCLUDE.load(Ordering::Relaxed) && duration.is_finite() && duration > 1.5 {
+        EXCLUDE_SHORTENED_COUNT.fetch_add(1, Ordering::Relaxed);
+        1.5
+    } else {
+        duration
+    };
+    if let Some(orig) = ORIG_WORKER_EXCLUDE_TASK {
+        orig(this, task, eff_dur);
+    }
+}
+
 unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_void {
     if this.is_null() {
         return std::ptr::null_mut();
     }
     if !SMART_AI_ENABLED.load(Ordering::Relaxed) {
-        return if let Some(orig) = ORIG_WORKER_GET_ENEMY {
-            orig(this)
-        } else {
-            std::ptr::null_mut()
-        };
+        return call_orig_get_enemy(this);
     }
 
     let w = this as usize;
@@ -482,12 +511,12 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
 
     let chosen = {
         let Ok(mut guard) = AI_STATE.try_lock() else {
-            return std::ptr::null_mut();
+            return call_orig_get_enemy(this);
         };
         let st = guard.get_or_insert_with(default_state);
         let eff_r = refresh_snapshot_if_stale(base, st);
         if st.enemies.is_empty() {
-            return std::ptr::null_mut();
+            return call_orig_get_enemy(this);
         }
         let max_d2 = (eff_r as f32 * PX_PER_TILE) * (eff_r as f32 * PX_PER_TILE);
         let prev = st.worker_target.get(&w).copied();
@@ -531,7 +560,7 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
         }
 
         if top_len == 0 {
-            return std::ptr::null_mut();
+            return call_orig_get_enemy(this);
         }
 
         // Lazy LineView: only check the top 4 closest candidates (10x faster than vanilla!)
@@ -544,7 +573,7 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
             }
         }
         let Some((mut chosen_ptr, chosen_score)) = picked else {
-            return std::ptr::null_mut();
+            return call_orig_get_enemy(this);
         };
 
         // Target hysteresis: keep current target unless new one is >= 20% better
@@ -575,7 +604,7 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
     if is_creature_still_live(base, chosen) {
         (chosen + OFF_CREATURE_BATTLE_ENTITY) as *mut c_void
     } else {
-        std::ptr::null_mut()
+        call_orig_get_enemy(this)
     }
 }
 
@@ -600,6 +629,17 @@ pub fn install_smart_ai_hook() -> Result<(), String> {
         let e1 = MH_EnableHook(target);
         if e1 != MH_STATUS::MH_OK && e1 != MH_STATUS::MH_ERROR_ENABLED {
             return Err(format!("启用 Worker::GetEnemy Hook 失败: {e1:?}"));
+        }
+
+        let ex_target = (base + RVA_WORKER_EXCLUDE_TASK) as *mut c_void;
+        let mut ex_orig: *mut c_void = std::ptr::null_mut();
+        let s2 = MH_CreateHook(ex_target, hk_worker_exclude_task as *mut c_void, &mut ex_orig);
+        if s2 == MH_STATUS::MH_OK || s2 == MH_STATUS::MH_ERROR_ALREADY_CREATED {
+            if !ex_orig.is_null() {
+                ORIG_WORKER_EXCLUDE_TASK =
+                    Some(std::mem::transmute::<*mut c_void, WorkerExcludeTaskFn>(ex_orig));
+            }
+            let _ = MH_EnableHook(ex_target);
         }
     }
     SMART_AI_HOOK_OK.store(true, Ordering::SeqCst);
