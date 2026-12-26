@@ -1064,3 +1064,70 @@ pub fn set_draw_houses_debug(on: bool) -> Result<String, String> {
         "已关闭原生房屋边框调试显示".to_string()
     })
 }
+
+const RVA_MONSTERS_ADD_CREATURE: usize = 0x005D_9BC0; // MonstersManager::AddCreature(BaseString, *const [i32;2], u32, u32) (ret 0x24)
+
+#[repr(C)]
+struct NativeBaseString {
+    data: [u8; 16],
+    len: usize,
+    cap: usize,
+}
+
+impl NativeBaseString {
+    fn from_inline(s: &str) -> Result<Self, String> {
+        let bytes = s.as_bytes();
+        if bytes.len() > 15 {
+            return Err(format!("生物名超过 SSO 上限 (15 字节): {s}"));
+        }
+        let mut data = [0u8; 16];
+        data[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            data,
+            len: bytes.len(),
+            cap: 15,
+        })
+    }
+}
+
+type AddCreatureFn =
+    unsafe extern "thiscall" fn(*mut c_void, NativeBaseString, *const [i32; 2], u32, u32);
+
+/// Spawns `count` creatures by exact XML name right above the built shelter roof
+/// (or at the current mouse tile if no shelter exists yet).
+pub fn spawn_monsters_near_shelter(creature_name: &str, count: usize) -> Result<String, String> {
+    let count = count.clamp(1, 20);
+    // Validate SSO length before calling into game engine
+    let _ = NativeBaseString::from_inline(creature_name)?;
+
+    let base = exe_base();
+    if base == 0 {
+        return Err("无法获取主模块基址".to_string());
+    }
+    let mm = unsafe { *((base + RVA_MONSTERS_PTR_GLOBAL) as *const *mut c_void) };
+    if mm.is_null() {
+        return Err("MonstersManager 尚未就绪，请先进入存档".to_string());
+    }
+
+    let (base_x, base_y, src_label) = if let Some(sb) = read_shelter_bounds() {
+        let cx = ((sb.min_x + sb.max_x) * 0.5).round() as i32;
+        let cy = (sb.min_y.min(sb.max_y) - 1.0).round().max(1.0) as i32;
+        (cx, cy, "屋顶")
+    } else if let Some((mx, my)) = read_world_mouse_pos() {
+        ((mx / 60).max(1), (my / 60).max(1), "鼠标")
+    } else {
+        return Err("无法定位刷怪坐标（未找到庇护所或鼠标）".to_string());
+    };
+
+    let add_fn: AddCreatureFn =
+        unsafe { std::mem::transmute((base + RVA_MONSTERS_ADD_CREATURE) as *const c_void) };
+    for i in 0..count {
+        let offset_x = (i as i32 - (count as i32) / 2) * 2;
+        let cell = [(base_x + offset_x).max(2), base_y];
+        let name_arg = NativeBaseString::from_inline(creature_name)?;
+        unsafe {
+            add_fn(mm, name_arg, &cell, 1, 0);
+        }
+    }
+    Ok(format!("已在{src_label} ({base_x},{base_y}) 召唤 {count} 只 {creature_name}"))
+}
