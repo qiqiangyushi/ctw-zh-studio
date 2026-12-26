@@ -360,6 +360,7 @@ unsafe fn cache_dismiss_res_id(base: usize) {
     DISMISS_CACHE_DONE.store(true, Ordering::SeqCst);
     let get_ptr: WorldGetResPtrFn = std::mem::transmute(base + RVA_WORLD_GET_RES_PTR);
     let mut found_id: i32 = -1;
+    let mut named_ok: usize = 0;
     let mut tail_names: Vec<String> = Vec::new();
     for idx in 0..count {
         let rp = get_ptr(world as *const c_void, idx as i32);
@@ -368,6 +369,7 @@ unsafe fn cache_dismiss_res_id(base: usize) {
         }
         let nm = read_msvc_string(rp as usize + OFF_RES_NAME_SSO);
         if let Some(ref s) = nm {
+            named_ok += 1;
             if s == "flight_dismiss" {
                 found_id = idx as i32;
             }
@@ -375,14 +377,27 @@ unsafe fn cache_dismiss_res_id(base: usize) {
                 tail_names.push(format!("{idx}={s}"));
             }
         } else if idx + 8 >= count {
-            tail_names.push(format!("{idx}=<none>"));
+            let b = std::slice::from_raw_parts(rp as *const u8, 28);
+            let hx = b.iter().map(|v| format!("{v:02X}")).collect::<Vec<_>>().join("");
+            tail_names.push(format!("{idx}=<hex:{hx}>"));
         }
     }
+    let sample0 = {
+        let rp = get_ptr(world as *const c_void, 0);
+        if !rp.is_null() {
+            let nm0 = read_msvc_string(rp as usize + OFF_RES_NAME_SSO);
+            let b = std::slice::from_raw_parts(rp as *const u8, 28);
+            let hx = b.iter().map(|v| format!("{v:02X}")).collect::<Vec<_>>().join("");
+            format!("0={nm0:?} hex={hx}")
+        } else {
+            "0=null".to_owned()
+        }
+    };
     DISMISS_RES_ID.store(found_id, Ordering::SeqCst);
     log_line(&format!(
-        "Cached flight_dismiss res_id={found_id} (count={count}) tail=[{}]",
-        tail_names.join(", ")
+        "Cached flight_dismiss res_id={found_id} (named_ok={named_ok}/{count}) {sample0}"
     ));
+    log_line(&format!("Tail resources: {}", tail_names.join(" | ")));
 }
 
 /// Resolves `res_ptr` passed to `Game::CastMagic` to its `CraftResource` name via `res_id` at `+0x50`
@@ -1284,14 +1299,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.410 installed (base=0x{base:08X}, cached DISMISS_RES_ID + 14-tile dismiss + roof patrol + ZAP_DIAG + F9)."
+            "Flight Tech v0.420 installed (base=0x{base:08X}, dual AlienDroneLogic guards + dismiss res_id hex diag + F9)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.410).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.420).");
     install_hook_once();
     0
 }
