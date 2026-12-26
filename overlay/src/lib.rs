@@ -100,7 +100,7 @@ impl OverlayApp {
             god_mode_dwarves: false,
             one_hit_kill: false,
             free_dig_machine: false,
-            status_line: "v0.2.5 就绪 · 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.6 就绪 · 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -188,7 +188,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.5 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.6 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -201,7 +201,7 @@ impl ImguiRenderLoop for OverlayApp {
         }
 
         let mut open = self.visible;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.5")
+        ui.window("CTW-ZH 游戏内实时控制台 v0.2.6")
             .opened(&mut open)
             .position([90.0, 90.0], Condition::FirstUseEver)
             .size([860.0, 840.0], Condition::FirstUseEver)
@@ -510,7 +510,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 if ui.button("隐藏面板 (F8)") {
-                    self.visible = false;
+                    open = false;
                 }
             });
         self.visible = open;
@@ -536,7 +536,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.5)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.6)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
