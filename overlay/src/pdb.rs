@@ -265,3 +265,110 @@ pub fn scan_game_symbols() -> PdbScanReport {
         status,
     }
 }
+
+/// Dynamic RVA resolver backed by local `CraftWorld_steam.pdb` (never bundled/committed).
+/// Matches exact C++ symbol names and returns `(name, rva)` pairs; callers keep hardcoded
+/// defaults whenever the PDB is absent or a symbol is not found.
+static RESOLVE_TARGETS: &[&str] = &[
+    "Game::GetInstance",
+    "CharLevels::GetInstance",
+    "Game::SetMana",
+    "CharLevels::AddExp",
+    "DayTime::Update",
+    "DayTime::SetCurrentDayTime",
+    "MPortal::Close",
+    "Worker::OnAttack",
+    "BattleEntity::OnAttack",
+    "DigMachineEntity::UpdateBuild",
+    "DigMachineEntity::UseMana",
+    "World::GetResourceCount",
+    "World::GetResourcePtr",
+    "World::ChangeResourceCount",
+    "Houses::CalcBBox",
+    "Houses::GetValidHouseByPos",
+    "AlienDroneLogic::GetRandomBBoxSurfaceCells",
+    "AlienDroneLogic::Update",
+    "CannonBall::Update",
+    "OrbitalMissile::Update",
+    "LaserMissile::Update",
+    "FastPanelDialog::RefreshGameSpeed",
+    "BaseMob::OnAttack",
+    "Cheat::DrawHouses",
+];
+
+static RESOLVED_ACC: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+static RESOLVE_BASE: Mutex<u64> = Mutex::new(0);
+
+unsafe extern "system" fn resolve_cb(
+    p_sym_info: *const SYMBOL_INFO,
+    _symbol_size: u32,
+    _user_context: *const c_void,
+) -> i32 {
+    if p_sym_info.is_null() {
+        return 1;
+    }
+    let info = &*p_sym_info;
+    let name_len = info.NameLen as usize;
+    if name_len == 0 || name_len > 200 {
+        return 1;
+    }
+    let bytes = std::slice::from_raw_parts(info.Name.as_ptr() as *const u8, name_len);
+    let Ok(name) = std::str::from_utf8(bytes) else {
+        return 1;
+    };
+    if let Some(&canon) = RESOLVE_TARGETS.iter().find(|&&t| t == name) {
+        let base = RESOLVE_BASE.lock().map(|g| *g).unwrap_or(0);
+        if info.Address > base {
+            let rva = (info.Address - base) as usize;
+            if let Ok(mut list) = RESOLVED_ACC.lock() {
+                if !list.iter().any(|(k, _)| *k == canon) {
+                    list.push((canon, rva));
+                }
+            }
+        }
+    }
+    1
+}
+
+/// Resolve core & advanced RVAs from local `CraftWorld_steam.pdb`.
+/// Returns `(resolved_pairs, status_summary)`. Never panics if PDB is absent.
+pub fn resolve_rvas_from_pdb() -> (Vec<(&'static str, usize)>, String) {
+    let (main_pdb, _) = check_pdb_files();
+    if !main_pdb {
+        return (
+            Vec::new(),
+            "无 PDB，使用内置 RVA 表回退".to_string(),
+        );
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+        .unwrap_or_default();
+    let search_path = std::ffi::CString::new(exe_dir).unwrap_or_default();
+    if let Ok(mut list) = RESOLVED_ACC.lock() {
+        list.clear();
+    }
+    let ok = unsafe {
+        let base = GetModuleHandleA(std::ptr::null()) as u64;
+        if let Ok(mut b) = RESOLVE_BASE.lock() {
+            *b = base;
+        }
+        let proc_h = GetCurrentProcess();
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        if SymInitialize(proc_h, search_path.as_ptr() as *const u8, 1) == 0 {
+            false
+        } else {
+            let mask = b"*\0";
+            let en = SymEnumSymbols(proc_h, base, mask.as_ptr(), Some(resolve_cb), std::ptr::null());
+            SymCleanup(proc_h);
+            en != 0
+        }
+    };
+    let pairs = RESOLVED_ACC.lock().map(|g| g.clone()).unwrap_or_default();
+    let status = if ok && !pairs.is_empty() {
+        format!("PDB 已校准 {}/{} 个 RVA", pairs.len(), RESOLVE_TARGETS.len())
+    } else {
+        "PDB 校准未命中，回退内置 RVA 表".to_string()
+    };
+    (pairs, status)
+}

@@ -231,8 +231,26 @@ pub fn install_game_hooks() -> Result<String, String> {
     if base == 0 {
         return Err("无法获取主模块基址".to_string());
     }
+    // Dynamic PDB calibration with silent fallback to byte-verified hardcoded RVAs
+    let (resolved, pdb_status) = crate::pdb::resolve_rvas_from_pdb();
+    let pick = |name: &str, fallback: usize| -> usize {
+        resolved
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| *v)
+            .unwrap_or(fallback)
+    };
+    let rva_dt_update = pick("DayTime::Update", RVA_DAYTIME_UPDATE);
+    let rva_mp_close = pick("MPortal::Close", RVA_MPORTAL_CLOSE);
+    let rva_wo_attack = pick("Worker::OnAttack", RVA_WORKER_ON_ATTACK);
+    let rva_bo_attack = pick("BattleEntity::OnAttack", RVA_BATTLE_ON_ATTACK);
+    let rva_dig_mana = pick("DigMachineEntity::UseMana", RVA_DIG_USE_MANA);
+    let rva_dig_build = pick("DigMachineEntity::UpdateBuild", RVA_DIG_UPDATE_BUILD);
+    if let Some((_, rva)) = resolved.iter().find(|(k, _)| *k == "Cheat::DrawHouses") {
+        RVA_CHEAT_DRAW_HOUSES_LIVE.store(*rva, Ordering::Relaxed);
+    }
     unsafe {
-        let dt_target = (base + RVA_DAYTIME_UPDATE) as *mut c_void;
+        let dt_target = (base + rva_dt_update) as *mut c_void;
         let mut dt_orig: *mut c_void = std::ptr::null_mut();
         let s1 = MH_CreateHook(dt_target, hk_daytime_update as *mut c_void, &mut dt_orig);
         if s1 != MH_STATUS::MH_OK && s1 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
@@ -246,7 +264,7 @@ pub fn install_game_hooks() -> Result<String, String> {
             return Err(format!("启用 DayTime::Update Hook 失败: {e1:?}"));
         }
 
-        let mp_target = (base + RVA_MPORTAL_CLOSE) as *mut c_void;
+        let mp_target = (base + rva_mp_close) as *mut c_void;
         let mut mp_orig: *mut c_void = std::ptr::null_mut();
         let s2 = MH_CreateHook(mp_target, hk_mportal_close as *mut c_void, &mut mp_orig);
         if s2 != MH_STATUS::MH_OK && s2 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
@@ -260,7 +278,7 @@ pub fn install_game_hooks() -> Result<String, String> {
             return Err(format!("启用 MPortal::Close Hook 失败: {e2:?}"));
         }
 
-        let wo_target = (base + RVA_WORKER_ON_ATTACK) as *mut c_void;
+        let wo_target = (base + rva_wo_attack) as *mut c_void;
         let mut wo_orig: *mut c_void = std::ptr::null_mut();
         let s3 = MH_CreateHook(wo_target, hk_worker_on_attack as *mut c_void, &mut wo_orig);
         if s3 != MH_STATUS::MH_OK && s3 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
@@ -274,7 +292,7 @@ pub fn install_game_hooks() -> Result<String, String> {
             return Err(format!("启用 Worker::OnAttack Hook 失败: {e3:?}"));
         }
 
-        let bo_target = (base + RVA_BATTLE_ON_ATTACK) as *mut c_void;
+        let bo_target = (base + rva_bo_attack) as *mut c_void;
         let mut bo_orig: *mut c_void = std::ptr::null_mut();
         let s4 = MH_CreateHook(bo_target, hk_battle_on_attack as *mut c_void, &mut bo_orig);
         if s4 != MH_STATUS::MH_OK && s4 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
@@ -288,7 +306,7 @@ pub fn install_game_hooks() -> Result<String, String> {
             return Err(format!("启用 BattleEntity::OnAttack Hook 失败: {e4:?}"));
         }
 
-        let dm_target = (base + RVA_DIG_USE_MANA) as *mut c_void;
+        let dm_target = (base + rva_dig_mana) as *mut c_void;
         let mut dm_orig: *mut c_void = std::ptr::null_mut();
         let s5 = MH_CreateHook(dm_target, hk_dig_use_mana as *mut c_void, &mut dm_orig);
         if s5 != MH_STATUS::MH_OK && s5 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
@@ -302,7 +320,7 @@ pub fn install_game_hooks() -> Result<String, String> {
             return Err(format!("启用 DigMachineEntity::UseMana Hook 失败: {e5:?}"));
         }
 
-        let db_target = (base + RVA_DIG_UPDATE_BUILD) as *mut c_void;
+        let db_target = (base + rva_dig_build) as *mut c_void;
         let mut db_orig: *mut c_void = std::ptr::null_mut();
         let s6 = MH_CreateHook(db_target, hk_dig_update_build as *mut c_void, &mut db_orig);
         if s6 != MH_STATUS::MH_OK && s6 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
@@ -317,7 +335,7 @@ pub fn install_game_hooks() -> Result<String, String> {
         }
     }
     HOOKS_OK.store(true, Ordering::SeqCst);
-    Ok(format!("已挂载 6 组实时 Hook（基址 0x{base:08X}）"))
+    Ok(format!("6组Hook就绪 | {pdb_status}（基址 0x{base:08X}）"))
 }
 
 fn live_daytime_ptr() -> Option<*mut c_void> {
@@ -916,4 +934,133 @@ pub fn set_all_monsters_hp_one() -> Result<String, String> {
         }
     }
     Ok(format!("已将 {hit} 只存活野怪/非矮人生物压血至 1"))
+}
+
+// Byte-verified RVAs & offsets for speed, shelter bounds, and debug house draw
+const RVA_GAME_PTR_GLOBAL: usize = 0x00E9_0560; // Game* (from FastPanelDialog::RefreshGameSpeed)
+const OFF_GAME_SPEED: usize = 0x158;            // f32 Game::m_game_speed
+const OFF_WORLD_HOUSES: usize = 0x1A0;          // World::m_houses (Houses*)
+const OFF_HOUSES_BEGIN: usize = 0x08;           // House** begin
+const OFF_HOUSES_END: usize = 0x0C;             // House** end
+const OFF_HOUSE_VALID: usize = 0x14;            // u8 is_valid
+const OFF_HOUSE_MIN_X: usize = 0x4C;
+const OFF_HOUSE_MIN_Y: usize = 0x50;
+const OFF_HOUSE_MAX_X: usize = 0x54;
+const OFF_HOUSE_MAX_Y: usize = 0x58;
+const RVA_CHEAT_DRAW_HOUSES: usize = 0x00E9_5A8F;
+
+static RVA_CHEAT_DRAW_HOUSES_LIVE: AtomicUsize = AtomicUsize::new(RVA_CHEAT_DRAW_HOUSES);
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShelterBounds {
+    pub rooms: usize,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+pub fn read_game_speed() -> Option<f32> {
+    let base = exe_base();
+    if base == 0 {
+        return None;
+    }
+    unsafe {
+        let game = *((base + RVA_GAME_PTR_GLOBAL) as *const usize);
+        if game < 0x10000 {
+            return None;
+        }
+        let sp = *((game + OFF_GAME_SPEED) as *const f32);
+        if sp.is_finite() && sp >= 0.0 && sp <= 20.0 {
+            Some(sp)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn set_game_speed(speed: f32) -> Result<String, String> {
+    if !(0.25..=10.0).contains(&speed) {
+        return Err("倍速范围需在 0.25 ~ 10 之间".to_string());
+    }
+    let base = exe_base();
+    if base == 0 {
+        return Err("无法获取主模块基址".to_string());
+    }
+    unsafe {
+        let game = *((base + RVA_GAME_PTR_GLOBAL) as *const usize);
+        if game < 0x10000 {
+            return Err("Game 实例尚未就绪，请先进入存档".to_string());
+        }
+        *((game + OFF_GAME_SPEED) as *mut f32) = speed;
+    }
+    Ok(format!("已设置游戏倍速为 {speed:.1}×"))
+}
+
+pub fn read_shelter_bounds() -> Option<ShelterBounds> {
+    let base = exe_base();
+    if base == 0 {
+        return None;
+    }
+    unsafe {
+        let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
+        if world < 0x10000 {
+            return None;
+        }
+        let houses = *((world + OFF_WORLD_HOUSES) as *const usize);
+        if houses < 0x10000 {
+            return None;
+        }
+        let begin = *((houses + OFF_HOUSES_BEGIN) as *const usize);
+        let end = *((houses + OFF_HOUSES_END) as *const usize);
+        if begin < 0x10000 || end <= begin || (end - begin) % 4 != 0 {
+            return None;
+        }
+        let count = (end - begin) / 4;
+        if count > 512 {
+            return None;
+        }
+        let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+        let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
+        let mut rooms = 0usize;
+        for i in 0..count {
+            let h = *((begin + i * 4) as *const usize);
+            if h < 0x10000 || *((h + OFF_HOUSE_VALID) as *const u8) == 0 {
+                continue;
+            }
+            let x0 = *((h + OFF_HOUSE_MIN_X) as *const f32);
+            let y0 = *((h + OFF_HOUSE_MIN_Y) as *const f32);
+            let x1 = *((h + OFF_HOUSE_MAX_X) as *const f32);
+            let y1 = *((h + OFF_HOUSE_MAX_Y) as *const f32);
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() || x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            rooms += 1;
+        }
+        if rooms == 0 {
+            None
+        } else {
+            Some(ShelterBounds { rooms, min_x, min_y, max_x, max_y })
+        }
+    }
+}
+
+pub fn set_draw_houses_debug(on: bool) -> Result<String, String> {
+    let base = exe_base();
+    if base == 0 {
+        return Err("无法获取主模块基址".to_string());
+    }
+    let rva = RVA_CHEAT_DRAW_HOUSES_LIVE.load(Ordering::Relaxed);
+    unsafe {
+        *((base + rva) as *mut u8) = if on { 1 } else { 0 };
+    }
+    Ok(if on {
+        "已开启原生房屋边框调试显示 (Cheat::DrawHouses)".to_string()
+    } else {
+        "已关闭原生房屋边框调试显示".to_string()
+    })
 }

@@ -18,11 +18,12 @@ use hudhook::{Hudhook, ImguiRenderLoop, MessageFilter, RenderContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
 
 use crate::game_api::{
-    add_exp, install_game_hooks, note_render_tick, read_daytime, read_monsters_count,
-    read_warehouse_summary, read_workers_hp_summary, read_world_mouse_pos, search_warehouse_items,
-    set_all_items_count, set_all_monsters_hp_one, set_all_workers_damage, set_all_workers_hp,
-    set_all_workers_satiety, set_day_or_night, set_mana, set_single_item_count,
-    ResourceItemRow, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
+    add_exp, install_game_hooks, note_render_tick, read_daytime, read_game_speed,
+    read_monsters_count, read_shelter_bounds, read_warehouse_summary, read_workers_hp_summary,
+    read_world_mouse_pos, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
+    set_all_workers_damage, set_all_workers_hp, set_all_workers_satiety, set_day_or_night,
+    set_draw_houses_debug, set_game_speed, set_mana, set_single_item_count, ResourceItemRow,
+    ShelterBounds, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
     GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
     PORTAL_BLOCK_COUNT,
 };
@@ -109,6 +110,8 @@ struct OverlayApp {
     workers_hp_cache: Option<(usize, f32, f32, f32, f32)>,
     workers_hp_cache_frame: u64,
     monsters_cache: Option<usize>,
+    shelter_cache: Option<ShelterBounds>,
+    draw_houses: bool,
     freeze_daytime: bool,
     lock_portals: bool,
     god_mode_dwarves: bool,
@@ -156,12 +159,14 @@ impl OverlayApp {
             workers_hp_cache: None,
             workers_hp_cache_frame: 0,
             monsters_cache: None,
+            shelter_cache: None,
+            draw_houses: false,
             freeze_daytime: fd,
             lock_portals: lp,
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.8 就绪（已固定模块防退出崩溃）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.9 就绪（PDB动态校准 + 3×/4×倍速 + 庇护所边界）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -259,7 +264,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.8 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.9 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -273,7 +278,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.2.8")
+        ui.window("CTW增强 游戏内实时控制台 v0.2.9")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -284,6 +289,7 @@ impl ImguiRenderLoop for OverlayApp {
                 {
                     self.workers_hp_cache = read_workers_hp_summary();
                     self.monsters_cache = read_monsters_count();
+                    self.shelter_cache = read_shelter_bounds();
                     self.workers_hp_cache_frame = self.frame_count.max(1);
                 }
                 let mouse_str = read_world_mouse_pos()
@@ -296,10 +302,36 @@ impl ImguiRenderLoop for OverlayApp {
                 let day_str = read_daytime()
                     .map(|dt| format!("第{}天 {}", dt.day, if dt.state == 0 { "白天" } else { "黑夜" }))
                     .unwrap_or_else(|| "未进存档".to_string());
+                let spd_str = read_game_speed()
+                    .map(|s| format!("倍速:{s:.1}×"))
+                    .unwrap_or_else(|| "倍速:--".to_string());
                 ui.text_disabled(format!(
-                    "{day_str} | {mon_str} | {mouse_str} | 帧:{} | {}",
+                    "{day_str} | {spd_str} | {mon_str} | {mouse_str} | 帧:{} | {}",
                     self.frame_count, self.hook_status
                 ));
+                if let Some(sb) = self.shelter_cache {
+                    ui.text_disabled(format!(
+                        "庇护所: {}间 | X[{:.0}..{:.0}] (宽{:.0}) | Y[{:.0}..{:.0}] (高{:.0})",
+                        sb.rooms,
+                        sb.min_x,
+                        sb.max_x,
+                        sb.max_x - sb.min_x,
+                        sb.min_y,
+                        sb.max_y,
+                        sb.max_y - sb.min_y
+                    ));
+                }
+                for sp in [1.0f32, 1.5, 2.0, 3.0, 4.0] {
+                    if ui.button(format!("{sp}×")) {
+                        let r = set_game_speed(sp);
+                        self.report(r);
+                    }
+                    ui.same_line();
+                }
+                if ui.checkbox("房屋边框调试(DrawHouses)", &mut self.draw_houses) {
+                    let r = set_draw_houses_debug(self.draw_houses);
+                    self.report(r);
+                }
                 ui.separator();
 
                 // 1. Live Experience
@@ -713,7 +745,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.8)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.9)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
