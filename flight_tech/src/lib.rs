@@ -13,7 +13,7 @@ use std::ffi::{c_int, c_void};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use hudhook::mh::{MH_CreateHook, MH_EnableHook, MH_Initialize, MH_STATUS};
@@ -128,6 +128,8 @@ static PTERO_DIAG_DONE: AtomicBool = AtomicBool::new(false);
 static F9_HELD: AtomicBool = AtomicBool::new(false);
 static DRONE_Y_DIAG_DONE: AtomicBool = AtomicBool::new(false);
 static ZAP_DIAG_DONE: AtomicBool = AtomicBool::new(false);
+static DISMISS_RES_ID: AtomicI32 = AtomicI32::new(-1);
+static DISMISS_CACHE_DONE: AtomicBool = AtomicBool::new(false);
 static mut ORIG_MONSTERS_UPDATE: Option<MonstersUpdateFn> = None;
 static mut ORIG_DRONE_UPDATE: Option<DroneUpdateFn> = None;
 static mut ORIG_DRONE_HAS_COLLECT: Option<DroneHasCollectFn> = None;
@@ -336,12 +338,60 @@ unsafe fn set_creature_pos(c: usize, c_tf: usize, x: f32, y: f32) {
     }
 }
 
+/// Scans `World::m_craft_resources` once to cache the exact `res_id` of `"flight_dismiss"`
+/// (works on every player's PC regardless of mod load order).
+unsafe fn cache_dismiss_res_id(base: usize) {
+    if DISMISS_CACHE_DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
+    if world < 0x10000 {
+        return;
+    }
+    let begin = *((world + OFF_WORLD_RES_BEGIN) as *const usize);
+    let end = *((world + OFF_WORLD_RES_END) as *const usize);
+    if begin < 0x10000 || end <= begin {
+        return;
+    }
+    let count = (end - begin) / CRAFT_RESOURCE_STRIDE;
+    if count == 0 || count > 10_000 {
+        return;
+    }
+    DISMISS_CACHE_DONE.store(true, Ordering::SeqCst);
+    let get_ptr: WorldGetResPtrFn = std::mem::transmute(base + RVA_WORLD_GET_RES_PTR);
+    let mut found_id: i32 = -1;
+    let mut tail_names: Vec<String> = Vec::new();
+    for idx in 0..count {
+        let rp = get_ptr(world as *const c_void, idx as i32);
+        if rp.is_null() {
+            continue;
+        }
+        let nm = read_msvc_string(rp as usize + OFF_RES_NAME_SSO);
+        if let Some(ref s) = nm {
+            if s == "flight_dismiss" {
+                found_id = idx as i32;
+            }
+            if idx + 8 >= count {
+                tail_names.push(format!("{idx}={s}"));
+            }
+        } else if idx + 8 >= count {
+            tail_names.push(format!("{idx}=<none>"));
+        }
+    }
+    DISMISS_RES_ID.store(found_id, Ordering::SeqCst);
+    log_line(&format!(
+        "Cached flight_dismiss res_id={found_id} (count={count}) tail=[{}]",
+        tail_names.join(", ")
+    ));
+}
+
 /// Resolves `res_ptr` passed to `Game::CastMagic` to its `CraftResource` name via `res_id` at `+0x50`
-/// and `World::GetResourcePtr` (`0x0089_9930`), with fallback to `World::m_craft_resources` range lookup.
+/// and `World::GetResourcePtr` (`0x0089_9930`).
 unsafe fn find_resource_name_by_props(base: usize, props_ptr: usize) -> (i32, Option<String>) {
     if base == 0 || props_ptr < 0x10000 {
         return (-1, None);
     }
+    cache_dismiss_res_id(base);
     let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
     if world < 0x10000 {
         return (-1, None);
@@ -351,17 +401,11 @@ unsafe fn find_resource_name_by_props(base: usize, props_ptr: usize) -> (i32, Op
         let get_ptr: WorldGetResPtrFn = std::mem::transmute(base + RVA_WORLD_GET_RES_PTR);
         let rp = get_ptr(world as *const c_void, res_id);
         if !rp.is_null() {
-            if let Some(nm) = read_msvc_string(rp as usize + OFF_RES_NAME_SSO) {
-                return (res_id, Some(nm));
+            let nm = read_msvc_string(rp as usize + OFF_RES_NAME_SSO);
+            if nm.is_some() {
+                return (res_id, nm);
             }
         }
-    }
-    let begin = *((world + OFF_WORLD_RES_BEGIN) as *const usize);
-    let end = *((world + OFF_WORLD_RES_END) as *const usize);
-    if begin >= 0x10000 && end > begin && props_ptr >= begin && props_ptr < end {
-        let idx = (props_ptr - begin) / CRAFT_RESOURCE_STRIDE;
-        let res = begin + idx * CRAFT_RESOURCE_STRIDE;
-        return (idx as i32, read_msvc_string(res + OFF_RES_NAME_SSO));
     }
     (res_id, None)
 }
@@ -452,16 +496,15 @@ unsafe fn try_zap_monster(
     let mut best_dist = f32::MAX;
     let mut best_pos = (0.0f32, 0.0f32);
     let mut best_est_hp = 0.0f32;
-    let do_zap_diag = !ZAP_DIAG_DONE.swap(true, Ordering::SeqCst);
+    let do_zap_diag = !ZAP_DIAG_DONE.load(Ordering::Relaxed);
     let mut diag_sample = String::new();
     let mut diag_candidates = 0usize;
+    let mut diag_skipped_id = 0usize;
+    let mut diag_skipped_hp = 0usize;
 
     for i in 0..ccnt {
         let c = *((cb + i * 4) as *const usize);
         if c < 0x10000 || is_worker_ptr(c, wb, wc) {
-            continue;
-        }
-        if creature_has_id(c, ID_CREATURE) || creature_has_id(c, ID_DWARF_ALLY) {
             continue;
         }
         let cname = read_creature_name(c);
@@ -475,6 +518,12 @@ unsafe fn try_zap_monster(
                 continue;
             }
         }
+        let id_c = creature_has_id(c, ID_CREATURE);
+        let id_a = creature_has_id(c, ID_DWARF_ALLY);
+        if id_c || id_a {
+            diag_skipped_id += 1;
+            continue;
+        }
         let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
         if c_tf < 0x10000 || c_tf == drone_tf {
             continue;
@@ -487,7 +536,10 @@ unsafe fn try_zap_monster(
                 cname, pos.0, pos.1
             );
         }
-        let Some((hp, _mx)) = hp_opt else { continue };
+        let Some((hp, _mx)) = hp_opt else {
+            diag_skipped_hp += 1;
+            continue;
+        };
         if hp <= 0.0 {
             continue;
         }
@@ -509,9 +561,10 @@ unsafe fn try_zap_monster(
         }
     }
 
-    if do_zap_diag {
+    if do_zap_diag && (diag_candidates > 0 || !diag_sample.is_empty()) {
+        ZAP_DIAG_DONE.store(true, Ordering::SeqCst);
         log_line(&format!(
-            "ZAP_DIAG: ccnt={ccnt} candidates={diag_candidates} best_c=0x{best_c:08X} sample=({diag_sample}) guard=({drone_x:.0},{drone_y:.0})"
+            "ZAP_DIAG: ccnt={ccnt} cand={diag_candidates} skip_id={diag_skipped_id} skip_hp={diag_skipped_hp} best_c=0x{best_c:08X} sample=({diag_sample}) guard=({drone_x:.0},{drone_y:.0})"
         ));
     }
 
@@ -1054,6 +1107,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
                 let ce = *((mm + OFF_MM_CREATURES_END) as *const usize);
                 if cb >= 0x10000 && ce > cb {
                     PURGE_CHECKED.store(true, Ordering::SeqCst);
+                    cache_dismiss_res_id(base);
                     let flag = purge_flag_path();
                     if flag.exists() {
                         let killed = clear_flying_guards(base, None, true);
@@ -1102,7 +1156,10 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
         }
     }
 
-    if let Some(ref res_name) = res_name_opt {
+    let cached_id = DISMISS_RES_ID.load(Ordering::Relaxed);
+    if cached_id >= 0 && res_id == cached_id {
+        is_dismiss = true;
+    } else if let Some(ref res_name) = res_name_opt {
         if res_name == "flight_dismiss" {
             is_dismiss = true;
         }
@@ -1126,8 +1183,7 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
     };
     if should_log {
         log_line(&format!(
-            "CastMagic: res_id={res_id} res={res_name_opt:?} target_px={target_px:?} props=0x{:08X}",
-            res_ptr as usize
+            "CastMagic: res_id={res_id} dismiss_id={cached_id} res={res_name_opt:?} is_dismiss={is_dismiss} target_px={target_px:?}"
         ));
     }
 
@@ -1140,7 +1196,7 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
     if is_dismiss {
         let base = exe_base();
         if base != 0 {
-            let center = target_px.map(|(x, y)| (x, y, 12.0 * PX_PER_TILE));
+            let center = target_px.map(|(x, y)| (x, y, 14.0 * PX_PER_TILE));
             let killed = clear_flying_guards(base, center, false);
             log_line(&format!(
                 "Dismiss spell (Game::CastMagic) center={center:?} -> cleared {killed} flying guard(s)."
@@ -1228,14 +1284,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.400 installed (base=0x{base:08X}, open-sky roof patrol [min_x+1..max_x-1, roof-4..roof-1] + ZAP_DIAG + F9)."
+            "Flight Tech v0.410 installed (base=0x{base:08X}, cached DISMISS_RES_ID + 14-tile dismiss + roof patrol + ZAP_DIAG + F9)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.400).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.410).");
     install_hook_once();
     0
 }
