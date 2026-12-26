@@ -215,47 +215,7 @@ pub struct BindEntry {
     pub conflict_note: &'static str,
 }
 
-fn read_utf8(path: &Path) -> Result<String, String> {
-    let raw = fs::read(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
-    let s = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &raw[3..]
-    } else {
-        &raw
-    };
-    Ok(String::from_utf8_lossy(s).to_string())
-}
-
-fn write_utf8_norm(path: &Path, text: &str) -> Result<(), String> {
-    let hdr_re = Regex::new(r#"(?i)(<\?xml[^>]*?encoding=["'])windows-1251(["'])"#).unwrap();
-    let out = hdr_re.replace(text, "${1}utf-8${2}");
-    fs::write(path, out.as_bytes()).map_err(|e| format!("写入失败 {}: {e}", path.display()))
-}
-
-fn comment_ranges(s: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if &bytes[i..i + 4] == b"<!--" {
-            let start = i;
-            if let Some(rel) = s[i + 4..].find("-->") {
-                let end = i + 4 + rel + 3;
-                ranges.push((start, end));
-                i = end;
-            } else {
-                ranges.push((start, bytes.len()));
-                break;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    ranges
-}
-
-fn in_comment(pos: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges.iter().any(|&(a, b)| pos >= a && pos < b)
-}
+use crate::{comment_ranges, in_comment, read_utf8, write_utf8_norm};
 
 fn attr_val(re: &Regex, text: &str) -> String {
     re.captures(text)

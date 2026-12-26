@@ -6,22 +6,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::scanner::ensure_backups;
-
-fn read_utf8(path: &Path) -> Result<String, String> {
-    let raw = fs::read(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
-    let s = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &raw[3..]
-    } else {
-        &raw
-    };
-    Ok(String::from_utf8_lossy(s).to_string())
-}
-
-fn write_utf8_norm(path: &Path, text: &str) -> Result<(), String> {
-    let hdr_re = Regex::new(r#"(?i)(<\?xml[^>]*?encoding=["'])windows-1251(["'])"#).unwrap();
-    let out = hdr_re.replace(text, "${1}utf-8${2}");
-    fs::write(path, out.as_bytes()).map_err(|e| format!("写入失败 {}: {e}", path.display()))
-}
+use crate::{read_utf8, write_utf8_norm};
 
 // =========================================================================
 // Tech Tree Real Parameters + CSV Browser

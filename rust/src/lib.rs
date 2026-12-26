@@ -14,9 +14,46 @@ pub mod workshop;
 pub mod xml_browser;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+pub(crate) fn read_utf8(path: &Path) -> Result<String, String> {
+    let raw = fs::read(path).map_err(|e| format!("读取失败 {}: {e}", path.display()))?;
+    let s = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    Ok(String::from_utf8_lossy(s).to_string())
+}
+
+pub(crate) fn write_utf8_norm(path: &Path, text: &str) -> Result<(), String> {
+    static HDR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = HDR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(<\?xml[^>]*?encoding=["'])windows-1251(["'])"#).unwrap()
+    });
+    let out = re.replace(text, "${1}utf-8${2}");
+    fs::write(path, out.as_bytes()).map_err(|e| format!("写入失败 {}: {e}", path.display()))
+}
+
+pub(crate) fn comment_ranges(s: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"<!--" {
+            let end = s[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
+            ranges.push((i, end));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+pub(crate) fn in_comment(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(a, b)| pos >= a && pos < b)
+}
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 17865;
 

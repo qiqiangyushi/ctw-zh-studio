@@ -223,6 +223,29 @@ unsafe extern "thiscall" fn hk_dig_update_build(this: *mut c_void) -> u8 {
     ret
 }
 
+unsafe fn install_hook<F: Copy>(
+    base: usize,
+    rva: usize,
+    detour: *mut c_void,
+    slot: *mut Option<F>,
+    name: &str,
+) -> Result<(), String> {
+    let target = (base + rva) as *mut c_void;
+    let mut orig: *mut c_void = std::ptr::null_mut();
+    let s = MH_CreateHook(target, detour, &mut orig);
+    if s != MH_STATUS::MH_OK && s != MH_STATUS::MH_ERROR_ALREADY_CREATED {
+        return Err(format!("{name} Hook 失败: {s:?}"));
+    }
+    if !orig.is_null() {
+        *slot = Some(std::mem::transmute_copy::<*mut c_void, F>(&orig));
+    }
+    let e = MH_EnableHook(target);
+    if e != MH_STATUS::MH_OK && e != MH_STATUS::MH_ERROR_ENABLED {
+        return Err(format!("启用 {name} Hook 失败: {e:?}"));
+    }
+    Ok(())
+}
+
 pub fn install_game_hooks() -> Result<String, String> {
     if HOOKS_OK.load(Ordering::SeqCst) {
         return Ok("游戏 Hook 已就绪".to_string());
@@ -232,89 +255,12 @@ pub fn install_game_hooks() -> Result<String, String> {
         return Err("无法获取主模块基址".to_string());
     }
     unsafe {
-        let dt_target = (base + RVA_DAYTIME_UPDATE) as *mut c_void;
-        let mut dt_orig: *mut c_void = std::ptr::null_mut();
-        let s1 = MH_CreateHook(dt_target, hk_daytime_update as *mut c_void, &mut dt_orig);
-        if s1 != MH_STATUS::MH_OK && s1 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
-            return Err(format!("DayTime::Update Hook 失败: {s1:?}"));
-        }
-        if !dt_orig.is_null() {
-            ORIG_DAYTIME_UPDATE = Some(std::mem::transmute::<*mut c_void, DayTimeUpdateFn>(dt_orig));
-        }
-        let e1 = MH_EnableHook(dt_target);
-        if e1 != MH_STATUS::MH_OK && e1 != MH_STATUS::MH_ERROR_ENABLED {
-            return Err(format!("启用 DayTime::Update Hook 失败: {e1:?}"));
-        }
-
-        let mp_target = (base + RVA_MPORTAL_CLOSE) as *mut c_void;
-        let mut mp_orig: *mut c_void = std::ptr::null_mut();
-        let s2 = MH_CreateHook(mp_target, hk_mportal_close as *mut c_void, &mut mp_orig);
-        if s2 != MH_STATUS::MH_OK && s2 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
-            return Err(format!("MPortal::Close Hook 失败: {s2:?}"));
-        }
-        if !mp_orig.is_null() {
-            ORIG_MPORTAL_CLOSE = Some(std::mem::transmute::<*mut c_void, MPortalCloseFn>(mp_orig));
-        }
-        let e2 = MH_EnableHook(mp_target);
-        if e2 != MH_STATUS::MH_OK && e2 != MH_STATUS::MH_ERROR_ENABLED {
-            return Err(format!("启用 MPortal::Close Hook 失败: {e2:?}"));
-        }
-
-        let wo_target = (base + RVA_WORKER_ON_ATTACK) as *mut c_void;
-        let mut wo_orig: *mut c_void = std::ptr::null_mut();
-        let s3 = MH_CreateHook(wo_target, hk_worker_on_attack as *mut c_void, &mut wo_orig);
-        if s3 != MH_STATUS::MH_OK && s3 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
-            return Err(format!("Worker::OnAttack Hook 失败: {s3:?}"));
-        }
-        if !wo_orig.is_null() {
-            ORIG_WORKER_ON_ATTACK = Some(std::mem::transmute::<*mut c_void, OnAttackFn>(wo_orig));
-        }
-        let e3 = MH_EnableHook(wo_target);
-        if e3 != MH_STATUS::MH_OK && e3 != MH_STATUS::MH_ERROR_ENABLED {
-            return Err(format!("启用 Worker::OnAttack Hook 失败: {e3:?}"));
-        }
-
-        let bo_target = (base + RVA_BATTLE_ON_ATTACK) as *mut c_void;
-        let mut bo_orig: *mut c_void = std::ptr::null_mut();
-        let s4 = MH_CreateHook(bo_target, hk_battle_on_attack as *mut c_void, &mut bo_orig);
-        if s4 != MH_STATUS::MH_OK && s4 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
-            return Err(format!("BattleEntity::OnAttack Hook 失败: {s4:?}"));
-        }
-        if !bo_orig.is_null() {
-            ORIG_BATTLE_ON_ATTACK = Some(std::mem::transmute::<*mut c_void, OnAttackFn>(bo_orig));
-        }
-        let e4 = MH_EnableHook(bo_target);
-        if e4 != MH_STATUS::MH_OK && e4 != MH_STATUS::MH_ERROR_ENABLED {
-            return Err(format!("启用 BattleEntity::OnAttack Hook 失败: {e4:?}"));
-        }
-
-        let dm_target = (base + RVA_DIG_USE_MANA) as *mut c_void;
-        let mut dm_orig: *mut c_void = std::ptr::null_mut();
-        let s5 = MH_CreateHook(dm_target, hk_dig_use_mana as *mut c_void, &mut dm_orig);
-        if s5 != MH_STATUS::MH_OK && s5 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
-            return Err(format!("DigMachineEntity::UseMana Hook 失败: {s5:?}"));
-        }
-        if !dm_orig.is_null() {
-            ORIG_DIG_USE_MANA = Some(std::mem::transmute::<*mut c_void, DigUseManaFn>(dm_orig));
-        }
-        let e5 = MH_EnableHook(dm_target);
-        if e5 != MH_STATUS::MH_OK && e5 != MH_STATUS::MH_ERROR_ENABLED {
-            return Err(format!("启用 DigMachineEntity::UseMana Hook 失败: {e5:?}"));
-        }
-
-        let db_target = (base + RVA_DIG_UPDATE_BUILD) as *mut c_void;
-        let mut db_orig: *mut c_void = std::ptr::null_mut();
-        let s6 = MH_CreateHook(db_target, hk_dig_update_build as *mut c_void, &mut db_orig);
-        if s6 != MH_STATUS::MH_OK && s6 != MH_STATUS::MH_ERROR_ALREADY_CREATED {
-            return Err(format!("DigMachineEntity::UpdateBuild Hook 失败: {s6:?}"));
-        }
-        if !db_orig.is_null() {
-            ORIG_DIG_UPDATE_BUILD = Some(std::mem::transmute::<*mut c_void, DigUpdateBuildFn>(db_orig));
-        }
-        let e6 = MH_EnableHook(db_target);
-        if e6 != MH_STATUS::MH_OK && e6 != MH_STATUS::MH_ERROR_ENABLED {
-            return Err(format!("启用 DigMachineEntity::UpdateBuild Hook 失败: {e6:?}"));
-        }
+        install_hook(base, RVA_DAYTIME_UPDATE, hk_daytime_update as *mut c_void, &raw mut ORIG_DAYTIME_UPDATE, "DayTime::Update")?;
+        install_hook(base, RVA_MPORTAL_CLOSE, hk_mportal_close as *mut c_void, &raw mut ORIG_MPORTAL_CLOSE, "MPortal::Close")?;
+        install_hook(base, RVA_WORKER_ON_ATTACK, hk_worker_on_attack as *mut c_void, &raw mut ORIG_WORKER_ON_ATTACK, "Worker::OnAttack")?;
+        install_hook(base, RVA_BATTLE_ON_ATTACK, hk_battle_on_attack as *mut c_void, &raw mut ORIG_BATTLE_ON_ATTACK, "BattleEntity::OnAttack")?;
+        install_hook(base, RVA_DIG_USE_MANA, hk_dig_use_mana as *mut c_void, &raw mut ORIG_DIG_USE_MANA, "DigMachineEntity::UseMana")?;
+        install_hook(base, RVA_DIG_UPDATE_BUILD, hk_dig_update_build as *mut c_void, &raw mut ORIG_DIG_UPDATE_BUILD, "DigMachineEntity::UpdateBuild")?;
     }
     HOOKS_OK.store(true, Ordering::SeqCst);
     Ok(format!("已挂载 6 组实时 Hook（基址 0x{base:08X}）"))
