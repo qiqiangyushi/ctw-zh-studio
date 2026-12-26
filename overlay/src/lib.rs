@@ -15,7 +15,7 @@ use hudhook::imgui::{
 use hudhook::windows::Win32::Foundation::HINSTANCE;
 use hudhook::windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use hudhook::{Hudhook, ImguiRenderLoop, MessageFilter, RenderContext};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, VK_F8};
 
 use crate::game_api::{
     add_exp, install_game_hooks, note_render_tick, read_daytime, read_game_speed,
@@ -90,6 +90,7 @@ fn log_line(msg: &str) {
 struct OverlayApp {
     visible: bool,
     f8_was_down: bool,
+    f7_was_down: bool,
     frame_count: u64,
     pdb_report: PdbScanReport,
     filter_text: String,
@@ -113,7 +114,9 @@ struct OverlayApp {
     shelter_cache: Option<ShelterBounds>,
     draw_houses: bool,
     spawn_mode: SpawnMode,
+    selected_mob_idx: usize,
     last_world_tile: Option<(i32, i32)>,
+    last_screen_pos: Option<[f32; 2]>,
     freeze_daytime: bool,
     lock_portals: bool,
     god_mode_dwarves: bool,
@@ -135,6 +138,7 @@ impl OverlayApp {
         Self {
             visible: true,
             f8_was_down: false,
+            f7_was_down: false,
             frame_count: 0,
             pdb_report: PdbScanReport {
                 scanned: false,
@@ -164,13 +168,15 @@ impl OverlayApp {
             shelter_cache: None,
             draw_houses: false,
             spawn_mode: SpawnMode::RandomPerimeter,
+            selected_mob_idx: 0,
             last_world_tile: None,
+            last_screen_pos: None,
             freeze_daytime: fd,
             lock_portals: lp,
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.12 就绪（随机外围±10格/鼠标刷怪 + 庇护所边界）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.13 就绪（F7 鼠标直刷 + 落点准星 + 随机外围±10格）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -228,12 +234,32 @@ impl OverlayApp {
         style[imgui::StyleColor::Border] = [0.48, 0.30, 0.14, 0.90];
     }
 
+    fn spawn_preset(idx: usize) -> (&'static str, &'static str, usize) {
+        match idx {
+            1 => ("刷骷髅×5", "skeleton", 5),
+            2 => ("刷蜘蛛×5", "spider", 5),
+            3 => ("刷眼魔×2", "beholder", 2),
+            4 => ("刷Boss×1", "zombie_boss", 1),
+            _ => ("刷僵尸×5", "zombie", 5),
+        }
+    }
+
     fn poll_hotkey(&mut self) {
         let down = unsafe { (GetAsyncKeyState(VK_F8 as i32) as u16 & 0x8000) != 0 };
         if down && !self.f8_was_down {
             self.visible = !self.visible;
         }
         self.f8_was_down = down;
+
+        // F7: instant spawn at live world cursor (works even when console window is hidden)
+        let f7_down = unsafe { (GetAsyncKeyState(VK_F7 as i32) as u16 & 0x8000) != 0 };
+        if f7_down && !self.f7_was_down {
+            let (_lbl, mob, cnt) = Self::spawn_preset(self.selected_mob_idx);
+            let live_tile = read_world_mouse_pos().map(|(mx, my)| ((mx / 60).max(2), (my / 60).max(2)));
+            let r = spawn_monsters_near_shelter(mob, cnt, SpawnMode::Mouse, live_tile);
+            self.report(r);
+        }
+        self.f7_was_down = f7_down;
     }
 
     fn report(&mut self, res: Result<String, String>) {
@@ -268,7 +294,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.12 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.13 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -277,9 +303,27 @@ impl ImguiRenderLoop for OverlayApp {
         if !ui.io().want_capture_mouse {
             if let Some((mx, my)) = read_world_mouse_pos() {
                 self.last_world_tile = Some(((mx / 60).max(2), (my / 60).max(2)));
+                self.last_screen_pos = Some(ui.io().mouse_pos);
             }
         }
         self.poll_hotkey();
+
+        // Draw crisp crosshair/circle at the recorded spawn point when Mouse mode is active
+        if self.visible && self.spawn_mode == SpawnMode::Mouse {
+            if let Some([sx, sy]) = self.last_screen_pos {
+                let dl = ui.get_background_draw_list();
+                let col: [f32; 4] = [1.0, 0.72, 0.16, 0.95];
+                dl.add_circle([sx, sy], 22.0, col).thickness(2.0).build();
+                dl.add_line([sx - 30.0, sy], [sx + 30.0, sy], col).thickness(2.0).build();
+                dl.add_line([sx, sy - 30.0], [sx, sy + 30.0], col).thickness(2.0).build();
+                let tag = if let Some((tx, ty)) = self.last_world_tile {
+                    format!("刷怪点 ({tx},{ty}) | F7直刷")
+                } else {
+                    "刷怪点 | F7直刷".to_string()
+                };
+                dl.add_text([sx + 26.0, sy - 10.0], col, tag);
+            }
+        }
 
         if !self.visible {
             return;
@@ -287,7 +331,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.2.12")
+        ui.window("CTW增强 游戏内实时控制台 v0.2.13")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -361,16 +405,17 @@ impl ImguiRenderLoop for OverlayApp {
                     }
                 }
                 ui.new_line();
-                ui.text_disabled("一键刷怪测试:");
+                ui.text_disabled("一键刷怪测试 (点按钮同时设为 F7 直刷目标):");
                 ui.same_line();
-                for (label, mob, cnt) in [
-                    ("刷僵尸×5", "zombie", 5usize),
-                    ("刷骷髅×5", "skeleton", 5usize),
-                    ("刷蜘蛛×5", "spider", 5usize),
-                    ("刷眼魔×2", "beholder", 2usize),
-                    ("刷Boss×1", "zombie_boss", 1usize),
-                ] {
-                    if ui.button(label) {
+                for idx in 0..5usize {
+                    let (label, mob, cnt) = Self::spawn_preset(idx);
+                    let btn_txt = if self.selected_mob_idx == idx {
+                        format!("[{label}]")
+                    } else {
+                        label.to_string()
+                    };
+                    if ui.button(btn_txt) {
+                        self.selected_mob_idx = idx;
                         let r = spawn_monsters_near_shelter(mob, cnt, self.spawn_mode, self.last_world_tile);
                         self.report(r);
                     }
@@ -790,7 +835,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.12)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.13)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
