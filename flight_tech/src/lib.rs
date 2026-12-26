@@ -50,6 +50,9 @@ const PROP_RADIUS: u32 = 0x7B;
 const ID_CREATURE: u32 = 0x0400;   // flying_turret_drone & flying_tesla_drone
 const ID_DWARF_ALLY: u32 = 0x0040; // friendly dwarf allies
 
+const OFF_WORLD_RES_BEGIN: usize = 0x1C;  // CraftResource* array begin (stride 0x298)
+const OFF_WORLD_RES_END: usize = 0x20;    // CraftResource* array end
+const CRAFT_RESOURCE_STRIDE: usize = 0x298;
 const OFF_WORLD_HOUSES: usize = 0x1A0;
 const OFF_HOUSES_BEGIN: usize = 0x08;
 const OFF_HOUSES_END: usize = 0x0C;
@@ -63,7 +66,14 @@ const OFF_AI_WORKERS_BEGIN: usize = 0x40;
 const OFF_AI_WORKERS_END: usize = 0x44;
 const OFF_MM_CREATURES_BEGIN: usize = 0x0C;
 const OFF_MM_CREATURES_END: usize = 0x10;
-const OFF_CREATURE_TRANSFORM: usize = 0x28;
+const OFF_CREATURE_TRANSFORM: usize = 0x74;    // Transform* (byte-verified in AI::SetPositionCell 0x222405)
+const OFF_CREATURE_DIRTY: usize = 0x400;       // u8 dirty flag
+const OFF_CREATURE_CELL_X1: usize = 0x410;
+const OFF_CREATURE_CELL_Y1: usize = 0x414;
+const OFF_CREATURE_CELL_X2: usize = 0x418;
+const OFF_CREATURE_CELL_Y2: usize = 0x41C;
+const OFF_CREATURE_POS_X: usize = 0x428;       // f32 world px (verified in Battle::GetEnemyPosition)
+const OFF_CREATURE_POS_Y: usize = 0x42C;       // f32 world px
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
 const OFF_BE_HEALT: usize = 0x68;
 const OFF_BE_HEALT_MAX: usize = 0x6C;
@@ -302,6 +312,42 @@ unsafe fn read_msvc_string(addr: usize) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Sets both a Creature's Transform and its AI/Battle cached position & cell fields.
+unsafe fn set_creature_pos(c: usize, c_tf: usize, x: f32, y: f32) {
+    set_transform_pos(c_tf, x, y);
+    if c >= 0x10000 {
+        let cx = (x / PX_PER_TILE).floor() as i32;
+        let cy = (y / PX_PER_TILE).floor() as i32;
+        *((c + OFF_CREATURE_POS_X) as *mut f32) = x;
+        *((c + OFF_CREATURE_POS_Y) as *mut f32) = y;
+        *((c + OFF_CREATURE_CELL_X1) as *mut i32) = cx;
+        *((c + OFF_CREATURE_CELL_Y1) as *mut i32) = cy;
+        *((c + OFF_CREATURE_CELL_X2) as *mut i32) = cx;
+        *((c + OFF_CREATURE_CELL_Y2) as *mut i32) = cy;
+        *((c + OFF_CREATURE_DIRTY) as *mut u8) = 1;
+    }
+}
+
+/// Resolves a `Properties*` passed to `Game::CastMagic` back to its owning `CraftResource` name
+/// via `World::m_craft_resources` (`+0x1C..+0x20`, stride `0x298`).
+unsafe fn find_resource_name_by_props(base: usize, props_ptr: usize) -> Option<String> {
+    if base == 0 || props_ptr < 0x10000 {
+        return None;
+    }
+    let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
+    if world < 0x10000 {
+        return None;
+    }
+    let begin = *((world + OFF_WORLD_RES_BEGIN) as *const usize);
+    let end = *((world + OFF_WORLD_RES_END) as *const usize);
+    if begin < 0x10000 || end <= begin || props_ptr < begin || props_ptr >= end {
+        return None;
+    }
+    let idx = (props_ptr - begin) / CRAFT_RESOURCE_STRIDE;
+    let res = begin + idx * CRAFT_RESOURCE_STRIDE;
+    read_msvc_string(res + OFF_RES_NAME_SSO)
 }
 
 unsafe fn read_creature_name(c: usize) -> Option<String> {
@@ -871,7 +917,7 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
         let lane = ((idx % 5) as f32 + 0.5) / 5.0;
         let target_y = (lo_y + span_h * lane + (phase * 1.4).sin() * 24.0).clamp(lo_y, hi_y);
         let next_y = target_y;
-        set_transform_pos(c_tf, next_x, next_y);
+        set_creature_pos(c, c_tf, next_x, next_y);
 
         if new_dir != dir {
             if let Ok(mut guard) = STATE.try_lock() {
@@ -998,19 +1044,33 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
     pos_ptr: *const u8,
     res_ptr: *const c_void,
 ) -> u32 {
-    let mut is_dismiss = false;
-    let mut target_px: Option<(f32, f32)> = None;
+    let base = exe_base();
     let res_name_opt = if !res_ptr.is_null() {
-        read_msvc_string(res_ptr as usize + OFF_RES_NAME_SSO)
-            .or_else(|| read_msvc_string(res_ptr as usize))
+        find_resource_name_by_props(base, res_ptr as usize)
     } else {
         None
     };
 
+    let mut is_dismiss = false;
+    let mut target_px: Option<(f32, f32)> = None;
+    if !pos_ptr.is_null() {
+        let ix = *(pos_ptr as *const i32);
+        let iy = *((pos_ptr as usize + 4) as *const i32);
+        if (0..=1000).contains(&ix) && (0..=1000).contains(&iy) {
+            target_px = Some((ix as f32 * PX_PER_TILE + 30.0, iy as f32 * PX_PER_TILE + 30.0));
+        }
+    }
+
+    if let Some(ref res_name) = res_name_opt {
+        if res_name == "flight_dismiss" {
+            is_dismiss = true;
+        }
+    }
+
     let should_log = {
         if let Ok(mut guard) = STATE.try_lock() {
             if let Some(st) = guard.as_mut() {
-                if st.cast_log_count < 15 || res_name_opt.as_deref() == Some("flight_dismiss") {
+                if st.cast_log_count < 12 || is_dismiss {
                     st.cast_log_count += 1;
                     true
                 } else {
@@ -1024,44 +1084,10 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
         }
     };
     if should_log {
-        let raw_hex = if !res_ptr.is_null() {
-            let s = std::slice::from_raw_parts(res_ptr as *const u8, 24);
-            s.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join("")
-        } else {
-            "null".to_owned()
-        };
-        let pos_dbg = if !pos_ptr.is_null() {
-            let fx = *(pos_ptr as *const f32);
-            let fy = *((pos_ptr as usize + 4) as *const f32);
-            let ix = *(pos_ptr as *const i32);
-            let iy = *((pos_ptr as usize + 4) as *const i32);
-            format!("f=({fx:.0},{fy:.0}) i=({ix},{iy})")
-        } else {
-            "null".to_owned()
-        };
         log_line(&format!(
-            "CastMagic RAW: res_ptr=0x{:08X} name={res_name_opt:?} pos={pos_dbg} hex={raw_hex}",
+            "CastMagic: props=0x{:08X} res={res_name_opt:?} target_px={target_px:?}",
             res_ptr as usize
         ));
-    }
-
-    if let Some(res_name) = res_name_opt {
-        if !pos_ptr.is_null() {
-            let fx = *(pos_ptr as *const f32);
-            let fy = *((pos_ptr as usize + 4) as *const f32);
-            let ix = *(pos_ptr as *const i32);
-            let iy = *((pos_ptr as usize + 4) as *const i32);
-            target_px = if fx.is_finite() && fy.is_finite() && (fx.abs() > 400.0 || fy.abs() > 400.0) {
-                Some((fx, fy))
-            } else if (0..=1000).contains(&ix) && (0..=1000).contains(&iy) {
-                Some((ix as f32 * PX_PER_TILE, iy as f32 * PX_PER_TILE))
-            } else {
-                None
-            };
-        }
-        if res_name == "flight_dismiss" {
-            is_dismiss = true;
-        }
     }
 
     let ret = if let Some(orig) = ORIG_GAME_CAST_MAGIC {
@@ -1161,14 +1187,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.370 installed (base=0x{base:08X}, F9 clear + hard Y clamp + raw CastMagic/ptero diag)."
+            "Flight Tech v0.380 installed (base=0x{base:08X}, creature_tf=+0x74 + World::m_craft_resources CastMagic lookup + F9)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.370).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.380).");
     install_hook_once();
     0
 }
