@@ -74,7 +74,8 @@ const OFF_CREATURE_NAME_SSO: usize = 0x158; // verified via Battle::GetName (c+0
 const OFF_BASEMOB_RADIUS: usize = 0x1F4; // i32 m_radius in tiles (verified at BaseMob::GetEnemyDefaultBehaviour 0x2B5624)
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
 
-const OFF_DRONE_OWNER_MOB: usize = 0x20; // BaseMob* (verified at AlienDroneLogic::GetEnemy 0x264F40)
+const OFF_DRONE_GET_ENEMY_SUB: usize = 0x148; // IBaseMobGetEnemy subobject (verified at 0x0026646A)
+const OFF_DRONE_OWNER_MOB: usize = 0x168; // BaseMob* (verified in Awake/Start/Update & GetEnemy +0x20)
 const OFF_DRONE_ENERGY: usize = 0x15C; // f32 energy
 const OFF_DRONE_ACTIVITY_RADIUS: usize = 0x170; // i32 activity_radius
 const OFF_DRONE_WEIGHT_PATROL: usize = 0x174;
@@ -694,8 +695,8 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State) {
     st.last_scan_us = qpc_elapsed_us(t0, qpc_now());
 }
 
-/// Computes utility score for `(drone -> enemy)` (lower is better).
-/// Zero `sqrt`, zero `LineView`: squared distance + anti-overkill + shelter/boss priority.
+/// Computes utility score for `(drone -> enemy)` radiating 360 deg from the drone itself.
+/// Zero `sqrt`, zero `LineView`, zero facing cone: squared distance + anti-overkill + gentle priority.
 fn score_enemy(gx: f32, gy: f32, e: &EnemySnap, assigned: u32, is_current: bool) -> f32 {
     let dx = e.x - gx;
     let dy = e.y - gy;
@@ -703,21 +704,23 @@ fn score_enemy(gx: f32, gy: f32, e: &EnemySnap, assigned: u32, is_current: bool)
     let other = if is_current { assigned.saturating_sub(1) } else { assigned };
     s += other as f32 * CROWD_PENALTY_SQ;
     if e.in_shelter {
-        s *= 0.45;
+        s *= 0.70;
     }
     if e.is_boss {
-        s *= 0.60;
+        s *= 0.75;
     }
     s
 }
 
-/// Picks the best live hostile monster for a guard at `(gx, gy)` within `radius_px`.
+/// Picks the best live hostile monster strictly within a 360-degree circle (`radius_px`)
+/// centered on the drone's own origin `(gx, gy)`. Skips already-lethal snapshot targets.
 fn pick_smart_target(
     st: &mut State,
     drone_key: usize,
     gx: f32,
     gy: f32,
     radius_px: f32,
+    skip_lethal: bool,
 ) -> Option<(usize, f32, f32, f32, String)> {
     if st.enemies.is_empty() {
         return None;
@@ -728,11 +731,13 @@ fn pick_smart_target(
     let mut best: Option<(usize, f32, f32, f32, String, f32)> = None;
 
     for e in &st.enemies {
+        if skip_lethal && e.hp <= 0.0 {
+            continue;
+        }
         let dx = e.x - gx;
         let dy = e.y - gy;
         let d2 = dx * dx + dy * dy;
-        // Allow targeting inside the shelter even if slightly beyond radius_px
-        if !e.in_shelter && d2 > max_d2 {
+        if d2 > max_d2 {
             continue;
         }
         let is_cur = prev == Some(e.ptr);
@@ -791,14 +796,22 @@ unsafe fn run_through_wall_defense(base: usize) {
         let mut hits: Vec<(usize, f32)> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
-            if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, radius_px) {
-                // Through-wall hit only applies to enemies inside shelter (+6 tiles)
-                if st.enemies.iter().any(|e| e.ptr == ec && e.in_shelter) {
+            if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, radius_px, true) {
+                // Only apply through-wall damage if target is inside the shelter green box (+6 tiles)
+                let mut should_hit = false;
+                if let Some(en) = st.enemies.iter_mut().find(|e| e.ptr == ec) {
+                    if en.in_shelter && en.hp > 0.0 {
+                        en.hp = (en.hp - g.dmg).max(0.0);
+                        should_hit = true;
+                    }
+                }
+                if should_hit {
                     hits.push((ec, g.dmg));
                     if st.hit_log_count < 15 {
                         st.hit_log_count += 1;
+                        let dist_t = ((ex - g.x).hypot(ey - g.y)) / PX_PER_TILE;
                         logs.push(format!(
-                            "Through-wall hit: {} at ({:.0},{:.0}) -> {}:{:.1} at ({ex:.0},{ey:.0}) dmg={:.1}",
+                            "Through-wall hit: {} at ({:.0},{:.0}) -> {}:{:.1} at ({ex:.0},{ey:.0}) d={dist_t:.1}t dmg={:.1}",
                             g.name,
                             g.x,
                             g.y,
@@ -849,20 +862,23 @@ unsafe extern "thiscall" fn hook_drone_has_collect(this: *mut c_void) -> bool {
     }
 }
 
-/// Smart, zero-`LineView`, low-end-friendly target acquisition for our Flight Tech drones.
+/// Smart, zero-`LineView`, 360-degree target acquisition for our Flight Tech drones.
+/// NOTE: `AlienDroneLogic::GetEnemy` is an `IBaseMobGetEnemy` virtual method; `this` points to
+/// the subobject at `AlienDroneLogic + 0x148` (verified at 0x0026646A), so `mob` is `*(this + 0x20)`.
 unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_void {
     if !this.is_null() {
-        let key = this as usize;
+        let sub_ptr = this as usize;
+        let drone_ptr = sub_ptr.wrapping_sub(OFF_DRONE_GET_ENEMY_SUB);
         let is_ours = {
             if let Ok(guard) = STATE.try_lock() {
-                guard.as_ref().map(|st| st.tracked.contains(&key)).unwrap_or(false)
+                guard.as_ref().map(|st| st.tracked.contains(&drone_ptr)).unwrap_or(false)
             } else {
                 false
             }
         };
         if is_ours {
             let base = exe_base();
-            let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
+            let mob = *((drone_ptr + OFF_DRONE_OWNER_MOB) as *const usize);
             if base == 0 || mob < 0x10000 {
                 return std::ptr::null_mut();
             }
@@ -879,12 +895,14 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
                     return std::ptr::null_mut();
                 };
                 let radius_px = st.active_radius as f32 * PX_PER_TILE;
-                let res = pick_smart_target(st, mob, gx, gy, radius_px);
-                let log_msg = if st.lock_log_count < 10 {
+                let res = pick_smart_target(st, mob, gx, gy, radius_px, true);
+                let log_msg = if st.lock_log_count < 16 {
                     res.as_ref().map(|(_, ex, ey, _, en)| {
                         st.lock_log_count += 1;
+                        let gnm = read_creature_name(mob).unwrap_or_else(|| "drone".to_owned());
+                        let dist_t = ((ex - gx).hypot(ey - gy)) / PX_PER_TILE;
                         format!(
-                            "Smart lock: mob=0x{mob:08X} ({gx:.0},{gy:.0}) -> {en} ({ex:.0},{ey:.0}) r={} tier={}",
+                            "Smart lock: {gnm} ({gx:.0},{gy:.0}) -> {en} ({ex:.0},{ey:.0}) d={dist_t:.1}t r={} tier={}",
                             st.active_radius,
                             st.tier.label()
                         )
@@ -990,19 +1008,19 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         let st = guard.get_or_insert_with(default_state);
         st.mm_frames = st.mm_frames.saturating_add(1);
 
-        // Adaptive FPS governor with hysteresis (smooth dt EMA)
-        st.ema_dt = st.ema_dt * 0.95 + clamped_dt * 0.05;
+        // Adaptive FPS governor with hysteresis (smooth dt EMA, tuned to avoid flapping near 45 FPS)
+        st.ema_dt = st.ema_dt * 0.96 + clamped_dt * 0.04;
         let fps = if st.ema_dt > 0.001 { 1.0 / st.ema_dt } else { 60.0 };
         let old_tier = st.tier;
-        if fps < 25.0 {
+        if fps < 20.0 {
             st.tier = PerfTier::Low;
             st.good_fps_sec = 0.0;
-        } else if fps < 45.0 {
+        } else if fps < 35.0 {
             if st.tier == PerfTier::High {
                 st.tier = PerfTier::Mid;
             }
             st.good_fps_sec = 0.0;
-        } else {
+        } else if fps >= 45.0 {
             st.good_fps_sec += clamped_dt;
             if st.tier != PerfTier::High && st.good_fps_sec >= 3.0 {
                 st.tier = PerfTier::High;
@@ -1182,14 +1200,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.440 installed (base=0x{base:08X}, smart snapshot + zero-LineView + anti-overkill + hysteresis + FPS governor + BaseMob+0x1F4 + ID_MONSTER|WORKERS_ENEMIES)."
+            "Flight Tech v0.450 installed (base=0x{base:08X}, fixed GetEnemy+0x148/mob+0x168 + 360deg origin radius + anti-overkill + hysteresis + FPS governor)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.440).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.450).");
     install_hook_once();
     0
 }
