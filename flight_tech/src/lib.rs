@@ -601,23 +601,31 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>, dump
     }
 
     let mut targets: Vec<(usize, usize)> = Vec::new();
+    let mut logged_sample = false;
     for i in 0..ccnt {
         let c = *((cb + i * 4) as *const usize);
         if c < 0x10000 || is_worker_ptr(c, wb, wc) {
             continue;
         }
-        let name_hit = read_creature_name(c)
-            .map(|n| is_flight_guard_name(&n))
+        let cname = read_creature_name(c);
+        let name_hit = cname
+            .as_deref()
+            .map(is_flight_guard_name)
             .unwrap_or(false);
-        let id_hit = creature_has_id(c, ID_CREATURE);
-        if !name_hit && !id_hit {
+        if !name_hit {
             continue;
         }
         let be = c + OFF_CREATURE_BATTLE_ENTITY;
         let hp = *((be + OFF_BE_HEALT) as *const f32);
         let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
-        if !hp.is_finite() || !mx.is_finite() || hp <= 0.0 || mx <= 0.1 {
-            continue;
+        let hp_i = *((be + OFF_BE_HEALT) as *const u32);
+        let mx_i = *((be + OFF_BE_HEALT_MAX) as *const u32);
+        if dump_diag && !logged_sample {
+            logged_sample = true;
+            log_line(&format!(
+                "Sample guard '{}' c=0x{c:08X} hp={hp} (0x{hp_i:08X}) mx={mx} (0x{mx_i:08X})",
+                cname.as_deref().unwrap_or("?"),
+            ));
         }
         let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
         if let Some((fx, fy, radius_px)) = center {
@@ -635,8 +643,12 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>, dump
     let mut removed_tfs: HashSet<usize> = HashSet::new();
     let mut killed = 0usize;
     for (c, c_tf) in targets {
-        let hp_p = (c + OFF_CREATURE_BATTLE_ENTITY + OFF_BE_HEALT) as *mut f32;
-        *hp_p = 0.0;
+        let be = c + OFF_CREATURE_BATTLE_ENTITY;
+        let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
+        if mx.is_finite() && mx > 0.1 && mx < 100_000.0 {
+            let hp_p = (be + OFF_BE_HEALT) as *mut f32;
+            *hp_p = 0.0;
+        }
         kill_fn(c as *mut c_void);
         removed_tfs.insert(c_tf);
         killed += 1;
@@ -843,7 +855,7 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.340 installed (base=0x{base:08X}, CastMagic+name match, purge_flag={}, pad=+{OUTER_PAD_TILES:.0} tiles).",
+            "Flight Tech v0.350 installed (base=0x{base:08X}, CastMagic+name kill, purge_flag={}, pad=+{OUTER_PAD_TILES:.0} tiles).",
             purge_flag_path().exists()
         ));
     }
@@ -851,7 +863,7 @@ fn install_hook_once() {
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.340).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.350).");
     install_hook_once();
     0
 }
