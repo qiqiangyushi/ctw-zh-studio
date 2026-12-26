@@ -161,7 +161,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.7 就绪（已自动恢复上次开关）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.8 就绪（已固定模块防退出崩溃）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -259,7 +259,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.7 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.8 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -273,7 +273,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.7")
+        ui.window("CTW增强 游戏内实时控制台 v0.2.8")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -713,7 +713,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.7)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.8)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
@@ -748,7 +748,14 @@ pub unsafe extern "system" fn DllMain(
 ) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
         MODULE_RAW.store(hmodule.0 as isize, Ordering::SeqCst);
-        log_line("DllMain(DLL_PROCESS_ATTACH) loaded.");
+        let mut pinned: windows_sys::Win32::Foundation::HMODULE = std::ptr::null_mut();
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(
+            windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_PIN
+                | windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            hmodule.0 as *const u16,
+            &mut pinned,
+        );
+        log_line("DllMain(DLL_PROCESS_ATTACH) loaded (module pinned).");
     }
     1
 }
