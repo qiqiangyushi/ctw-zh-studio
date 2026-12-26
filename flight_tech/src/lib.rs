@@ -30,12 +30,16 @@ const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C; // AIManager*
 const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18;   // MonstersManager*
 const RVA_MONSTERS_UPDATE: usize = 0x005D_EFD0;      // void __thiscall(MonstersManager*, f32 dt)
 const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0;    // void __thiscall(AlienDroneLogic*, f32 dt)
+const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050;       // void __thiscall(Game*, const vec2*, CraftResource*)
 const RVA_MFIREBALL_ON_FIRED: usize = 0x005A_0FB0;    // void __thiscall(MFireball*, usize)
 const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770;     // const [f32;2]* __thiscall(Transform*)
 const RVA_TRANSFORM_SET_POS: usize = 0x007C_9DC0;     // void __thiscall(Transform*, const [f32;2]*)
 const RVA_PROPS_GET_FLOAT: usize = 0x0066_F9C0;       // f32 __thiscall(Properties*, u32, f32, f32)
 const RVA_IENEMY_CHECK_ID: usize = 0x003E_9730;       // bool __thiscall(IEnemyBase*, u32 id)
 const RVA_CREATURE_KILL: usize = 0x0036_9E20;         // void __thiscall(Creature*)
+
+const OFF_RES_NAME_SSO: usize = 0x04;     // verified in overlay/src/game_api.rs (CraftResource*)
+const OFF_CREATURE_NAME_SSO: usize = 0x158; // verified via Battle::GetName (c+0x568-0x410 = c+0x158)
 
 const PROP_HEALT: u32 = 0x16;
 const PROP_RADIUS: u32 = 0x7B;
@@ -90,6 +94,7 @@ const ZAP_DAMAGE: f32 = 6.0;
 
 type MonstersUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type DroneUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
+type GameCastMagicFn = unsafe extern "thiscall" fn(*mut c_void, *const u8, *const c_void) -> u32;
 type FireballOnFiredFn = unsafe extern "thiscall" fn(*mut c_void, usize);
 type TransformGetPosFn = unsafe extern "thiscall" fn(*const c_void) -> *const [f32; 2];
 type TransformSetPosFn = unsafe extern "thiscall" fn(*mut c_void, *const [f32; 2]);
@@ -102,6 +107,7 @@ static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PURGE_CHECKED: AtomicBool = AtomicBool::new(false);
 static mut ORIG_MONSTERS_UPDATE: Option<MonstersUpdateFn> = None;
 static mut ORIG_DRONE_UPDATE: Option<DroneUpdateFn> = None;
+static mut ORIG_GAME_CAST_MAGIC: Option<GameCastMagicFn> = None;
 static mut ORIG_FIREBALL_ON_FIRED: Option<FireballOnFiredFn> = None;
 
 struct DronePatrol {
@@ -119,7 +125,7 @@ struct State {
     next_idx: usize,
     last_logged_bbox: Option<(i32, i32, i32, i32, i32)>,
     zap_log_count: u32,
-    fb_log_count: u32,
+    cast_log_count: u32,
     mm_frames: u32,
 }
 
@@ -260,6 +266,41 @@ unsafe fn creature_has_id(creature: usize, id: u32) -> bool {
     f((creature + OFF_CREATURE_BATTLE_ENTITY) as *const c_void, id)
 }
 
+unsafe fn read_msvc_string(addr: usize) -> Option<String> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let len = *((addr + 0x10) as *const usize);
+    let cap = *((addr + 0x14) as *const usize);
+    if len == 0 || len > 96 || cap < len || cap > 4096 {
+        return None;
+    }
+    let ptr = if cap > 0x0F {
+        *(addr as *const *const u8)
+    } else {
+        addr as *const u8
+    };
+    if (ptr as usize) < 0x10000 {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    let s = std::str::from_utf8(slice).ok()?;
+    if s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+unsafe fn read_creature_name(c: usize) -> Option<String> {
+    read_msvc_string(c + OFF_CREATURE_NAME_SSO)
+        .or_else(|| read_msvc_string(c + OFF_CREATURE_NAME_SSO + 4))
+}
+
+unsafe fn is_flight_guard_name(name: &str) -> bool {
+    name == "flying_turret_drone" || name == "flying_tesla_drone"
+}
+
 unsafe fn is_worker_ptr(c: usize, wb: usize, wc: usize) -> bool {
     for j in 0..wc {
         if *((wb + j * 4) as *const usize) == c {
@@ -318,6 +359,11 @@ unsafe fn try_zap_monster(
         if creature_has_id(c, ID_CREATURE) || creature_has_id(c, ID_DWARF_ALLY) {
             continue;
         }
+        if let Some(name) = read_creature_name(c) {
+            if is_flight_guard_name(&name) {
+                continue;
+            }
+        }
         let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
         if c_tf < 0x10000 || c_tf == drone_tf {
             continue;
@@ -372,7 +418,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             next_idx: 0,
             last_logged_bbox: None,
             zap_log_count: 0,
-            fb_log_count: 0,
+            cast_log_count: 0,
             mm_frames: 0,
         });
         if let Some(p) = st.tracked.get_mut(&key) {
@@ -508,9 +554,10 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     }
 }
 
-/// Kills living non-worker `id="creature"` flying guardians inside an optional blast circle.
+/// Kills living non-worker Flight Tech flying guardians (`flying_turret_drone` / `flying_tesla_drone`)
+/// matched by exact name (and fallback `ID_CREATURE`), inside an optional blast circle.
 /// If `center` is `None`, clears them across the entire map.
-unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>) -> usize {
+unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>, dump_diag: bool) -> usize {
     let mm = *((base + RVA_MONSTERS_PTR_GLOBAL) as *const usize);
     if mm < 0x10000 {
         return 0;
@@ -535,13 +582,35 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>) -> u
         (0, 0)
     };
 
+    if dump_diag {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for i in 0..ccnt {
+            let c = *((cb + i * 4) as *const usize);
+            if c < 0x10000 || is_worker_ptr(c, wb, wc) {
+                continue;
+            }
+            let nm = read_creature_name(c).unwrap_or_else(|| {
+                let id_c = creature_has_id(c, ID_CREATURE);
+                format!("<unknown id_creature={id_c}>")
+            });
+            *counts.entry(nm).or_insert(0) += 1;
+        }
+        let mut summary: Vec<String> = counts.into_iter().map(|(k, v)| format!("{k}:{v}")).collect();
+        summary.sort();
+        log_line(&format!("Creature scan (total={ccnt}, workers={wc}): {}", summary.join(", ")));
+    }
+
     let mut targets: Vec<(usize, usize)> = Vec::new();
     for i in 0..ccnt {
         let c = *((cb + i * 4) as *const usize);
         if c < 0x10000 || is_worker_ptr(c, wb, wc) {
             continue;
         }
-        if !creature_has_id(c, ID_CREATURE) {
+        let name_hit = read_creature_name(c)
+            .map(|n| is_flight_guard_name(&n))
+            .unwrap_or(false);
+        let id_hit = creature_has_id(c, ID_CREATURE);
+        if !name_hit && !id_hit {
             continue;
         }
         let be = c + OFF_CREATURE_BATTLE_ENTITY;
@@ -603,14 +672,14 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
             next_idx: 0,
             last_logged_bbox: None,
             zap_log_count: 0,
-            fb_log_count: 0,
+            cast_log_count: 0,
             mm_frames: 0,
         });
         st.mm_frames += 1;
         st.mm_frames
     };
     // Wait until world creatures are loaded
-    if frames < 20 {
+    if frames < 25 {
         return;
     }
     let base = exe_base();
@@ -629,7 +698,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
     PURGE_CHECKED.store(true, Ordering::SeqCst);
     let flag = purge_flag_path();
     if flag.exists() {
-        let killed = clear_flying_guards(base, None);
+        let killed = clear_flying_guards(base, None, true);
         let _ = std::fs::remove_file(&flag);
         log_line(&format!(
             "PURGE ONCE complete: cleared {killed} flying guard(s) across the map and removed purge_once.flag."
@@ -637,72 +706,83 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
     }
 }
 
-/// Handles our `flight_dismiss` (叉号) spell (`healt=-9999`) so it cleanly clears
-/// friendly `id="creature"` flying guardians inside the blast radius without touching dwarves.
-unsafe extern "thiscall" fn hook_fireball_on_fired(this: *mut c_void, arg: usize) {
-    // Snapshot spell properties & blast center BEFORE orig() in case orig() consumes the object
-    let mut diag: Option<(usize, f32, f32, f32, f32)> = None;
-    let dismiss_info = if !this.is_null() {
-        let base = exe_base();
-        if base != 0 {
-            let item = *((this as usize + OFF_FIREBALL_ITEM) as *const usize);
-            if item >= 0x10000 {
-                let get_prop: GetPropFloatFn = std::mem::transmute(base + RVA_PROPS_GET_FLOAT);
-                let props = (item + OFF_ITEM_PROPERTIES) as *const c_void;
-                let healt_prop = get_prop(props, PROP_HEALT, 0.0, -1.0);
-                let radius_tiles = get_prop(props, PROP_RADIUS, 0.0, 10.0).clamp(1.0, 32.0);
-                let tf = *((this as usize + OFF_FIREBALL_TRANSFORM) as *const usize);
-                let pos = get_transform_pos(tf).unwrap_or((0.0, 0.0));
-                diag = Some((item, healt_prop, radius_tiles, pos.0, pos.1));
-                // Trigger for `flight_dismiss` (healt = -9999)
-                if healt_prop.is_finite() && healt_prop <= -1000.0 {
-                    Some((base, pos.0, pos.1, radius_tiles))
+/// Intercepts `Game::CastMagic` so clicking **叉号 (`flight_dismiss`)** works directly
+/// even with zero zombies nearby, while leaving vanilla `mfireball` untouched.
+unsafe extern "thiscall" fn hook_game_cast_magic(
+    this: *mut c_void,
+    pos_ptr: *const u8,
+    res_ptr: *const c_void,
+) -> u32 {
+    let mut is_dismiss = false;
+    let mut target_px: Option<(f32, f32)> = None;
+    if !res_ptr.is_null() {
+        if let Some(res_name) = read_msvc_string(res_ptr as usize + OFF_RES_NAME_SSO) {
+            let pos_dbg = if !pos_ptr.is_null() {
+                let fx = *(pos_ptr as *const f32);
+                let fy = *((pos_ptr as usize + 4) as *const f32);
+                let ix = *(pos_ptr as *const i32);
+                let iy = *((pos_ptr as usize + 4) as *const i32);
+                target_px = if fx.is_finite() && fy.is_finite() && (fx.abs() > 400.0 || fy.abs() > 400.0) {
+                    Some((fx, fy))
+                } else if (0..=1000).contains(&ix) && (0..=1000).contains(&iy) {
+                    Some((ix as f32 * PX_PER_TILE, iy as f32 * PX_PER_TILE))
                 } else {
                     None
-                }
+                };
+                format!("f=({fx:.0},{fy:.0}) i=({ix},{iy})")
             } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if let Some((item, healt_prop, radius_tiles, fx, fy)) = diag {
-        let should_log = {
-            if let Ok(mut guard) = STATE.try_lock() {
-                if let Some(st) = guard.as_mut() {
-                    if st.fb_log_count < 10 {
-                        st.fb_log_count += 1;
-                        true
+                "null".to_owned()
+            };
+            let should_log = {
+                if let Ok(mut guard) = STATE.try_lock() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.cast_log_count < 15 || res_name == "flight_dismiss" {
+                            st.cast_log_count += 1;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
                 } else {
                     false
                 }
-            } else {
-                false
+            };
+            if should_log {
+                log_line(&format!("Game::CastMagic res={res_name} pos={pos_dbg}"));
             }
-        };
-        if should_log {
-            log_line(&format!(
-                "MFireball::OnFired item=0x{item:08X} healt={healt_prop:.1} r={radius_tiles:.1} pos=({fx:.0},{fy:.0})"
-            ));
+            if res_name == "flight_dismiss" {
+                is_dismiss = true;
+            }
         }
     }
 
+    let ret = if let Some(orig) = ORIG_GAME_CAST_MAGIC {
+        orig(this, pos_ptr, res_ptr)
+    } else {
+        0
+    };
+
+    if is_dismiss {
+        let base = exe_base();
+        if base != 0 {
+            let center = target_px.map(|(x, y)| (x, y, 12.0 * PX_PER_TILE));
+            let killed = clear_flying_guards(base, center, false);
+            log_line(&format!(
+                "Dismiss spell (Game::CastMagic) center={center:?} -> cleared {killed} flying guard(s)."
+            ));
+        }
+    }
+    ret
+}
+
+/// Keeps `MFireball::OnFired` stub hook removed cleanly — unused.
+unsafe extern "thiscall" fn hook_fireball_on_fired(this: *mut c_void, arg: usize) {
     if let Some(orig) = ORIG_FIREBALL_ON_FIRED {
         orig(this, arg);
     }
-
-    let Some((base, fx, fy, radius_tiles)) = dismiss_info else { return };
-    let killed = clear_flying_guards(base, Some((fx, fy, radius_tiles * PX_PER_TILE)));
-    log_line(&format!(
-        "Dismiss spell fired at ({fx:.0},{fy:.0}) r={radius_tiles:.0} tiles -> cleared {killed} flying guard(s)."
-    ));
+    let _ = this;
 }
 
 fn install_hook_once() {
@@ -743,21 +823,27 @@ fn install_hook_once() {
             return;
         }
 
-        let fb_target = (base + RVA_MFIREBALL_ON_FIRED) as *mut c_void;
-        let mut fb_orig: *mut c_void = std::ptr::null_mut();
-        let f1 = MH_CreateHook(fb_target, hook_fireball_on_fired as *mut c_void, &mut fb_orig);
-        if f1 == MH_STATUS::MH_OK {
-            ORIG_FIREBALL_ON_FIRED = Some(std::mem::transmute::<*mut c_void, FireballOnFiredFn>(fb_orig));
-            let f2 = MH_EnableHook(fb_target);
-            if f2 != MH_STATUS::MH_OK {
-                log_line(&format!("MH_EnableHook(MFireball::OnFired) failed: {f2:?}"));
+        let cm_target = (base + RVA_GAME_CAST_MAGIC) as *mut c_void;
+        let mut cm_orig: *mut c_void = std::ptr::null_mut();
+        if MH_CreateHook(cm_target, hook_game_cast_magic as *mut c_void, &mut cm_orig) == MH_STATUS::MH_OK {
+            ORIG_GAME_CAST_MAGIC = Some(std::mem::transmute::<*mut c_void, GameCastMagicFn>(cm_orig));
+            let c2 = MH_EnableHook(cm_target);
+            if c2 != MH_STATUS::MH_OK {
+                log_line(&format!("MH_EnableHook(Game::CastMagic) failed: {c2:?}"));
             }
         } else {
-            log_line(&format!("MH_CreateHook(MFireball::OnFired) failed: {f1:?}"));
+            log_line("MH_CreateHook(Game::CastMagic) failed.");
+        }
+
+        let fb_target = (base + RVA_MFIREBALL_ON_FIRED) as *mut c_void;
+        let mut fb_orig: *mut c_void = std::ptr::null_mut();
+        if MH_CreateHook(fb_target, hook_fireball_on_fired as *mut c_void, &mut fb_orig) == MH_STATUS::MH_OK {
+            ORIG_FIREBALL_ON_FIRED = Some(std::mem::transmute::<*mut c_void, FireballOnFiredFn>(fb_orig));
+            let _ = MH_EnableHook(fb_target);
         }
 
         log_line(&format!(
-            "Flight Tech v0.330 installed (base=0x{base:08X}, tf=+0x14, purge_flag={}, pad=+{OUTER_PAD_TILES:.0} tiles).",
+            "Flight Tech v0.340 installed (base=0x{base:08X}, CastMagic+name match, purge_flag={}, pad=+{OUTER_PAD_TILES:.0} tiles).",
             purge_flag_path().exists()
         ));
     }
@@ -765,7 +851,7 @@ fn install_hook_once() {
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.330).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.340).");
     install_hook_once();
     0
 }
