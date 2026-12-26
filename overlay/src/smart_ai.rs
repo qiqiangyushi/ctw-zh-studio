@@ -543,7 +543,9 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
                 break;
             }
         }
-        let (mut chosen_ptr, chosen_score) = picked?;
+        let Some((mut chosen_ptr, chosen_score)) = picked else {
+            return std::ptr::null_mut();
+        };
 
         // Target hysteresis: keep current target unless new one is >= 20% better
         if let (Some(p), Some(ps)) = (prev, prev_score) {
