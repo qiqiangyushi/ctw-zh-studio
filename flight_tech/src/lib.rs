@@ -23,6 +23,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_PIN,
 };
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 // Byte-verified RVAs & offsets for CraftWorld.exe (Steam v1.11.016, PE32 x86)
 const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;      // WorldInstance::m_world (World*)
@@ -110,6 +111,9 @@ type CreatureKillFn = unsafe extern "thiscall" fn(*mut c_void);
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PURGE_CHECKED: AtomicBool = AtomicBool::new(false);
+static PTERO_DIAG_DONE: AtomicBool = AtomicBool::new(false);
+static F9_HELD: AtomicBool = AtomicBool::new(false);
+static DRONE_Y_DIAG_DONE: AtomicBool = AtomicBool::new(false);
 static mut ORIG_MONSTERS_UPDATE: Option<MonstersUpdateFn> = None;
 static mut ORIG_DRONE_UPDATE: Option<DroneUpdateFn> = None;
 static mut ORIG_DRONE_HAS_COLLECT: Option<DroneHasCollectFn> = None;
@@ -576,6 +580,9 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             ));
         }
 
+        let cur_x_before = cur_x;
+        let cur_y_before = cur_y;
+
         // Sweep smoothly left <-> right across the exact green shelter box + 8 tiles
         let mut new_dir = dir;
         let mut next_x = cur_x + dir * PATROL_SPEED_PX * clamped_dt;
@@ -586,13 +593,23 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             next_x = bx1;
             new_dir = -1.0;
         }
-        // Distribute drones gently vertically inside shelter band
-        let band_h = (by1 - by0).max(PX_PER_TILE * 4.0);
+        // Keep drones STRICTLY inside the shelter vertical band (never fly off into the clouds)
+        let lo_y = by0.min(by1) + PX_PER_TILE;
+        let hi_y = by0.max(by1) - PX_PER_TILE;
+        let span_h = (hi_y - lo_y).max(PX_PER_TILE * 2.0);
         let lane = ((idx % 5) as f32 + 0.5) / 5.0;
-        let target_y = by0 + band_h * lane + (phase * 1.8).sin() * 45.0;
-        let next_y = cur_y + (target_y - cur_y) * (clamped_dt * 2.5).min(0.25);
+        let target_y = (lo_y + span_h * lane + (phase * 1.4).sin() * 24.0).clamp(lo_y, hi_y);
+        let next_y = target_y; // hard-lock Y so vanilla AlienDroneLogic never climbs into the sky
 
         set_transform_pos(tf, next_x, next_y);
+
+        if idx == 5 && phase > 1.5 && !DRONE_Y_DIAG_DONE.swap(true, Ordering::SeqCst) {
+            let after = get_transform_pos(tf).unwrap_or((-1.0, -1.0));
+            log_line(&format!(
+                "Y_DIAG drone #5: before=({cur_x_before:.0},{cur_y_before:.0}) set=({next_x:.0},{next_y:.0}) after=({:.0},{:.0}) box_y=[{by0:.0}..{by1:.0}]",
+                after.0, after.1
+            ));
+        }
 
         if let Ok(mut guard) = STATE.try_lock() {
             if let Some(st) = guard.as_mut() {
@@ -768,6 +785,11 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
         return;
     }
     let ccnt = ((ce - cb) / 4).min(512);
+    let do_ptero_diag = !PTERO_DIAG_DONE.swap(true, Ordering::SeqCst);
+    let mut diag_ptero_seen = 0usize;
+    let mut diag_ptero_tf_ok = 0usize;
+    let mut diag_ptero_pos_ok = 0usize;
+    let mut diag_sample_y = String::new();
 
     let mut live_tfs: HashSet<usize> = HashSet::new();
     let mut to_zap: Vec<(usize, f32, f32, usize)> = Vec::new();
@@ -783,11 +805,17 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
         if !is_ptero {
             continue;
         }
+        diag_ptero_seen += 1;
         let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
         if c_tf < 0x10000 {
             continue;
         }
+        diag_ptero_tf_ok += 1;
         let Some((cur_x, cur_y)) = get_transform_pos(c_tf) else { continue };
+        diag_ptero_pos_ok += 1;
+        if diag_sample_y.is_empty() {
+            diag_sample_y = format!("({cur_x:.0},{cur_y:.0})");
+        }
         live_tfs.insert(c_tf);
 
         let (idx, dir, phase, should_zap) = {
@@ -837,9 +865,12 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
             next_x = bx1;
             new_dir = -1.0;
         }
+        let lo_y = by0.min(by1) + PX_PER_TILE;
+        let hi_y = by0.max(by1) - PX_PER_TILE;
+        let span_h = (hi_y - lo_y).max(PX_PER_TILE * 2.0);
         let lane = ((idx % 5) as f32 + 0.5) / 5.0;
-        let target_y = by0 + band_h * lane + (phase * 1.6).sin() * 48.0;
-        let next_y = cur_y + (target_y - cur_y) * (clamped_dt * 2.5).min(0.25);
+        let target_y = (lo_y + span_h * lane + (phase * 1.4).sin() * 24.0).clamp(lo_y, hi_y);
+        let next_y = target_y;
         set_transform_pos(c_tf, next_x, next_y);
 
         if new_dir != dir {
@@ -860,6 +891,28 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
         if let Some(st) = guard.as_mut() {
             st.ptero_tracked.retain(|tf, _| live_tfs.contains(tf));
         }
+    }
+
+    if do_ptero_diag {
+        // Also log 1 dwarf worker position to confirm exact world Y direction
+        let mut w_pos = String::from("none");
+        let ai = *((base + RVA_AI_MANAGER_PTR_GLOBAL) as *const usize);
+        if ai >= 0x10000 {
+            let wb = *((ai + OFF_AI_WORKERS_BEGIN) as *const usize);
+            let we = *((ai + OFF_AI_WORKERS_END) as *const usize);
+            if wb >= 0x10000 && we > wb {
+                let w = *(wb as *const usize);
+                if w >= 0x10000 {
+                    let w_tf = *((w + OFF_CREATURE_TRANSFORM) as *const usize);
+                    if let Some((wx, wy)) = get_transform_pos(w_tf) {
+                        w_pos = format!("({wx:.0},{wy:.0})");
+                    }
+                }
+            }
+        }
+        log_line(&format!(
+            "PTERO_DIAG: ccnt={ccnt} seen={diag_ptero_seen} tf_ok={diag_ptero_tf_ok} pos_ok={diag_ptero_pos_ok} sample_ptero={diag_sample_y} worker={w_pos} box_y=[{by0:.0}..{by1:.0}]"
+        ));
     }
 
     for (c_tf, px, py, idx) in to_zap {
@@ -926,6 +979,14 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
             }
         }
     } else {
+        // F9 instant-clear hotkey (backup while finalizing 叉号 spell)
+        let down = (GetAsyncKeyState(0x78) as u16 & 0x8000) != 0; // VK_F9
+        if down && !F9_HELD.swap(true, Ordering::SeqCst) {
+            let killed = clear_flying_guards(base, None, true);
+            log_line(&format!("F9 hotkey pressed -> cleared {killed} flying guard(s)."));
+        } else if !down {
+            F9_HELD.store(false, Ordering::SeqCst);
+        }
         update_pterodactyl_patrol(base, clamped_dt);
     }
 }
@@ -939,46 +1000,67 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
 ) -> u32 {
     let mut is_dismiss = false;
     let mut target_px: Option<(f32, f32)> = None;
-    if !res_ptr.is_null() {
-        if let Some(res_name) = read_msvc_string(res_ptr as usize + OFF_RES_NAME_SSO) {
-            let pos_dbg = if !pos_ptr.is_null() {
-                let fx = *(pos_ptr as *const f32);
-                let fy = *((pos_ptr as usize + 4) as *const f32);
-                let ix = *(pos_ptr as *const i32);
-                let iy = *((pos_ptr as usize + 4) as *const i32);
-                target_px = if fx.is_finite() && fy.is_finite() && (fx.abs() > 400.0 || fy.abs() > 400.0) {
-                    Some((fx, fy))
-                } else if (0..=1000).contains(&ix) && (0..=1000).contains(&iy) {
-                    Some((ix as f32 * PX_PER_TILE, iy as f32 * PX_PER_TILE))
-                } else {
-                    None
-                };
-                format!("f=({fx:.0},{fy:.0}) i=({ix},{iy})")
-            } else {
-                "null".to_owned()
-            };
-            let should_log = {
-                if let Ok(mut guard) = STATE.try_lock() {
-                    if let Some(st) = guard.as_mut() {
-                        if st.cast_log_count < 15 || res_name == "flight_dismiss" {
-                            st.cast_log_count += 1;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
+    let res_name_opt = if !res_ptr.is_null() {
+        read_msvc_string(res_ptr as usize + OFF_RES_NAME_SSO)
+            .or_else(|| read_msvc_string(res_ptr as usize))
+    } else {
+        None
+    };
+
+    let should_log = {
+        if let Ok(mut guard) = STATE.try_lock() {
+            if let Some(st) = guard.as_mut() {
+                if st.cast_log_count < 15 || res_name_opt.as_deref() == Some("flight_dismiss") {
+                    st.cast_log_count += 1;
+                    true
                 } else {
                     false
                 }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if should_log {
+        let raw_hex = if !res_ptr.is_null() {
+            let s = std::slice::from_raw_parts(res_ptr as *const u8, 24);
+            s.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join("")
+        } else {
+            "null".to_owned()
+        };
+        let pos_dbg = if !pos_ptr.is_null() {
+            let fx = *(pos_ptr as *const f32);
+            let fy = *((pos_ptr as usize + 4) as *const f32);
+            let ix = *(pos_ptr as *const i32);
+            let iy = *((pos_ptr as usize + 4) as *const i32);
+            format!("f=({fx:.0},{fy:.0}) i=({ix},{iy})")
+        } else {
+            "null".to_owned()
+        };
+        log_line(&format!(
+            "CastMagic RAW: res_ptr=0x{:08X} name={res_name_opt:?} pos={pos_dbg} hex={raw_hex}",
+            res_ptr as usize
+        ));
+    }
+
+    if let Some(res_name) = res_name_opt {
+        if !pos_ptr.is_null() {
+            let fx = *(pos_ptr as *const f32);
+            let fy = *((pos_ptr as usize + 4) as *const f32);
+            let ix = *(pos_ptr as *const i32);
+            let iy = *((pos_ptr as usize + 4) as *const i32);
+            target_px = if fx.is_finite() && fy.is_finite() && (fx.abs() > 400.0 || fy.abs() > 400.0) {
+                Some((fx, fy))
+            } else if (0..=1000).contains(&ix) && (0..=1000).contains(&iy) {
+                Some((ix as f32 * PX_PER_TILE, iy as f32 * PX_PER_TILE))
+            } else {
+                None
             };
-            if should_log {
-                log_line(&format!("Game::CastMagic res={res_name} pos={pos_dbg}"));
-            }
-            if res_name == "flight_dismiss" {
-                is_dismiss = true;
-            }
+        }
+        if res_name == "flight_dismiss" {
+            is_dismiss = true;
         }
     }
 
@@ -1079,15 +1161,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.360 installed (base=0x{base:08X}, no-collect + ptero patrol + real Battle::GetHealt/OnAttack, purge_flag={}, pad=+{OUTER_PAD_TILES:.0} tiles).",
-            purge_flag_path().exists()
+            "Flight Tech v0.370 installed (base=0x{base:08X}, F9 clear + hard Y clamp + raw CastMagic/ptero diag)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.360).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.370).");
     install_hook_once();
     0
 }
