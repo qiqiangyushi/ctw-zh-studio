@@ -1,6 +1,6 @@
 [package]
 name = "ctw_zh_overlay"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2021"
 license-file = "../LICENSE"
 description = "CTW-ZH standalone 32-bit x86 D3D11 in-game overlay DLL for Craft The World (MITNC-1.0)"

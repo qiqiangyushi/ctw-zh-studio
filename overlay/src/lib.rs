@@ -166,7 +166,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.9 就绪（PDB动态校准 + 3×/4×倍速 + 庇护所边界）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.10 就绪（PDB动态校准 + 3×/4×倍速 + 庇护所边界）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -264,7 +264,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.9 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.10 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -278,7 +278,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.2.9")
+        ui.window("CTW增强 游戏内实时控制台 v0.2.10")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -335,7 +335,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 1. Live Experience
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "① 实时加经验 (CharLevels::AddExp)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "1. 实时加经验 (CharLevels::AddExp)");
                 for amt in [100i32, 500, 2000, 10000] {
                     if ui.button(format!("+{amt}")) {
                         let r = add_exp(amt);
@@ -360,7 +360,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 2. Live Mana
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "② 实时法力 / 回满蓝 (Game::SetMana)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "2. 实时法力 / 回满蓝 (Game::SetMana)");
                 if ui.button("补满蓝 (999)") {
                     let r = set_mana(999.0);
                     self.report(r);
@@ -383,7 +383,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 3. Live Day / Night
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "③ 昼夜切换与冻结 (DayTime)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "3. 昼夜切换与冻结 (DayTime)");
                 if let Some(dt) = read_daytime() {
                     let phase = if dt.state == 0 { "白天" } else { "黑夜/过渡" };
                     ui.text(format!(
@@ -416,7 +416,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 4. Portal Auto-Close Lock
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "④ 魔法传送门永不自动关闭 (MPortal::Close)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "4. 魔法传送门永不自动关闭 (MPortal::Close)");
                 if ui.checkbox("锁定传送门不关闭（阻止到期消失）", &mut self.lock_portals) {
                     LOCK_PORTALS.store(self.lock_portals, Ordering::Relaxed);
                     self.persist();
@@ -435,7 +435,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 5. Dwarf / Hero God Mode, One-Hit Kill & Safe Monster HP=1
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑤ 矮人/英雄无敌 & 野怪压血 (实时生效)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "5. 矮人/英雄无敌 & 野怪压血 (实时生效)");
                 if ui.checkbox("矮人/蛙仙人/美猴王无敌 (受击0伤害)", &mut self.god_mode_dwarves) {
                     GOD_MODE_DWARVES.store(self.god_mode_dwarves, Ordering::Relaxed);
                     self.persist();
@@ -473,7 +473,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 // 6. Boring Machine Zero-Consumption
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑥ 挖掘机 0 耗蓝 & 无限铁轨/桥梁 (实时生效)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "6. 挖掘机 0 耗蓝 & 无限铁轨/桥梁 (实时生效)");
                 if ui.checkbox("挖掘机不耗蓝 & 铁轨/桥梁自动补满", &mut self.free_dig_machine) {
                     FREE_DIG_MACHINE.store(self.free_dig_machine, Ordering::Relaxed);
                     self.persist();
@@ -493,7 +493,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 // 7. Warehouse Bulk Set to 999
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑦ 仓库物品一键改数量 (实时生效，无需退存档)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "7. 仓库物品一键改数量 (实时生效，无需退存档)");
                 if self.warehouse_cache_frame == 0
                     || self.frame_count.saturating_sub(self.warehouse_cache_frame) >= 60
                 {
@@ -540,7 +540,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 // 8. Live Dwarf/Hero Encrypted Stats Editor (HP / Max HP / Satiety / Damage)
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑧ 实时修改全部矮人/英雄属性 (老存档直接生效)");
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "8. 实时修改全部矮人/英雄属性 (老存档直接生效)");
                 if let Some((cnt, avg_cur, avg_max, avg_sat, avg_dmg)) = self.workers_hp_cache {
                     ui.text(format!(
                         "矮人/英雄：{cnt} 人  |  均血：{avg_cur:.0}/{avg_max:.0}  |  饱食：{avg_sat:.0}  |  攻击：{avg_dmg:.1}"
@@ -609,7 +609,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 // 9. Single-item search & give/set (exact before -> after accounting)
-                if ui.collapsing_header("⑨ 单件物品精准搜索与增减 (wood / rail / mithril_ingot ...)", imgui::TreeNodeFlags::DEFAULT_OPEN) {
+                if ui.collapsing_header("9. 单件物品精准搜索与增减 (wood / rail / mithril_ingot ...)", imgui::TreeNodeFlags::DEFAULT_OPEN) {
                     let _ws = ui.push_item_width(220.0);
                     ui.input_text("搜物品ID##item_s", &mut self.item_search)
                         .hint("例: wood / stone / rail")
@@ -745,7 +745,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.9)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.10)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
