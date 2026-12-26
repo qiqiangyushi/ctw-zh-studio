@@ -29,6 +29,17 @@ const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;      // WorldInstance::m_world 
 const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C; // AIManager*
 const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18;   // MonstersManager*
 const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0;    // void __thiscall(AlienDroneLogic*, f32 dt)
+const RVA_MFIREBALL_ON_FIRED: usize = 0x005A_0FB0;    // void __thiscall(MFireball*, usize)
+const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770;     // const [f32;2]* __thiscall(Transform*)
+const RVA_TRANSFORM_SET_POS: usize = 0x007C_9DC0;     // void __thiscall(Transform*, const [f32;2]*)
+const RVA_PROPS_GET_FLOAT: usize = 0x0066_F9C0;       // f32 __thiscall(Properties*, u32, f32, f32)
+const RVA_IENEMY_CHECK_ID: usize = 0x003E_9730;       // bool __thiscall(IEnemyBase*, u32 id)
+const RVA_CREATURE_KILL: usize = 0x0036_9E20;         // void __thiscall(Creature*)
+
+const PROP_HEALT: u32 = 0x16;
+const PROP_RADIUS: u32 = 0x7B;
+const ID_CREATURE: u32 = 0x0400;   // flying_turret_drone & flying_tesla_drone
+const ID_DWARF_ALLY: u32 = 0x0040; // friendly dwarf allies
 
 const OFF_WORLD_HOUSES: usize = 0x1A0;
 const OFF_HOUSES_BEGIN: usize = 0x08;
@@ -48,10 +59,13 @@ const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
 const OFF_BE_HEALT: usize = 0x68;
 const OFF_BE_HEALT_MAX: usize = 0x6C;
 
-const OFF_BEHAVIOUR_GO: usize = 0x10;          // GameObject*
-const OFF_GO_TRANSFORM: usize = 0x04;          // Transform* (verified via AlienDroneLogic)
+const OFF_DRONE_TRANSFORM: usize = 0x14;       // Transform* (byte-verified in AlienDroneLogic::Update)
 const OFF_TRANSFORM_POS_X: usize = 0x1C;       // f32 pixels (1 tile = 60 px)
 const OFF_TRANSFORM_POS_Y: usize = 0x20;       // f32 pixels
+
+const OFF_FIREBALL_TRANSFORM: usize = 0x28;    // Transform* (byte-verified in MFireball::OnFired)
+const OFF_FIREBALL_ITEM: usize = 0x164;        // Item* (byte-verified in MFireball::OnFired)
+const OFF_ITEM_PROPERTIES: usize = 0x10;       // Properties subobject
 
 const OFF_DRONE_ENERGY: usize = 0x15C;          // f32 energy
 const OFF_DRONE_ACTIVITY_RADIUS: usize = 0x170; // i32 activity_radius
@@ -74,10 +88,17 @@ const ZAP_RANGE_PX: f32 = 12.0 * PX_PER_TILE;
 const ZAP_DAMAGE: f32 = 6.0;
 
 type DroneUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
+type FireballOnFiredFn = unsafe extern "thiscall" fn(*mut c_void, usize);
+type TransformGetPosFn = unsafe extern "thiscall" fn(*const c_void) -> *const [f32; 2];
+type TransformSetPosFn = unsafe extern "thiscall" fn(*mut c_void, *const [f32; 2]);
+type GetPropFloatFn = unsafe extern "thiscall" fn(*const c_void, u32, f32, f32) -> f32;
+type CheckIdFn = unsafe extern "thiscall" fn(*const c_void, u32) -> bool;
+type CreatureKillFn = unsafe extern "thiscall" fn(*mut c_void);
 
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static mut ORIG_DRONE_UPDATE: Option<DroneUpdateFn> = None;
+static mut ORIG_FIREBALL_ON_FIRED: Option<FireballOnFiredFn> = None;
 
 struct DronePatrol {
     idx: usize,
@@ -85,6 +106,7 @@ struct DronePatrol {
     zap_timer: f32,
     phase: f32,
     logged_pos: bool,
+    tf: usize,
 }
 
 struct State {
@@ -173,21 +195,62 @@ unsafe fn read_shelter_bbox() -> Option<(f32, f32, f32, f32, usize)> {
 }
 
 unsafe fn read_drone_transform(logic_ptr: usize) -> Option<usize> {
-    let go = *((logic_ptr + OFF_BEHAVIOUR_GO) as *const usize);
-    if go < 0x10000 {
-        return None;
-    }
-    let tf = *((go + OFF_GO_TRANSFORM) as *const usize);
+    let tf = *((logic_ptr + OFF_DRONE_TRANSFORM) as *const usize);
     if tf < 0x10000 {
         return None;
     }
-    let x = *((tf + OFF_TRANSFORM_POS_X) as *const f32);
-    let y = *((tf + OFF_TRANSFORM_POS_Y) as *const f32);
+    let (x, y) = get_transform_pos(tf)?;
     if x.is_finite() && y.is_finite() && x.abs() < 200_000.0 && y.abs() < 200_000.0 {
         Some(tf)
     } else {
         None
     }
+}
+
+unsafe fn get_transform_pos(tf: usize) -> Option<(f32, f32)> {
+    let base = exe_base();
+    if base == 0 || tf < 0x10000 {
+        return None;
+    }
+    let f: TransformGetPosFn = std::mem::transmute(base + RVA_TRANSFORM_GET_POS);
+    let ptr = f(tf as *const c_void);
+    if ptr.is_null() {
+        return None;
+    }
+    let pos = *ptr;
+    if pos[0].is_finite() && pos[1].is_finite() {
+        Some((pos[0], pos[1]))
+    } else {
+        None
+    }
+}
+
+unsafe fn set_transform_pos(tf: usize, x: f32, y: f32) {
+    let base = exe_base();
+    if base == 0 || tf < 0x10000 {
+        return;
+    }
+    let f: TransformSetPosFn = std::mem::transmute(base + RVA_TRANSFORM_SET_POS);
+    let pos = [x, y];
+    f(tf as *mut c_void, &pos);
+}
+
+unsafe fn creature_has_id(creature: usize, id: u32) -> bool {
+    let base = exe_base();
+    if base == 0 || creature < 0x10000 {
+        return false;
+    }
+    let f: CheckIdFn = std::mem::transmute(base + RVA_IENEMY_CHECK_ID);
+    f((creature + OFF_CREATURE_BATTLE_ENTITY) as *const c_void, id)
+}
+
+unsafe fn is_worker_ptr(c: usize, wb: usize, wc: usize) -> bool {
+    for j in 0..wc {
+        if *((wb + j * 4) as *const usize) == c {
+            return true;
+        }
+    }
+    false
 }
 
 /// Zap the nearest living non-worker monster near the drone / shelter green box.
@@ -232,15 +295,11 @@ unsafe fn try_zap_monster(
         if c < 0x10000 {
             continue;
         }
-        // Skip friendly dwarves / workers
-        let mut is_worker = false;
-        for j in 0..wc {
-            if *((wb + j * 4) as *const usize) == c {
-                is_worker = true;
-                break;
-            }
+        // Skip friendly dwarves / workers and friendly flying guards/allies
+        if is_worker_ptr(c, wb, wc) {
+            continue;
         }
-        if is_worker {
+        if creature_has_id(c, ID_CREATURE) || creature_has_id(c, ID_DWARF_ALLY) {
             continue;
         }
         let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
@@ -254,11 +313,7 @@ unsafe fn try_zap_monster(
         if !hp.is_finite() || !mx.is_finite() || hp <= 0.0 || mx <= 0.1 || mx > 100_000.0 {
             continue;
         }
-        let cx = *((c_tf + OFF_TRANSFORM_POS_X) as *const f32);
-        let cy = *((c_tf + OFF_TRANSFORM_POS_Y) as *const f32);
-        if !cx.is_finite() || !cy.is_finite() {
-            continue;
-        }
+        let Some((cx, cy)) = get_transform_pos(c_tf) else { continue };
         // Target monsters inside the shelter green box (+ outer pad) OR close to the drone
         let in_zone = cx >= box_px.0 - 2.0 * PX_PER_TILE
             && cx <= box_px.2 + 2.0 * PX_PER_TILE
@@ -328,6 +383,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         zap_timer: (idx as f32) * 0.12,
                         phase: (idx as f32) * 1.1,
                         logged_pos: false,
+                        tf: 0,
                     },
                 );
                 (true, idx, dir, (idx as f32) * 1.1, false, true)
@@ -368,12 +424,11 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     let by1 = y1 * PX_PER_TILE;
 
     if let Some(tf) = read_drone_transform(key) {
-        let cur_x = *((tf + OFF_TRANSFORM_POS_X) as *const f32);
-        let cur_y = *((tf + OFF_TRANSFORM_POS_Y) as *const f32);
+        let Some((cur_x, cur_y)) = get_transform_pos(tf) else { return };
 
         if need_pos_log {
             log_line(&format!(
-                "Drone #{idx} attached: pos=({cur_x:.0},{cur_y:.0}) shelter_px=[{bx0:.0}..{bx1:.0}, {by0:.0}..{by1:.0}]"
+                "Drone #{idx} attached: tf=0x{tf:08X} pos=({cur_x:.0},{cur_y:.0}) shelter_px=[{bx0:.0}..{bx1:.0}, {by0:.0}..{by1:.0}]"
             ));
         }
 
@@ -393,15 +448,13 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         let target_y = by0 + band_h * lane + (phase * 1.8).sin() * 45.0;
         let next_y = cur_y + (target_y - cur_y) * (clamped_dt * 2.5).min(0.25);
 
-        *((tf + OFF_TRANSFORM_POS_X) as *mut f32) = next_x;
-        *((tf + OFF_TRANSFORM_POS_Y) as *mut f32) = next_y;
+        set_transform_pos(tf, next_x, next_y);
 
-        if new_dir != dir {
-            if let Ok(mut guard) = STATE.try_lock() {
-                if let Some(st) = guard.as_mut() {
-                    if let Some(p) = st.tracked.get_mut(&key) {
-                        p.dir = new_dir;
-                    }
+        if let Ok(mut guard) = STATE.try_lock() {
+            if let Some(st) = guard.as_mut() {
+                if let Some(p) = st.tracked.get_mut(&key) {
+                    p.dir = new_dir;
+                    p.tf = tf;
                 }
             }
         }
@@ -437,6 +490,115 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     }
 }
 
+/// Handles our `flight_dismiss` (叉号) spell (`healt=-9999`) so it cleanly clears
+/// friendly `id="creature"` flying guardians inside the blast radius without touching dwarves.
+unsafe extern "thiscall" fn hook_fireball_on_fired(this: *mut c_void, arg: usize) {
+    // Snapshot spell properties & blast center BEFORE orig() in case orig() consumes the object
+    let dismiss_info = if !this.is_null() {
+        let base = exe_base();
+        if base != 0 {
+            let item = *((this as usize + OFF_FIREBALL_ITEM) as *const usize);
+            if item >= 0x10000 {
+                let get_prop: GetPropFloatFn = std::mem::transmute(base + RVA_PROPS_GET_FLOAT);
+                let props = (item + OFF_ITEM_PROPERTIES) as *const c_void;
+                let healt_prop = get_prop(props, PROP_HEALT, 0.0, -1.0);
+                // Only trigger for `flight_dismiss` (healt = -9999)
+                if healt_prop.is_finite() && healt_prop <= -9000.0 {
+                    let radius_tiles = get_prop(props, PROP_RADIUS, 0.0, 8.0).clamp(1.0, 32.0);
+                    let tf = *((this as usize + OFF_FIREBALL_TRANSFORM) as *const usize);
+                    get_transform_pos(tf).map(|(fx, fy)| (base, fx, fy, radius_tiles))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(orig) = ORIG_FIREBALL_ON_FIRED {
+        orig(this, arg);
+    }
+
+    let Some((base, fx, fy, radius_tiles)) = dismiss_info else { return };
+    let radius_px = radius_tiles * PX_PER_TILE;
+
+    let mm = *((base + RVA_MONSTERS_PTR_GLOBAL) as *const usize);
+    if mm < 0x10000 {
+        return;
+    }
+    let cb = *((mm + OFF_MM_CREATURES_BEGIN) as *const usize);
+    let ce = *((mm + OFF_MM_CREATURES_END) as *const usize);
+    if cb < 0x10000 || ce <= cb || (ce - cb) % 4 != 0 {
+        return;
+    }
+    let ccnt = ((ce - cb) / 4).min(512);
+
+    let ai = *((base + RVA_AI_MANAGER_PTR_GLOBAL) as *const usize);
+    let (wb, wc) = if ai >= 0x10000 {
+        let b = *((ai + OFF_AI_WORKERS_BEGIN) as *const usize);
+        let e = *((ai + OFF_AI_WORKERS_END) as *const usize);
+        if b >= 0x10000 && e > b && (e - b) % 4 == 0 {
+            (b, ((e - b) / 4).min(128))
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    let mut targets: Vec<(usize, usize)> = Vec::new();
+    for i in 0..ccnt {
+        let c = *((cb + i * 4) as *const usize);
+        if c < 0x10000 || is_worker_ptr(c, wb, wc) {
+            continue;
+        }
+        if !creature_has_id(c, ID_CREATURE) {
+            continue;
+        }
+        let be = c + OFF_CREATURE_BATTLE_ENTITY;
+        let hp = *((be + OFF_BE_HEALT) as *const f32);
+        let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
+        if !hp.is_finite() || !mx.is_finite() || hp <= 0.0 || mx <= 0.1 {
+            continue;
+        }
+        let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
+        let Some((cx, cy)) = get_transform_pos(c_tf) else { continue };
+        let dx = cx - fx;
+        let dy = cy - fy;
+        if dx * dx + dy * dy <= radius_px * radius_px {
+            targets.push((c, c_tf));
+        }
+    }
+
+    let mut killed = 0usize;
+    let kill_fn: CreatureKillFn = std::mem::transmute(base + RVA_CREATURE_KILL);
+    let mut removed_tfs: HashSet<usize> = HashSet::new();
+    for (c, c_tf) in targets {
+        let hp_p = (c + OFF_CREATURE_BATTLE_ENTITY + OFF_BE_HEALT) as *mut f32;
+        *hp_p = 0.0;
+        kill_fn(c as *mut c_void);
+        removed_tfs.insert(c_tf);
+        killed += 1;
+    }
+
+    if !removed_tfs.is_empty() {
+        if let Ok(mut guard) = STATE.try_lock() {
+            if let Some(st) = guard.as_mut() {
+                st.tracked.retain(|_, p| !removed_tfs.contains(&p.tf));
+            }
+        }
+    }
+
+    log_line(&format!(
+        "Dismiss spell fired at ({fx:.0},{fy:.0}) r={radius_tiles:.0} tiles -> cleared {killed} flying guard(s)."
+    ));
+}
+
 fn install_hook_once() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
@@ -452,24 +614,38 @@ fn install_hook_once() {
         let mut orig: *mut c_void = std::ptr::null_mut();
         let s1 = MH_CreateHook(target, hook_drone_update as *mut c_void, &mut orig);
         if s1 != MH_STATUS::MH_OK {
-            log_line(&format!("MH_CreateHook failed: {s1:?}"));
+            log_line(&format!("MH_CreateHook(AlienDroneLogic::Update) failed: {s1:?}"));
             return;
         }
         ORIG_DRONE_UPDATE = Some(std::mem::transmute::<*mut c_void, DroneUpdateFn>(orig));
         let s2 = MH_EnableHook(target);
         if s2 != MH_STATUS::MH_OK {
-            log_line(&format!("MH_EnableHook failed: {s2:?}"));
+            log_line(&format!("MH_EnableHook(AlienDroneLogic::Update) failed: {s2:?}"));
             return;
         }
+
+        let fb_target = (base + RVA_MFIREBALL_ON_FIRED) as *mut c_void;
+        let mut fb_orig: *mut c_void = std::ptr::null_mut();
+        let f1 = MH_CreateHook(fb_target, hook_fireball_on_fired as *mut c_void, &mut fb_orig);
+        if f1 == MH_STATUS::MH_OK {
+            ORIG_FIREBALL_ON_FIRED = Some(std::mem::transmute::<*mut c_void, FireballOnFiredFn>(fb_orig));
+            let f2 = MH_EnableHook(fb_target);
+            if f2 != MH_STATUS::MH_OK {
+                log_line(&format!("MH_EnableHook(MFireball::OnFired) failed: {f2:?}"));
+            }
+        } else {
+            log_line(&format!("MH_CreateHook(MFireball::OnFired) failed: {f1:?}"));
+        }
+
         log_line(&format!(
-            "Flight Tech v0.300 green-box patrol + auto-zap hook installed (base=0x{base:08X}, pad=+{OUTER_PAD_TILES:.0} tiles)."
+            "Flight Tech v0.320 installed (base=0x{base:08X}, tf=+0x14, Dismiss hook ready, pad=+{OUTER_PAD_TILES:.0} tiles)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.300).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.320).");
     install_hook_once();
     0
 }
