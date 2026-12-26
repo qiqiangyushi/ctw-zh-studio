@@ -23,8 +23,7 @@ use crate::game_api::{
     read_world_mouse_pos, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
     set_all_workers_damage, set_all_workers_hp, set_all_workers_satiety, set_day_or_night,
     set_draw_houses_debug, set_game_speed, set_mana, set_single_item_count,
-    spawn_monsters_near_shelter, ResourceItemRow,
-    ShelterBounds, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
+    spawn_monsters_near_shelter, ResourceItemRow, ShelterBounds, SpawnMode, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
     GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
     PORTAL_BLOCK_COUNT,
 };
@@ -113,6 +112,8 @@ struct OverlayApp {
     monsters_cache: Option<usize>,
     shelter_cache: Option<ShelterBounds>,
     draw_houses: bool,
+    spawn_mode: SpawnMode,
+    last_world_tile: Option<(i32, i32)>,
     freeze_daytime: bool,
     lock_portals: bool,
     god_mode_dwarves: bool,
@@ -162,12 +163,14 @@ impl OverlayApp {
             monsters_cache: None,
             shelter_cache: None,
             draw_houses: false,
+            spawn_mode: SpawnMode::RandomPerimeter,
+            last_world_tile: None,
             freeze_daytime: fd,
             lock_portals: lp,
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.10 就绪（PDB动态校准 + 3×/4×倍速 + 庇护所边界）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.12 就绪（随机外围±10格/鼠标刷怪 + 庇护所边界）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -265,12 +268,17 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.11 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.12 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
         self.frame_count = self.frame_count.saturating_add(1);
         note_render_tick();
+        if !ui.io().want_capture_mouse {
+            if let Some((mx, my)) = read_world_mouse_pos() {
+                self.last_world_tile = Some(((mx / 60).max(2), (my / 60).max(2)));
+            }
+        }
         self.poll_hotkey();
 
         if !self.visible {
@@ -279,7 +287,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.2.11")
+        ui.window("CTW增强 游戏内实时控制台 v0.2.12")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -333,6 +341,26 @@ impl ImguiRenderLoop for OverlayApp {
                     let r = set_draw_houses_debug(self.draw_houses);
                     self.report(r);
                 }
+                ui.text_disabled("刷怪位置:");
+                ui.same_line();
+                for (lbl, mode) in [
+                    ("随机外围±10格", SpawnMode::RandomPerimeter),
+                    ("屋顶中心", SpawnMode::Roof),
+                    ("鼠标上次位置", SpawnMode::Mouse),
+                ] {
+                    let active = self.spawn_mode == mode;
+                    let text = if active { format!("[{lbl}]") } else { lbl.to_string() };
+                    if ui.button(text) {
+                        self.spawn_mode = mode;
+                    }
+                    ui.same_line();
+                }
+                if self.spawn_mode == SpawnMode::Mouse {
+                    if let Some((tx, ty)) = self.last_world_tile {
+                        ui.text_disabled(format!("({tx},{ty})"));
+                    }
+                }
+                ui.new_line();
                 ui.text_disabled("一键刷怪测试:");
                 ui.same_line();
                 for (label, mob, cnt) in [
@@ -343,7 +371,7 @@ impl ImguiRenderLoop for OverlayApp {
                     ("刷Boss×1", "zombie_boss", 1usize),
                 ] {
                     if ui.button(label) {
-                        let r = spawn_monsters_near_shelter(mob, cnt);
+                        let r = spawn_monsters_near_shelter(mob, cnt, self.spawn_mode, self.last_world_tile);
                         self.report(r);
                     }
                     ui.same_line();
@@ -762,7 +790,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.11)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.12)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

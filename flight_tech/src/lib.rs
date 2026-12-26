@@ -12,7 +12,7 @@
 //!     * Shelter & boss priority
 //!     * Syncs `BaseMob + 0x1F4` (`m_radius`) so native range matches
 //! - Keeps infinite battery, blocks item pickup (`HasResourceForCollect = false`), fires
-//!   through-wall attacks inside shelter (+6 tiles), and handles exact `CastMagic` `+0x5C`
+//!   through-wall attacks inside shelter (+10 tiles), and handles exact `CastMagic` `+0x5C`
 //!   **叉号 (`flight_dismiss`)** + `F9` whole-map clear hotkey.
 
 use std::collections::{HashMap, HashSet};
@@ -97,7 +97,7 @@ const ID_FISH: u32 = 0x0000_2000;
 
 const SIG_RADIUS_TURRET: i32 = 30;
 const SIG_RADIUS_TESLA: i32 = 32;
-const OUTER_PAD_TILES: f32 = 6.0;
+const OUTER_PAD_TILES: f32 = 10.0;
 const PX_PER_TILE: f32 = 60.0;
 const ATTACK_COOLDOWN_SEC: f32 = 0.6;
 const DMG_TURRET: f32 = 10.0;
@@ -787,7 +787,7 @@ unsafe fn run_through_wall_defense(base: usize) {
         if st.guards.is_empty() || st.enemies.is_empty() {
             return;
         }
-        // Only spend work if at least one enemy is in the shelter green box (+6 tiles)
+        // Only spend work if at least one enemy is in the shelter green box (+10 tiles)
         if !st.enemies.iter().any(|e| e.in_shelter) {
             return;
         }
@@ -797,7 +797,7 @@ unsafe fn run_through_wall_defense(base: usize) {
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
             if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, radius_px, true) {
-                // Only apply through-wall damage if target is inside the shelter green box (+6 tiles)
+                // Only apply through-wall damage if target is inside the shelter green box (+10 tiles)
                 let mut should_hit = false;
                 if let Some(en) = st.enemies.iter_mut().find(|e| e.ptr == ec) {
                     if en.in_shelter && en.hp > 0.0 {
@@ -1200,14 +1200,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.450 installed (base=0x{base:08X}, fixed GetEnemy+0x148/mob+0x168 + 360deg origin radius + anti-overkill + hysteresis + FPS governor)."
+            "Flight Tech v0.460 installed (base=0x{base:08X}, GetEnemy+0x148/mob+0x168 + 360deg origin radius + pad=+10t + anti-overkill + hysteresis + FPS governor)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.450).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.460).");
     install_hook_once();
     0
 }

@@ -1093,9 +1093,43 @@ impl NativeBaseString {
 type AddCreatureFn =
     unsafe extern "thiscall" fn(*mut c_void, NativeBaseString, *const [i32; 2], u32, u32);
 
-/// Spawns `count` creatures by exact XML name right above the built shelter roof
-/// (or at the current mouse tile if no shelter exists yet).
-pub fn spawn_monsters_near_shelter(creature_name: &str, count: usize) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpawnMode {
+    Roof = 0,
+    RandomPerimeter = 1,
+    Mouse = 2,
+}
+
+fn next_rand_u64() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    let mut x = SEED.load(Ordering::Relaxed);
+    if x == 0 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        x = nanos ^ 0xA5A5_5A5A_1234_5678;
+    }
+    // xorshift64*
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    SEED.store(x, Ordering::Relaxed);
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+/// Spawns `count` creatures by exact XML name using the selected mode:
+/// - `Roof`: right above the shelter roof center (legacy behavior)
+/// - `RandomPerimeter`: randomly along the shelter perimeter (+10 tiles outside the green box)
+/// - `Mouse`: at the last world tile hovered outside the ImGui window
+pub fn spawn_monsters_near_shelter(
+    creature_name: &str,
+    count: usize,
+    mode: SpawnMode,
+    last_world_tile: Option<(i32, i32)>,
+) -> Result<String, String> {
     let count = count.clamp(1, 20);
     // Validate SSO length before calling into game engine
     let _ = NativeBaseString::from_inline(creature_name)?;
@@ -1109,25 +1143,76 @@ pub fn spawn_monsters_near_shelter(creature_name: &str, count: usize) -> Result<
         return Err("MonstersManager 尚未就绪，请先进入存档".to_string());
     }
 
-    let (base_x, base_y, src_label) = if let Some(sb) = read_shelter_bounds() {
-        let cx = ((sb.min_x + sb.max_x) * 0.5).round() as i32;
-        let cy = (sb.min_y.min(sb.max_y) - 1.0).round().max(1.0) as i32;
-        (cx, cy, "屋顶")
-    } else if let Some((mx, my)) = read_world_mouse_pos() {
-        ((mx / 60).max(1), (my / 60).max(1), "鼠标")
-    } else {
-        return Err("无法定位刷怪坐标（未找到庇护所或鼠标）".to_string());
-    };
+    let sb_opt = read_shelter_bounds();
+    let mouse_tile = last_world_tile.or_else(|| {
+        read_world_mouse_pos().map(|(mx, my)| ((mx / 60).max(1), (my / 60).max(1)))
+    });
 
     let add_fn: AddCreatureFn =
         unsafe { std::mem::transmute((base + RVA_MONSTERS_ADD_CREATURE) as *const c_void) };
-    for i in 0..count {
-        let offset_x = (i as i32 - (count as i32) / 2) * 2;
-        let cell = [(base_x + offset_x).max(2), base_y];
-        let name_arg = NativeBaseString::from_inline(creature_name)?;
-        unsafe {
-            add_fn(mm, name_arg, &cell, 1, 0);
+
+    let mut first_cell = (0i32, 0i32);
+    let src_label: &str;
+
+    match mode {
+        SpawnMode::Mouse => {
+            let (bx, by) = mouse_tile.ok_or_else(|| "尚未记录鼠标游戏世界位置，请先在地图上移动鼠标".to_string())?;
+            src_label = "鼠标";
+            first_cell = (bx, by);
+            for i in 0..count {
+                let ox = (i as i32 - (count as i32) / 2) * 2;
+                let cell = [(bx + ox).max(2), by.max(2)];
+                let name_arg = NativeBaseString::from_inline(creature_name)?;
+                unsafe { add_fn(mm, name_arg, &cell, 1, 0); }
+            }
+        }
+        SpawnMode::RandomPerimeter if sb_opt.is_some() => {
+            let sb = sb_opt.unwrap();
+            let pad = 10.0f32;
+            let x0 = (sb.min_x.min(sb.max_x) - pad).max(2.0);
+            let x1 = sb.min_x.max(sb.max_x) + pad;
+            let y0 = (sb.min_y.min(sb.max_y) - pad).max(2.0);
+            let y1 = sb.min_y.max(sb.max_y) + pad;
+            src_label = "庇护所外围±10格";
+            for i in 0..count {
+                let r1 = next_rand_u64();
+                let r2 = next_rand_u64();
+                let frac = ((r2 & 0xFFFF) as f32) / 65535.0;
+                let side = r1 % 4;
+                let (cx, cy) = match side {
+                    0 => (x0, y0 + (y1 - y0) * frac), // left
+                    1 => (x1, y0 + (y1 - y0) * frac), // right
+                    2 => (x0 + (x1 - x0) * frac, y0), // top
+                    _ => (x0 + (x1 - x0) * frac, y1), // bottom
+                };
+                let cell = [cx.round().max(2.0) as i32, cy.round().max(2.0) as i32];
+                if i == 0 {
+                    first_cell = (cell[0], cell[1]);
+                }
+                let name_arg = NativeBaseString::from_inline(creature_name)?;
+                unsafe { add_fn(mm, name_arg, &cell, 1, 0); }
+            }
+        }
+        _ => {
+            let (bx, by, lbl) = if let Some(sb) = sb_opt {
+                let cx = ((sb.min_x + sb.max_x) * 0.5).round() as i32;
+                let cy = (sb.min_y.min(sb.max_y) - 1.0).round().max(1.0) as i32;
+                (cx, cy, "屋顶")
+            } else if let Some((mx, my)) = mouse_tile {
+                (mx, my, "鼠标")
+            } else {
+                return Err("无法定位刷怪坐标（未找到庇护所或鼠标）".to_string());
+            };
+            src_label = lbl;
+            first_cell = (bx, by);
+            for i in 0..count {
+                let ox = (i as i32 - (count as i32) / 2) * 2;
+                let cell = [(bx + ox).max(2), by.max(2)];
+                let name_arg = NativeBaseString::from_inline(creature_name)?;
+                unsafe { add_fn(mm, name_arg, &cell, 1, 0); }
+            }
         }
     }
-    Ok(format!("已在{src_label} ({base_x},{base_y}) 召唤 {count} 只 {creature_name}"))
+
+    Ok(format!("已在{src_label} ({},{}) 召唤 {count} 只 {creature_name}", first_cell.0, first_cell.1))
 }
