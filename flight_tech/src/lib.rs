@@ -38,7 +38,14 @@ const OFF_HOUSE_MIN_Y: usize = 0x50;   // f32 min_y (tiles)
 const OFF_HOUSE_MAX_X: usize = 0x54;   // f32 max_x (tiles)
 const OFF_HOUSE_MAX_Y: usize = 0x58;   // f32 max_y (tiles)
 
+const OFF_DRONE_ENERGY: usize = 0x15C;          // f32 energy
 const OFF_DRONE_ACTIVITY_RADIUS: usize = 0x170; // i32 activity_radius
+const OFF_DRONE_WEIGHT_PATROL: usize = 0x174;   // i32 weight_patrol
+const OFF_DRONE_WEIGHT_DIG: usize = 0x178;      // i32 weight_dig
+const OFF_DRONE_WEIGHT_RETURN: usize = 0x17C;   // i32 weight_return
+const OFF_DRONE_WEIGHT_COLLECT: usize = 0x180;  // i32 weight_collect
+const OFF_DRONE_WEIGHT_REPAIR: usize = 0x184;   // i32 weight_repair
+const OFF_DRONE_WEIGHT_TREE: usize = 0x188;     // i32 weight_tree
 const OFF_DRONE_PATROL_MIN: usize = 0x190;      // i32 patrol_distance.min
 const OFF_DRONE_PATROL_MAX: usize = 0x194;      // i32 patrol_distance.max
 
@@ -177,6 +184,15 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         };
 
         if is_ours {
+            // Keep our guardian on infinite battery and pure patrol mode (no digging/repair/return)
+            *((key + OFF_DRONE_ENERGY) as *mut f32) = 999_999.0;
+            *((key + OFF_DRONE_WEIGHT_PATROL) as *mut i32) = 100;
+            *((key + OFF_DRONE_WEIGHT_DIG) as *mut i32) = 0;
+            *((key + OFF_DRONE_WEIGHT_RETURN) as *mut i32) = 0;
+            *((key + OFF_DRONE_WEIGHT_COLLECT) as *mut i32) = 0;
+            *((key + OFF_DRONE_WEIGHT_REPAIR) as *mut i32) = 0;
+            *((key + OFF_DRONE_WEIGHT_TREE) as *mut i32) = 0;
+
             if let Some((x0, y0, x1, y1, n)) = read_shelter_bbox() {
                 let span_x = (x1 - x0).max(0.0);
                 let span_y = (y1 - y0).max(0.0);
@@ -242,7 +258,7 @@ fn install_hook_once() {
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called from scripts/game.lua (Flight Tech v0.260).");
+    log_line("luaopen_flight_tech called from scripts/game.lua (Flight Tech v0.290).");
     install_hook_once();
     0
 }
