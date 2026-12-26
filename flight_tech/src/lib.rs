@@ -44,6 +44,7 @@ const RVA_ALIEN_DRONE_GET_ENEMY: usize = 0x0026_4F40; // IEnemyBase* __thiscall(
 const RVA_DRONE_HAS_COLLECT: usize = 0x0026_8290; // bool __thiscall(AlienDroneLogic*)
 const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050; // void __thiscall(Game*, const vec2*, CraftResource*)
 const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770; // const [f32;2]* __thiscall(Transform*)
+const RVA_TRANSFORM_SET_POS: usize = 0x007C_9E20; // void __thiscall(Transform*, f32 x, f32 y)
 const RVA_IENEMY_CHECK_ID: usize = 0x003E_9730; // bool __thiscall(IEnemyBase*, u32 id)
 const RVA_BATTLE_GET_HEALT: usize = 0x0027_1DF0; // f32 __thiscall(IEnemyBase*)
 const RVA_BATTLE_GET_HEALT_MAX: usize = 0x0027_1E00; // f32 __thiscall(IEnemyBase*)
@@ -113,6 +114,7 @@ type DroneGetEnemyFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
 type DroneHasCollectFn = unsafe extern "thiscall" fn(*mut c_void) -> bool;
 type GameCastMagicFn = unsafe extern "thiscall" fn(*mut c_void, *const u8, *const c_void) -> u32;
 type TransformGetPosFn = unsafe extern "thiscall" fn(*const c_void) -> *const [f32; 2];
+type TransformSetPosFn = unsafe extern "thiscall" fn(*mut c_void, f32, f32);
 type GetHealtFn = unsafe extern "thiscall" fn(*const c_void) -> f32;
 type OnAttackFn = unsafe extern "thiscall" fn(*mut c_void, *const c_void, f32, u32);
 type CheckIdFn = unsafe extern "thiscall" fn(*const c_void, u32) -> bool;
@@ -342,6 +344,15 @@ unsafe fn get_transform_pos(tf: usize) -> Option<(f32, f32)> {
     } else {
         None
     }
+}
+
+unsafe fn set_transform_pos(tf: usize, x: f32, y: f32) {
+    let base = exe_base();
+    if base == 0 || tf < 0x10000 || !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let f: TransformSetPosFn = std::mem::transmute(base + RVA_TRANSFORM_SET_POS);
+    f(tf as *mut c_void, x, y);
 }
 
 unsafe fn creature_has_id(creature: usize, id: u32) -> bool {
@@ -787,20 +798,16 @@ unsafe fn run_through_wall_defense(base: usize) {
         if st.guards.is_empty() || st.enemies.is_empty() {
             return;
         }
-        // Only spend work if at least one enemy is in the shelter green box (+10 tiles)
-        if !st.enemies.iter().any(|e| e.in_shelter) {
-            return;
-        }
         let radius_px = st.active_radius as f32 * PX_PER_TILE;
         let guards = st.guards.clone();
         let mut hits: Vec<(usize, f32)> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
             if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, radius_px, true) {
-                // Only apply through-wall damage if target is inside the shelter green box (+10 tiles)
+                // True 360-degree origin-centered attack: hit any live enemy within active_radius of THIS drone
                 let mut should_hit = false;
                 if let Some(en) = st.enemies.iter_mut().find(|e| e.ptr == ec) {
-                    if en.in_shelter && en.hp > 0.0 {
+                    if en.hp > 0.0 {
                         en.hp = (en.hp - g.dmg).max(0.0);
                         should_hit = true;
                     }
@@ -933,12 +940,14 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
     }
 }
 
-/// Leaves vanilla hovering untouched — keeps battery infinite, disables non-combat chores,
-/// and syncs BOTH `AlienDroneLogic->activity_radius` (+0x170) AND `BaseMob->m_radius` (+0x1F4).
+/// Keeps battery infinite, disables non-combat chores, syncs both radii,
+/// smoothly glides engaged drones toward their assigned target (stops at 2.8-tile ring),
+/// and keeps idle drones from drifting too high into the sky above the shelter.
 unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
+    let mut glide_goal: Option<(usize, f32, f32, f32)> = None; // (tf, tx, ty, speed)
     if !this.is_null() {
         let key = this as usize;
-        let (is_ours, radius) = {
+        let (is_ours, radius, target_pos, shelter_top_px) = {
             if let Ok(mut guard) = STATE.try_lock() {
                 let st = guard.get_or_insert_with(default_state);
                 let ours = if st.tracked.contains(&key) {
@@ -955,9 +964,19 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         false
                     }
                 };
-                (ours, st.active_radius)
+                let tpos = if ours {
+                    let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
+                    st.drone_target
+                        .get(&mob)
+                        .and_then(|&ec| st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0))
+                        .map(|e| (e.x, e.y))
+                } else {
+                    None
+                };
+                let stop = st.shelter_bbox.map(|(_, y0, _, y1, _)| y0.min(y1) * PX_PER_TILE);
+                (ours, st.active_radius, tpos, stop)
             } else {
-                (false, 24)
+                (false, 24, None, None)
             }
         };
         if is_ours {
@@ -975,12 +994,41 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
             if mob >= 0x10000 {
                 *((mob + OFF_BASEMOB_RADIUS) as *mut i32) = radius;
+                let tf = *((mob + OFF_CREATURE_TRANSFORM) as *const usize);
+                if let Some((tx, ty)) = target_pos {
+                    glide_goal = Some((tf, tx, ty, 175.0));
+                } else if let Some(top_y) = shelter_top_px {
+                    // Gently pull idle sky-drifting drones down to within 8 tiles above shelter roof
+                    let max_sky_y = top_y - 10.0 * PX_PER_TILE;
+                    if let Some((gx, gy)) = get_transform_pos(tf) {
+                        if gy < max_sky_y {
+                            glide_goal = Some((tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0));
+                        }
+                    }
+                }
             }
         }
     }
 
     if let Some(orig) = ORIG_DRONE_UPDATE {
         orig(this, dt);
+    }
+
+    // Apply gentle post-update glide so vanilla patrol doesn't trap drones high in the sky
+    if let Some((tf, tx, ty, speed)) = glide_goal {
+        let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.08 { dt } else { 0.016 };
+        if let Some((gx, gy)) = get_transform_pos(tf) {
+            let dx = tx - gx;
+            let dy = ty - gy;
+            let dist = dx.hypot(dy);
+            let stop_ring = if speed > 100.0 { 2.8 * PX_PER_TILE } else { 0.5 * PX_PER_TILE };
+            if dist > stop_ring && dist < 48.0 * PX_PER_TILE {
+                let step = (speed * clamped_dt).min(dist - stop_ring);
+                let nx = (gx + dx / dist * step).max(60.0);
+                let ny = (gy + dy / dist * step).max(60.0);
+                set_transform_pos(tf, nx, ny);
+            }
+        }
     }
 }
 
@@ -1200,14 +1248,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.460 installed (base=0x{base:08X}, GetEnemy+0x148/mob+0x168 + 360deg origin radius + pad=+10t + anti-overkill + hysteresis + FPS governor)."
+            "Flight Tech v0.480 installed (base=0x{base:08X}, smooth target-glide + sky-cap + true 360deg through-wall attack + anti-overkill + FPS governor)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.460).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.480).");
     install_hook_once();
     0
 }
