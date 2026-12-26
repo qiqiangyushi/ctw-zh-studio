@@ -1,5 +1,6 @@
 mod game_api;
 mod pdb;
+mod smart_ai;
 
 use std::ffi::{c_int, c_void};
 use std::fs::OpenOptions;
@@ -28,6 +29,10 @@ use crate::game_api::{
     PORTAL_BLOCK_COUNT,
 };
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
+use crate::smart_ai::{
+    install_smart_ai_hook, note_frame_dt, read_stats as read_smart_ai_stats, SMART_AI_ENABLED,
+    SMART_AI_IGNORE_WALLS, SMART_AI_RADIUS_TILES,
+};
 
 static MODULE_RAW: AtomicIsize = AtomicIsize::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -176,7 +181,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.13 就绪（F7 鼠标直刷 + 落点准星 + 随机外围±10格）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.2.14 就绪（全矮人/英雄智能寻敌 + F7 鼠标直刷 + 落点准星）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
     }
@@ -294,12 +299,17 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.13 initialized.");
+        match install_smart_ai_hook() {
+            Ok(()) => log_line("Smart AI hook installed on Worker::GetEnemy (0x0084A900)."),
+            Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
+        }
+        log_line("D3D11 ImGui overlay v0.2.14 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
         self.frame_count = self.frame_count.saturating_add(1);
         note_render_tick();
+        note_frame_dt(ui.io().delta_time);
         if !ui.io().want_capture_mouse {
             if let Some((mx, my)) = read_world_mouse_pos() {
                 self.last_world_tile = Some(((mx / 60).max(2), (my / 60).max(2)));
@@ -331,7 +341,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.2.13")
+        ui.window("CTW增强 游戏内实时控制台 v0.2.14")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -422,6 +432,30 @@ impl ImguiRenderLoop for OverlayApp {
                     ui.same_line();
                 }
                 ui.new_line();
+                ui.separator();
+
+                // 0. Smart AI for ALL male/female dwarves + all 9 heroes
+                ui.text_colored([0.45, 0.90, 0.98, 1.0], "0. 全矮人/英雄智能寻敌 (男/女矮人 + 9大英雄 · Worker::GetEnemy)");
+                let mut ai_on = SMART_AI_ENABLED.load(Ordering::Relaxed);
+                if ui.checkbox("启用智能寻敌(分火+黏性+自适应降档)", &mut ai_on) {
+                    SMART_AI_ENABLED.store(ai_on, Ordering::Relaxed);
+                }
+                ui.same_line();
+                let mut iw = SMART_AI_IGNORE_WALLS.load(Ordering::Relaxed);
+                if ui.checkbox("忽略墙体视线(360°穿墙索敌)", &mut iw) {
+                    SMART_AI_IGNORE_WALLS.store(iw, Ordering::Relaxed);
+                }
+                let mut r_val = SMART_AI_RADIUS_TILES.load(Ordering::Relaxed);
+                ui.set_next_item_width(180.0);
+                if ui.slider("寻敌半径(格)", 4, 40, &mut r_val) {
+                    SMART_AI_RADIUS_TILES.store(r_val, Ordering::Relaxed);
+                }
+                ui.same_line();
+                let st = read_smart_ai_stats();
+                ui.text_disabled(format!(
+                    "FPS:{:.0} 档:{} 扫描:{}us 怪:{} 分火:{} 锁定:{}",
+                    st.fps, st.tier_label, st.scan_us, st.enemies, st.assigned_targets, st.lock_count
+                ));
                 ui.separator();
 
                 // 1. Live Experience
@@ -835,7 +869,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.13)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.14)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
