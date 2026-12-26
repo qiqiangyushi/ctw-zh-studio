@@ -1,0 +1,49 @@
+name: Build Flight Tech DLL (x86)
+
+on:
+  push:
+    tags:
+      - 'flight-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-flight-tech-x86:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: flight_tech
+
+      - name: Build 32-bit x86 flight_tech.dll
+        run: cargo build --release --target i686-pc-windows-msvc --manifest-path flight_tech/Cargo.toml
+
+      - name: Verify PE32 x86 header
+        shell: pwsh
+        run: |
+          $dll = "flight_tech/target/i686-pc-windows-msvc/release/flight_tech.dll"
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          Write-Host ("DLL size={0} bytes, PE machine=0x{1:X4}" -f $bytes.Length, $machine)
+          if ($machine -ne 0x014C) { throw "Expected 32-bit x86 (0x014C), got 0x$($machine.ToString('X4'))" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flight_tech-x86-dll
+          path: flight_tech/target/i686-pc-windows-msvc/release/flight_tech.dll
+
+      - name: Publish GitHub Release (on flight-v* tag)
+        if: startsWith(github.ref, 'refs/tags/flight-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: flight_tech/target/i686-pc-windows-msvc/release/flight_tech.dll
+          generate_release_notes: true
