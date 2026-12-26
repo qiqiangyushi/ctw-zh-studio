@@ -30,13 +30,16 @@ const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C; // AIManager*
 const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18;   // MonstersManager*
 const RVA_MONSTERS_UPDATE: usize = 0x005D_EFD0;      // void __thiscall(MonstersManager*, f32 dt)
 const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0;    // void __thiscall(AlienDroneLogic*, f32 dt)
+const RVA_DRONE_HAS_COLLECT: usize = 0x0026_8290;     // bool __thiscall(AlienDroneLogic*)
 const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050;       // void __thiscall(Game*, const vec2*, CraftResource*)
 const RVA_MFIREBALL_ON_FIRED: usize = 0x005A_0FB0;    // void __thiscall(MFireball*, usize)
 const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770;     // const [f32;2]* __thiscall(Transform*)
 const RVA_TRANSFORM_SET_POS: usize = 0x007C_9DC0;     // void __thiscall(Transform*, const [f32;2]*)
-const RVA_PROPS_GET_FLOAT: usize = 0x0066_F9C0;       // f32 __thiscall(Properties*, u32, f32, f32)
 const RVA_IENEMY_CHECK_ID: usize = 0x003E_9730;       // bool __thiscall(IEnemyBase*, u32 id)
+const RVA_BATTLE_GET_HEALT: usize = 0x0027_1DF0;      // f32 __thiscall(IEnemyBase*)
+const RVA_BATTLE_GET_HEALT_MAX: usize = 0x0027_1E00;  // f32 __thiscall(IEnemyBase*)
 const RVA_CREATURE_KILL: usize = 0x0036_9E20;         // void __thiscall(Creature*)
+const OFF_IENEMY_VTABLE_ON_ATTACK: usize = 0x58;      // void __thiscall(IEnemyBase*, attacker, f32 dmg, u32 flags)
 
 const OFF_RES_NAME_SSO: usize = 0x04;     // verified in overlay/src/game_api.rs (CraftResource*)
 const OFF_CREATURE_NAME_SSO: usize = 0x158; // verified via Battle::GetName (c+0x568-0x410 = c+0x158)
@@ -94,11 +97,13 @@ const ZAP_DAMAGE: f32 = 6.0;
 
 type MonstersUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type DroneUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
+type DroneHasCollectFn = unsafe extern "thiscall" fn(*mut c_void) -> bool;
 type GameCastMagicFn = unsafe extern "thiscall" fn(*mut c_void, *const u8, *const c_void) -> u32;
 type FireballOnFiredFn = unsafe extern "thiscall" fn(*mut c_void, usize);
 type TransformGetPosFn = unsafe extern "thiscall" fn(*const c_void) -> *const [f32; 2];
 type TransformSetPosFn = unsafe extern "thiscall" fn(*mut c_void, *const [f32; 2]);
-type GetPropFloatFn = unsafe extern "thiscall" fn(*const c_void, u32, f32, f32) -> f32;
+type GetHealtFn = unsafe extern "thiscall" fn(*const c_void) -> f32;
+type OnAttackFn = unsafe extern "thiscall" fn(*mut c_void, *const c_void, f32, u32);
 type CheckIdFn = unsafe extern "thiscall" fn(*const c_void, u32) -> bool;
 type CreatureKillFn = unsafe extern "thiscall" fn(*mut c_void);
 
@@ -107,6 +112,7 @@ static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PURGE_CHECKED: AtomicBool = AtomicBool::new(false);
 static mut ORIG_MONSTERS_UPDATE: Option<MonstersUpdateFn> = None;
 static mut ORIG_DRONE_UPDATE: Option<DroneUpdateFn> = None;
+static mut ORIG_DRONE_HAS_COLLECT: Option<DroneHasCollectFn> = None;
 static mut ORIG_GAME_CAST_MAGIC: Option<GameCastMagicFn> = None;
 static mut ORIG_FIREBALL_ON_FIRED: Option<FireballOnFiredFn> = None;
 
@@ -121,8 +127,10 @@ struct DronePatrol {
 
 struct State {
     tracked: HashMap<usize, DronePatrol>,
+    ptero_tracked: HashMap<usize, DronePatrol>,
     ignored: HashSet<usize>,
     next_idx: usize,
+    next_ptero_idx: usize,
     last_logged_bbox: Option<(i32, i32, i32, i32, i32)>,
     zap_log_count: u32,
     cast_log_count: u32,
@@ -310,7 +318,39 @@ unsafe fn is_worker_ptr(c: usize, wb: usize, wc: usize) -> bool {
     false
 }
 
-/// Zap the nearest living non-worker monster near the drone / shelter green box.
+/// Returns true if `creature` is a living non-worker hostile enemy (reads real CryptedVariable HP via Battle::GetHealt).
+unsafe fn read_creature_hp(base: usize, c: usize) -> Option<(f32, f32)> {
+    if base == 0 || c < 0x10000 {
+        return None;
+    }
+    let be = (c + OFF_CREATURE_BATTLE_ENTITY) as *const c_void;
+    let get_hp: GetHealtFn = std::mem::transmute(base + RVA_BATTLE_GET_HEALT);
+    let get_mx: GetHealtFn = std::mem::transmute(base + RVA_BATTLE_GET_HEALT_MAX);
+    let hp = get_hp(be);
+    let mx = get_mx(be);
+    if hp.is_finite() && mx.is_finite() && mx > 0.1 && mx < 100_000.0 {
+        Some((hp, mx))
+    } else {
+        None
+    }
+}
+
+/// Deals real damage to a creature via `IEnemyBase::OnAttack` (`vtable+0x58`), same call as vanilla fireball.
+unsafe fn apply_enemy_damage(c: usize, dmg: f32) {
+    let ie = (c + OFF_CREATURE_BATTLE_ENTITY) as *mut c_void;
+    let vt = *(ie as *const usize);
+    if vt < 0x10000 {
+        return;
+    }
+    let fn_addr = *((vt + OFF_IENEMY_VTABLE_ON_ATTACK) as *const usize);
+    if fn_addr < 0x10000 {
+        return;
+    }
+    let on_attack: OnAttackFn = std::mem::transmute(fn_addr);
+    on_attack(ie, std::ptr::null(), -dmg.abs(), 0x80);
+}
+
+/// Zap/attack the nearest living non-worker, non-friendly monster near the guard / shelter green box.
 unsafe fn try_zap_monster(
     drone_tf: usize,
     drone_x: f32,
@@ -342,25 +382,26 @@ unsafe fn try_zap_monster(
         (0, 0)
     };
 
-    let mut best_hp_ptr: *mut f32 = std::ptr::null_mut();
+    let mut best_c: usize = 0;
     let mut best_dist = f32::MAX;
     let mut best_pos = (0.0f32, 0.0f32);
-    let mut best_new_hp = 0.0f32;
+    let mut best_est_hp = 0.0f32;
 
     for i in 0..ccnt {
         let c = *((cb + i * 4) as *const usize);
-        if c < 0x10000 {
-            continue;
-        }
-        // Skip friendly dwarves / workers and friendly flying guards/allies
-        if is_worker_ptr(c, wb, wc) {
+        if c < 0x10000 || is_worker_ptr(c, wb, wc) {
             continue;
         }
         if creature_has_id(c, ID_CREATURE) || creature_has_id(c, ID_DWARF_ALLY) {
             continue;
         }
         if let Some(name) = read_creature_name(c) {
-            if is_flight_guard_name(&name) {
+            if is_flight_guard_name(&name)
+                || matches!(
+                    name.as_str(),
+                    "sheep" | "yak" | "duck" | "toad" | "fish_red" | "fish_china" | "ball_fish" | "elven_mage"
+                )
+            {
                 continue;
             }
         }
@@ -368,15 +409,12 @@ unsafe fn try_zap_monster(
         if c_tf < 0x10000 || c_tf == drone_tf {
             continue;
         }
-        let be = c + OFF_CREATURE_BATTLE_ENTITY;
-        let hp_p = (be + OFF_BE_HEALT) as *mut f32;
-        let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
-        let hp = *hp_p;
-        if !hp.is_finite() || !mx.is_finite() || hp <= 0.0 || mx <= 0.1 || mx > 100_000.0 {
+        let Some((hp, _mx)) = read_creature_hp(base, c) else { continue };
+        if hp <= 0.0 {
             continue;
         }
         let Some((cx, cy)) = get_transform_pos(c_tf) else { continue };
-        // Target monsters inside the shelter green box (+ outer pad) OR close to the drone
+        // Target monsters inside the shelter green box (+ outer pad) OR close to the guard
         let in_zone = cx >= box_px.0 - 2.0 * PX_PER_TILE
             && cx <= box_px.2 + 2.0 * PX_PER_TILE
             && cy >= box_px.1 - 4.0 * PX_PER_TILE
@@ -386,36 +424,72 @@ unsafe fn try_zap_monster(
         let dist = (dx * dx + dy * dy).sqrt();
         if (in_zone || dist <= ZAP_RANGE_PX) && dist < best_dist {
             best_dist = dist;
-            best_hp_ptr = hp_p;
+            best_c = c;
             best_pos = (cx, cy);
-            best_new_hp = (hp - ZAP_DAMAGE).max(0.0);
+            best_est_hp = (hp - ZAP_DAMAGE).max(0.0);
         }
     }
 
-    if !best_hp_ptr.is_null() {
-        *best_hp_ptr = best_new_hp;
-        Some((best_pos.0, best_pos.1, best_new_hp))
+    if best_c != 0 {
+        apply_enemy_damage(best_c, ZAP_DAMAGE);
+        Some((best_pos.0, best_pos.1, best_est_hp))
     } else {
         None
     }
 }
 
-unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
-    if let Some(orig) = ORIG_DRONE_UPDATE {
-        orig(this, dt);
+/// Blocks our Flight Tech alien drones from ever picking up ground resources or getting stuck at the warehouse.
+unsafe extern "thiscall" fn hook_drone_has_collect(this: *mut c_void) -> bool {
+    if !this.is_null() {
+        let key = this as usize;
+        let is_ours = {
+            if let Ok(guard) = STATE.try_lock() {
+                guard
+                    .as_ref()
+                    .map(|st| st.tracked.contains_key(&key))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        };
+        if is_ours {
+            return false;
+        }
+        let r = *((key + OFF_DRONE_ACTIVITY_RADIUS) as *const i32);
+        if r == SIG_RADIUS_TURRET || r == SIG_RADIUS_TESLA {
+            return false;
+        }
     }
+    if let Some(orig) = ORIG_DRONE_HAS_COLLECT {
+        orig(this)
+    } else {
+        false
+    }
+}
+
+unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     if this.is_null() {
+        if let Some(orig) = ORIG_DRONE_UPDATE {
+            orig(this, dt);
+        }
         return;
     }
     let key = this as usize;
     let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.25 { dt } else { 0.016 };
 
     let (is_ours, idx, dir, phase, should_zap, need_pos_log) = {
-        let Ok(mut guard) = STATE.try_lock() else { return };
+        let Ok(mut guard) = STATE.try_lock() else {
+            if let Some(orig) = ORIG_DRONE_UPDATE {
+                orig(this, dt);
+            }
+            return;
+        };
         let st = guard.get_or_insert_with(|| State {
             tracked: HashMap::new(),
+            ptero_tracked: HashMap::new(),
             ignored: HashSet::new(),
             next_idx: 0,
+            next_ptero_idx: 0,
             last_logged_bbox: None,
             zap_log_count: 0,
             cast_log_count: 0,
@@ -458,18 +532,24 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         }
     };
 
+    if is_ours {
+        // Force pure patrol mode BEFORE orig() so drone never picks up items or drains battery
+        *((key + OFF_DRONE_ENERGY) as *mut f32) = 999_999.0;
+        *((key + OFF_DRONE_WEIGHT_PATROL) as *mut i32) = 100;
+        *((key + OFF_DRONE_WEIGHT_DIG) as *mut i32) = 0;
+        *((key + OFF_DRONE_WEIGHT_RETURN) as *mut i32) = 0;
+        *((key + OFF_DRONE_WEIGHT_COLLECT) as *mut i32) = 0;
+        *((key + OFF_DRONE_WEIGHT_REPAIR) as *mut i32) = 0;
+        *((key + OFF_DRONE_WEIGHT_TREE) as *mut i32) = 0;
+    }
+
+    if let Some(orig) = ORIG_DRONE_UPDATE {
+        orig(this, dt);
+    }
+
     if !is_ours {
         return;
     }
-
-    // Infinite battery & pure patrol mode
-    *((key + OFF_DRONE_ENERGY) as *mut f32) = 999_999.0;
-    *((key + OFF_DRONE_WEIGHT_PATROL) as *mut i32) = 100;
-    *((key + OFF_DRONE_WEIGHT_DIG) as *mut i32) = 0;
-    *((key + OFF_DRONE_WEIGHT_RETURN) as *mut i32) = 0;
-    *((key + OFF_DRONE_WEIGHT_COLLECT) as *mut i32) = 0;
-    *((key + OFF_DRONE_WEIGHT_REPAIR) as *mut i32) = 0;
-    *((key + OFF_DRONE_WEIGHT_TREE) as *mut i32) = 0;
 
     let Some((x0, y0, x1, y1, n)) = read_shelter_bbox() else { return };
     let span_x = (x1 - x0).max(0.0);
@@ -668,53 +748,185 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>, dump
     killed
 }
 
-/// Runs once per launch if `mods/ctw_rail_turret_proto/purge_once.flag` exists.
-unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
-    if let Some(orig) = ORIG_MONSTERS_UPDATE {
-        orig(this, dt);
-    }
-    if PURGE_CHECKED.load(Ordering::Relaxed) {
-        return;
-    }
-    let frames = {
-        let Ok(mut guard) = STATE.try_lock() else { return };
-        let st = guard.get_or_insert_with(|| State {
-            tracked: HashMap::new(),
-            ignored: HashSet::new(),
-            next_idx: 0,
-            last_logged_bbox: None,
-            zap_log_count: 0,
-            cast_log_count: 0,
-            mm_frames: 0,
-        });
-        st.mm_frames += 1;
-        st.mm_frames
-    };
-    // Wait until world creatures are loaded
-    if frames < 25 {
-        return;
-    }
-    let base = exe_base();
-    if base == 0 {
-        return;
-    }
+/// Drives `flying_turret_drone` (pterodactyls) along the exact same shelter green-box patrol
+/// as `flying_tesla_drone`, replacing the cramped vanilla warehouse-to-totem loop.
+unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
+    let Some((x0, y0, x1, y1, _n)) = read_shelter_bbox() else { return };
+    let bx0 = (x0 - OUTER_PAD_TILES) * PX_PER_TILE;
+    let bx1 = (x1 + OUTER_PAD_TILES) * PX_PER_TILE;
+    let by0 = y0 * PX_PER_TILE;
+    let by1 = y1 * PX_PER_TILE;
+    let band_h = (by1 - by0).max(PX_PER_TILE * 4.0);
+
     let mm = *((base + RVA_MONSTERS_PTR_GLOBAL) as *const usize);
     if mm < 0x10000 {
         return;
     }
     let cb = *((mm + OFF_MM_CREATURES_BEGIN) as *const usize);
     let ce = *((mm + OFF_MM_CREATURES_END) as *const usize);
-    if cb < 0x10000 || ce <= cb {
+    if cb < 0x10000 || ce <= cb || (ce - cb) % 4 != 0 {
         return;
     }
-    PURGE_CHECKED.store(true, Ordering::SeqCst);
-    let flag = purge_flag_path();
-    if flag.exists() {
-        let killed = clear_flying_guards(base, None, true);
-        let _ = std::fs::remove_file(&flag);
-        log_line(&format!(
-            "PURGE ONCE complete: cleared {killed} flying guard(s) across the map and removed purge_once.flag."
-        ));
+    let ccnt = ((ce - cb) / 4).min(512);
+
+    let mut live_tfs: HashSet<usize> = HashSet::new();
+    let mut to_zap: Vec<(usize, f32, f32, usize)> = Vec::new();
+
+    for i in 0..ccnt {
+        let c = *((cb + i * 4) as *const usize);
+        if c < 0x10000 {
+            continue;
+        }
+        let is_ptero = read_creature_name(c)
+            .map(|n| n == "flying_turret_drone")
+            .unwrap_or(false);
+        if !is_ptero {
+            continue;
+        }
+        let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
+        if c_tf < 0x10000 {
+            continue;
+        }
+        let Some((cur_x, cur_y)) = get_transform_pos(c_tf) else { continue };
+        live_tfs.insert(c_tf);
+
+        let (idx, dir, phase, should_zap) = {
+            let Ok(mut guard) = STATE.try_lock() else { continue };
+            let st = guard.get_or_insert_with(|| State {
+                tracked: HashMap::new(),
+                ptero_tracked: HashMap::new(),
+                ignored: HashSet::new(),
+                next_idx: 0,
+                next_ptero_idx: 0,
+                last_logged_bbox: None,
+                zap_log_count: 0,
+                cast_log_count: 0,
+                mm_frames: 0,
+            });
+            let p = st.ptero_tracked.entry(c_tf).or_insert_with(|| {
+                let idx = st.next_ptero_idx;
+                st.next_ptero_idx += 1;
+                let dir = if idx % 2 == 0 { 1.0 } else { -1.0 };
+                log_line(&format!(
+                    "Ptero #{idx} attached to green-box patrol: tf=0x{c_tf:08X} pos=({cur_x:.0},{cur_y:.0})"
+                ));
+                DronePatrol {
+                    idx,
+                    dir,
+                    zap_timer: (idx as f32) * 0.12,
+                    phase: (idx as f32) * 1.1,
+                    logged_pos: true,
+                    tf: c_tf,
+                }
+            });
+            p.phase += clamped_dt;
+            p.zap_timer += clamped_dt;
+            let z = p.zap_timer >= ZAP_COOLDOWN_SEC;
+            if z {
+                p.zap_timer = 0.0;
+            }
+            (p.idx, p.dir, p.phase, z)
+        };
+
+        let mut new_dir = dir;
+        let mut next_x = cur_x + dir * (PATROL_SPEED_PX * 1.1) * clamped_dt;
+        if next_x < bx0 {
+            next_x = bx0;
+            new_dir = 1.0;
+        } else if next_x > bx1 {
+            next_x = bx1;
+            new_dir = -1.0;
+        }
+        let lane = ((idx % 5) as f32 + 0.5) / 5.0;
+        let target_y = by0 + band_h * lane + (phase * 1.6).sin() * 48.0;
+        let next_y = cur_y + (target_y - cur_y) * (clamped_dt * 2.5).min(0.25);
+        set_transform_pos(c_tf, next_x, next_y);
+
+        if new_dir != dir {
+            if let Ok(mut guard) = STATE.try_lock() {
+                if let Some(st) = guard.as_mut() {
+                    if let Some(p) = st.ptero_tracked.get_mut(&c_tf) {
+                        p.dir = new_dir;
+                    }
+                }
+            }
+        }
+        if should_zap {
+            to_zap.push((c_tf, next_x, next_y, idx));
+        }
+    }
+
+    if let Ok(mut guard) = STATE.try_lock() {
+        if let Some(st) = guard.as_mut() {
+            st.ptero_tracked.retain(|tf, _| live_tfs.contains(tf));
+        }
+    }
+
+    for (c_tf, px, py, idx) in to_zap {
+        if let Some((mx, my, rem_hp)) = try_zap_monster(c_tf, px, py, (bx0, by0, bx1, by1)) {
+            if let Ok(mut guard) = STATE.try_lock() {
+                if let Some(st) = guard.as_mut() {
+                    if st.zap_log_count < 20 {
+                        st.zap_log_count += 1;
+                        log_line(&format!(
+                            "Ptero #{idx} attacked enemy at ({mx:.0},{my:.0}) -> hp={rem_hp:.1}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs once per launch if `mods/ctw_rail_turret_proto/purge_once.flag` exists,
+/// and continuously steers `flying_turret_drone` along the exact shelter green box.
+unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
+    if let Some(orig) = ORIG_MONSTERS_UPDATE {
+        orig(this, dt);
+    }
+    let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.25 { dt } else { 0.016 };
+    let base = exe_base();
+    if base == 0 {
+        return;
+    }
+
+    if !PURGE_CHECKED.load(Ordering::Relaxed) {
+        let frames = {
+            let Ok(mut guard) = STATE.try_lock() else { return };
+            let st = guard.get_or_insert_with(|| State {
+                tracked: HashMap::new(),
+                ptero_tracked: HashMap::new(),
+                ignored: HashSet::new(),
+                next_idx: 0,
+                next_ptero_idx: 0,
+                last_logged_bbox: None,
+                zap_log_count: 0,
+                cast_log_count: 0,
+                mm_frames: 0,
+            });
+            st.mm_frames += 1;
+            st.mm_frames
+        };
+        if frames >= 25 {
+            let mm = *((base + RVA_MONSTERS_PTR_GLOBAL) as *const usize);
+            if mm >= 0x10000 {
+                let cb = *((mm + OFF_MM_CREATURES_BEGIN) as *const usize);
+                let ce = *((mm + OFF_MM_CREATURES_END) as *const usize);
+                if cb >= 0x10000 && ce > cb {
+                    PURGE_CHECKED.store(true, Ordering::SeqCst);
+                    let flag = purge_flag_path();
+                    if flag.exists() {
+                        let killed = clear_flying_guards(base, None, true);
+                        let _ = std::fs::remove_file(&flag);
+                        log_line(&format!(
+                            "PURGE ONCE complete: cleared {killed} flying guard(s) across the map and removed purge_once.flag."
+                        ));
+                    }
+                }
+            }
+        }
+    } else {
+        update_pterodactyl_patrol(base, clamped_dt);
     }
 }
 
@@ -835,6 +1047,18 @@ fn install_hook_once() {
             return;
         }
 
+        let hc_target = (base + RVA_DRONE_HAS_COLLECT) as *mut c_void;
+        let mut hc_orig: *mut c_void = std::ptr::null_mut();
+        if MH_CreateHook(hc_target, hook_drone_has_collect as *mut c_void, &mut hc_orig) == MH_STATUS::MH_OK {
+            ORIG_DRONE_HAS_COLLECT = Some(std::mem::transmute::<*mut c_void, DroneHasCollectFn>(hc_orig));
+            let h2 = MH_EnableHook(hc_target);
+            if h2 != MH_STATUS::MH_OK {
+                log_line(&format!("MH_EnableHook(HasResourceForCollect) failed: {h2:?}"));
+            }
+        } else {
+            log_line("MH_CreateHook(HasResourceForCollect) failed.");
+        }
+
         let cm_target = (base + RVA_GAME_CAST_MAGIC) as *mut c_void;
         let mut cm_orig: *mut c_void = std::ptr::null_mut();
         if MH_CreateHook(cm_target, hook_game_cast_magic as *mut c_void, &mut cm_orig) == MH_STATUS::MH_OK {
@@ -855,7 +1079,7 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.350 installed (base=0x{base:08X}, CastMagic+name kill, purge_flag={}, pad=+{OUTER_PAD_TILES:.0} tiles).",
+            "Flight Tech v0.360 installed (base=0x{base:08X}, no-collect + ptero patrol + real Battle::GetHealt/OnAttack, purge_flag={}, pad=+{OUTER_PAD_TILES:.0} tiles).",
             purge_flag_path().exists()
         ));
     }
@@ -863,7 +1087,7 @@ fn install_hook_once() {
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.350).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.360).");
     install_hook_once();
     0
 }
