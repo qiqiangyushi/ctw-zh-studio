@@ -29,7 +29,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;      // WorldInstance::m_world (World*)
 const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C; // AIManager*
 const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18;   // MonstersManager*
-const RVA_MONSTERS_UPDATE: usize = 0x005D_EFD0;      // void __thiscall(MonstersManager*, f32 dt)
+const RVA_WORLD_GET_RES_PTR: usize = 0x0089_9930;     // CraftResource* __thiscall(World*, i32 res_id)
+const RVA_MONSTERS_UPDATE: usize = 0x005D_EFD0;       // void __thiscall(MonstersManager*, f32 dt)
 const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0;    // void __thiscall(AlienDroneLogic*, f32 dt)
 const RVA_DRONE_HAS_COLLECT: usize = 0x0026_8290;     // bool __thiscall(AlienDroneLogic*)
 const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050;       // void __thiscall(Game*, const vec2*, CraftResource*)
@@ -43,6 +44,7 @@ const RVA_CREATURE_KILL: usize = 0x0036_9E20;         // void __thiscall(Creatur
 const OFF_IENEMY_VTABLE_ON_ATTACK: usize = 0x58;      // void __thiscall(IEnemyBase*, attacker, f32 dmg, u32 flags)
 
 const OFF_RES_NAME_SSO: usize = 0x04;     // verified in overlay/src/game_api.rs (CraftResource*)
+const OFF_CAST_PROPS_RES_ID: usize = 0x50; // verified at Game::OnMouseClick 0x451f18: push [edx+0x50]
 const OFF_CREATURE_NAME_SSO: usize = 0x158; // verified via Battle::GetName (c+0x568-0x410 = c+0x158)
 
 const PROP_HEALT: u32 = 0x16;
@@ -106,6 +108,7 @@ const ZAP_COOLDOWN_SEC: f32 = 0.6;
 const ZAP_RANGE_PX: f32 = 12.0 * PX_PER_TILE;
 const ZAP_DAMAGE: f32 = 6.0;
 
+type WorldGetResPtrFn = unsafe extern "thiscall" fn(*const c_void, i32) -> *const c_void;
 type MonstersUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type DroneUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
 type DroneHasCollectFn = unsafe extern "thiscall" fn(*mut c_void) -> bool;
@@ -133,6 +136,8 @@ static mut ORIG_FIREBALL_ON_FIRED: Option<FireballOnFiredFn> = None;
 struct DronePatrol {
     idx: usize,
     dir: f32,
+    patrol_x: f32,
+    patrol_init: bool,
     zap_timer: f32,
     phase: f32,
     logged_pos: bool,
@@ -330,24 +335,34 @@ unsafe fn set_creature_pos(c: usize, c_tf: usize, x: f32, y: f32) {
     }
 }
 
-/// Resolves a `Properties*` passed to `Game::CastMagic` back to its owning `CraftResource` name
-/// via `World::m_craft_resources` (`+0x1C..+0x20`, stride `0x298`).
-unsafe fn find_resource_name_by_props(base: usize, props_ptr: usize) -> Option<String> {
+/// Resolves `res_ptr` passed to `Game::CastMagic` to its `CraftResource` name via `res_id` at `+0x50`
+/// and `World::GetResourcePtr` (`0x0089_9930`), with fallback to `World::m_craft_resources` range lookup.
+unsafe fn find_resource_name_by_props(base: usize, props_ptr: usize) -> (i32, Option<String>) {
     if base == 0 || props_ptr < 0x10000 {
-        return None;
+        return (-1, None);
     }
     let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
     if world < 0x10000 {
-        return None;
+        return (-1, None);
+    }
+    let res_id = *((props_ptr + OFF_CAST_PROPS_RES_ID) as *const i32);
+    if (0..10_000).contains(&res_id) {
+        let get_ptr: WorldGetResPtrFn = std::mem::transmute(base + RVA_WORLD_GET_RES_PTR);
+        let rp = get_ptr(world as *const c_void, res_id);
+        if !rp.is_null() {
+            if let Some(nm) = read_msvc_string(rp as usize + OFF_RES_NAME_SSO) {
+                return (res_id, Some(nm));
+            }
+        }
     }
     let begin = *((world + OFF_WORLD_RES_BEGIN) as *const usize);
     let end = *((world + OFF_WORLD_RES_END) as *const usize);
-    if begin < 0x10000 || end <= begin || props_ptr < begin || props_ptr >= end {
-        return None;
+    if begin >= 0x10000 && end > begin && props_ptr >= begin && props_ptr < end {
+        let idx = (props_ptr - begin) / CRAFT_RESOURCE_STRIDE;
+        let res = begin + idx * CRAFT_RESOURCE_STRIDE;
+        return (idx as i32, read_msvc_string(res + OFF_RES_NAME_SSO));
     }
-    let idx = (props_ptr - begin) / CRAFT_RESOURCE_STRIDE;
-    let res = begin + idx * CRAFT_RESOURCE_STRIDE;
-    read_msvc_string(res + OFF_RES_NAME_SSO)
+    (res_id, None)
 }
 
 unsafe fn read_creature_name(c: usize) -> Option<String> {
@@ -527,7 +542,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     let key = this as usize;
     let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.25 { dt } else { 0.016 };
 
-    let (is_ours, idx, dir, phase, should_zap, need_pos_log) = {
+    let (is_ours, idx, dir, patrol_x, patrol_init, phase, should_zap, need_pos_log) = {
         let Ok(mut guard) = STATE.try_lock() else {
             if let Some(orig) = ORIG_DRONE_UPDATE {
                 orig(this, dt);
@@ -554,9 +569,9 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             }
             let lp = !p.logged_pos;
             p.logged_pos = true;
-            (true, p.idx, p.dir, p.phase, z, lp)
+            (true, p.idx, p.dir, p.patrol_x, p.patrol_init, p.phase, z, lp)
         } else if st.ignored.contains(&key) {
-            (false, 0, 1.0, 0.0, false, false)
+            (false, 0, 1.0, 0.0, false, 0.0, false, false)
         } else {
             let r = *((key + OFF_DRONE_ACTIVITY_RADIUS) as *const i32);
             if r == SIG_RADIUS_TURRET || r == SIG_RADIUS_TESLA {
@@ -568,16 +583,18 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     DronePatrol {
                         idx,
                         dir,
+                        patrol_x: 0.0,
+                        patrol_init: false,
                         zap_timer: (idx as f32) * 0.12,
                         phase: (idx as f32) * 1.1,
                         logged_pos: true,
                         tf: 0,
                     },
                 );
-                (true, idx, dir, (idx as f32) * 1.1, false, true)
+                (true, idx, dir, 0.0, false, (idx as f32) * 1.1, false, true)
             } else {
                 st.ignored.insert(key);
-                (false, 0, 1.0, 0.0, false, false)
+                (false, 0, 1.0, 0.0, false, 0.0, false, false)
             }
         }
     };
@@ -629,9 +646,10 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         let cur_x_before = cur_x;
         let cur_y_before = cur_y;
 
-        // Sweep smoothly left <-> right across the exact green shelter box + 8 tiles
+        // Advance persistent patrol_x independently of wall/AI collisions so drones never stall at edges
+        let base_x = if patrol_init { patrol_x } else { cur_x };
         let mut new_dir = dir;
-        let mut next_x = cur_x + dir * PATROL_SPEED_PX * clamped_dt;
+        let mut next_x = base_x + dir * PATROL_SPEED_PX * clamped_dt;
         if next_x < bx0 {
             next_x = bx0;
             new_dir = 1.0;
@@ -645,7 +663,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         let span_h = (hi_y - lo_y).max(PX_PER_TILE * 2.0);
         let lane = ((idx % 5) as f32 + 0.5) / 5.0;
         let target_y = (lo_y + span_h * lane + (phase * 1.4).sin() * 24.0).clamp(lo_y, hi_y);
-        let next_y = target_y; // hard-lock Y so vanilla AlienDroneLogic never climbs into the sky
+        let next_y = target_y;
 
         set_transform_pos(tf, next_x, next_y);
 
@@ -661,6 +679,8 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             if let Some(st) = guard.as_mut() {
                 if let Some(p) = st.tracked.get_mut(&key) {
                     p.dir = new_dir;
+                    p.patrol_x = next_x;
+                    p.patrol_init = true;
                     p.tf = tf;
                 }
             }
@@ -864,7 +884,7 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
         }
         live_tfs.insert(c_tf);
 
-        let (idx, dir, phase, should_zap) = {
+        let (idx, dir, patrol_x, phase, should_zap) = {
             let Ok(mut guard) = STATE.try_lock() else { continue };
             let st = guard.get_or_insert_with(|| State {
                 tracked: HashMap::new(),
@@ -887,6 +907,8 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
                 DronePatrol {
                     idx,
                     dir,
+                    patrol_x: cur_x.clamp(bx0, bx1),
+                    patrol_init: true,
                     zap_timer: (idx as f32) * 0.12,
                     phase: (idx as f32) * 1.1,
                     logged_pos: true,
@@ -899,11 +921,12 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
             if z {
                 p.zap_timer = 0.0;
             }
-            (p.idx, p.dir, p.phase, z)
+            (p.idx, p.dir, p.patrol_x, p.phase, z)
         };
 
+        // Advance persistent patrol_x independently so walls/doors/FlyMonsterBehaviour never trap pterodactyls
         let mut new_dir = dir;
-        let mut next_x = cur_x + dir * (PATROL_SPEED_PX * 1.1) * clamped_dt;
+        let mut next_x = patrol_x + dir * (PATROL_SPEED_PX * 1.1) * clamped_dt;
         if next_x < bx0 {
             next_x = bx0;
             new_dir = 1.0;
@@ -919,12 +942,12 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
         let next_y = target_y;
         set_creature_pos(c, c_tf, next_x, next_y);
 
-        if new_dir != dir {
-            if let Ok(mut guard) = STATE.try_lock() {
-                if let Some(st) = guard.as_mut() {
-                    if let Some(p) = st.ptero_tracked.get_mut(&c_tf) {
-                        p.dir = new_dir;
-                    }
+        if let Ok(mut guard) = STATE.try_lock() {
+            if let Some(st) = guard.as_mut() {
+                if let Some(p) = st.ptero_tracked.get_mut(&c_tf) {
+                    p.dir = new_dir;
+                    p.patrol_x = next_x;
+                    p.patrol_init = true;
                 }
             }
         }
@@ -1045,10 +1068,10 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
     res_ptr: *const c_void,
 ) -> u32 {
     let base = exe_base();
-    let res_name_opt = if !res_ptr.is_null() {
+    let (res_id, res_name_opt) = if !res_ptr.is_null() {
         find_resource_name_by_props(base, res_ptr as usize)
     } else {
-        None
+        (-1, None)
     };
 
     let mut is_dismiss = false;
@@ -1085,7 +1108,7 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
     };
     if should_log {
         log_line(&format!(
-            "CastMagic: props=0x{:08X} res={res_name_opt:?} target_px={target_px:?}",
+            "CastMagic: res_id={res_id} res={res_name_opt:?} target_px={target_px:?} props=0x{:08X}",
             res_ptr as usize
         ));
     }
@@ -1187,14 +1210,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.380 installed (base=0x{base:08X}, creature_tf=+0x74 + World::m_craft_resources CastMagic lookup + F9)."
+            "Flight Tech v0.390 installed (base=0x{base:08X}, persistent patrol_x + res_id(+0x50) CastMagic + F9)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.380).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.390).");
     install_hook_once();
     0
 }
