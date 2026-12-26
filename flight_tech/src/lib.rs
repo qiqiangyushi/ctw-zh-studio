@@ -103,10 +103,10 @@ const SIG_RADIUS_TURRET: i32 = 30;
 const SIG_RADIUS_TESLA: i32 = 32;
 const OUTER_PAD_TILES: f32 = 8.0;
 const PX_PER_TILE: f32 = 60.0;
-const PATROL_SPEED_PX: f32 = 150.0; // 2.5 tiles/s
+const PATROL_SPEED_PX: f32 = 100.0; // smooth 1.67 tiles/s
 const ZAP_COOLDOWN_SEC: f32 = 0.6;
-const ZAP_RANGE_PX: f32 = 12.0 * PX_PER_TILE;
-const ZAP_DAMAGE: f32 = 6.0;
+const ZAP_RANGE_PX: f32 = 18.0 * PX_PER_TILE; // reaches down across roof & inside shelter
+const ZAP_DAMAGE: f32 = 10.0;
 
 type WorldGetResPtrFn = unsafe extern "thiscall" fn(*const c_void, i32) -> *const c_void;
 type MonstersUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
@@ -127,6 +127,7 @@ static PURGE_CHECKED: AtomicBool = AtomicBool::new(false);
 static PTERO_DIAG_DONE: AtomicBool = AtomicBool::new(false);
 static F9_HELD: AtomicBool = AtomicBool::new(false);
 static DRONE_Y_DIAG_DONE: AtomicBool = AtomicBool::new(false);
+static ZAP_DIAG_DONE: AtomicBool = AtomicBool::new(false);
 static mut ORIG_MONSTERS_UPDATE: Option<MonstersUpdateFn> = None;
 static mut ORIG_DRONE_UPDATE: Option<DroneUpdateFn> = None;
 static mut ORIG_DRONE_HAS_COLLECT: Option<DroneHasCollectFn> = None;
@@ -451,6 +452,9 @@ unsafe fn try_zap_monster(
     let mut best_dist = f32::MAX;
     let mut best_pos = (0.0f32, 0.0f32);
     let mut best_est_hp = 0.0f32;
+    let do_zap_diag = !ZAP_DIAG_DONE.swap(true, Ordering::SeqCst);
+    let mut diag_sample = String::new();
+    let mut diag_candidates = 0usize;
 
     for i in 0..ccnt {
         let c = *((cb + i * 4) as *const usize);
@@ -460,8 +464,9 @@ unsafe fn try_zap_monster(
         if creature_has_id(c, ID_CREATURE) || creature_has_id(c, ID_DWARF_ALLY) {
             continue;
         }
-        if let Some(name) = read_creature_name(c) {
-            if is_flight_guard_name(&name)
+        let cname = read_creature_name(c);
+        if let Some(ref name) = cname {
+            if is_flight_guard_name(name)
                 || matches!(
                     name.as_str(),
                     "sheep" | "yak" | "duck" | "toad" | "fish_red" | "fish_china" | "ball_fish" | "elven_mage"
@@ -474,15 +479,24 @@ unsafe fn try_zap_monster(
         if c_tf < 0x10000 || c_tf == drone_tf {
             continue;
         }
-        let Some((hp, _mx)) = read_creature_hp(base, c) else { continue };
+        let hp_opt = read_creature_hp(base, c);
+        if do_zap_diag && diag_sample.is_empty() {
+            let pos = get_transform_pos(c_tf).unwrap_or((-1.0, -1.0));
+            diag_sample = format!(
+                "name={:?} hp={hp_opt:?} pos=({:.0},{:.0})",
+                cname, pos.0, pos.1
+            );
+        }
+        let Some((hp, _mx)) = hp_opt else { continue };
         if hp <= 0.0 {
             continue;
         }
+        diag_candidates += 1;
         let Some((cx, cy)) = get_transform_pos(c_tf) else { continue };
         // Target monsters inside the shelter green box (+ outer pad) OR close to the guard
-        let in_zone = cx >= box_px.0 - 2.0 * PX_PER_TILE
-            && cx <= box_px.2 + 2.0 * PX_PER_TILE
-            && cy >= box_px.1 - 4.0 * PX_PER_TILE
+        let in_zone = cx >= box_px.0 - OUTER_PAD_TILES * PX_PER_TILE
+            && cx <= box_px.2 + OUTER_PAD_TILES * PX_PER_TILE
+            && cy >= box_px.1 - 6.0 * PX_PER_TILE
             && cy <= box_px.3 + 4.0 * PX_PER_TILE;
         let dx = cx - drone_x;
         let dy = cy - drone_y;
@@ -493,6 +507,12 @@ unsafe fn try_zap_monster(
             best_pos = (cx, cy);
             best_est_hp = (hp - ZAP_DAMAGE).max(0.0);
         }
+    }
+
+    if do_zap_diag {
+        log_line(&format!(
+            "ZAP_DIAG: ccnt={ccnt} candidates={diag_candidates} best_c=0x{best_c:08X} sample=({diag_sample}) guard=({drone_x:.0},{drone_y:.0})"
+        ));
     }
 
     if best_c != 0 {
@@ -629,25 +649,28 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     *((key + OFF_DRONE_PATROL_MIN) as *mut i32) = p_min;
     *((key + OFF_DRONE_PATROL_MAX) as *mut i32) = p_max;
 
-    let bx0 = (x0 - OUTER_PAD_TILES) * PX_PER_TILE;
-    let bx1 = (x1 + OUTER_PAD_TILES) * PX_PER_TILE;
-    let by0 = y0 * PX_PER_TILE;
-    let by1 = y1 * PX_PER_TILE;
+    // Stay strictly INSIDE house left/right walls (never vanish into solid dirt/fog-of-war)
+    // and patrol cleanly 1..4 tiles ABOVE the shelter roof in open air!
+    let bx0 = (x0 + 1.0) * PX_PER_TILE;
+    let bx1 = (x1 - 1.0) * PX_PER_TILE;
+    let roof_y = y0.min(y1) * PX_PER_TILE;
+    let by0 = roof_y - 4.0 * PX_PER_TILE;
+    let by1 = roof_y - 1.0 * PX_PER_TILE;
 
     if let Some(tf) = read_drone_transform(key) {
         let Some((cur_x, cur_y)) = get_transform_pos(tf) else { return };
 
         if need_pos_log {
             log_line(&format!(
-                "Drone #{idx} attached: tf=0x{tf:08X} pos=({cur_x:.0},{cur_y:.0}) shelter_px=[{bx0:.0}..{bx1:.0}, {by0:.0}..{by1:.0}]"
+                "Drone #{idx} attached: tf=0x{tf:08X} pos=({cur_x:.0},{cur_y:.0}) roof_patrol=[{bx0:.0}..{bx1:.0}, {by0:.0}..{by1:.0}]"
             ));
         }
 
         let cur_x_before = cur_x;
         let cur_y_before = cur_y;
 
-        // Advance persistent patrol_x independently of wall/AI collisions so drones never stall at edges
-        let base_x = if patrol_init { patrol_x } else { cur_x };
+        // Advance persistent patrol_x smoothly between left and right walls of the house
+        let base_x = if patrol_init { patrol_x.clamp(bx0, bx1) } else { cur_x.clamp(bx0, bx1) };
         let mut new_dir = dir;
         let mut next_x = base_x + dir * PATROL_SPEED_PX * clamped_dt;
         if next_x < bx0 {
@@ -657,13 +680,10 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             next_x = bx1;
             new_dir = -1.0;
         }
-        // Keep drones STRICTLY inside the shelter vertical band (never fly off into the clouds)
-        let lo_y = by0.min(by1) + PX_PER_TILE;
-        let hi_y = by0.max(by1) - PX_PER_TILE;
-        let span_h = (hi_y - lo_y).max(PX_PER_TILE * 2.0);
-        let lane = ((idx % 5) as f32 + 0.5) / 5.0;
-        let target_y = (lo_y + span_h * lane + (phase * 1.4).sin() * 24.0).clamp(lo_y, hi_y);
-        let next_y = target_y;
+        // Stagger height cleanly 1..4 tiles above the house roof (open sky, fully visible)
+        let span_h = (by1 - by0).max(PX_PER_TILE * 2.0);
+        let lane = ((idx % 4) as f32 + 0.5) / 4.0;
+        let next_y = (by0 + span_h * lane + (phase * 1.4).sin() * 18.0).clamp(by0, by1);
 
         set_transform_pos(tf, next_x, next_y);
 
@@ -835,11 +855,13 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>, dump
 /// as `flying_tesla_drone`, replacing the cramped vanilla warehouse-to-totem loop.
 unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
     let Some((x0, y0, x1, y1, _n)) = read_shelter_bbox() else { return };
-    let bx0 = (x0 - OUTER_PAD_TILES) * PX_PER_TILE;
-    let bx1 = (x1 + OUTER_PAD_TILES) * PX_PER_TILE;
-    let by0 = y0 * PX_PER_TILE;
-    let by1 = y1 * PX_PER_TILE;
-    let band_h = (by1 - by0).max(PX_PER_TILE * 4.0);
+    // Stay strictly INSIDE house left/right walls and patrol 1..4 tiles ABOVE the roof in open air!
+    let bx0 = (x0 + 1.0) * PX_PER_TILE;
+    let bx1 = (x1 - 1.0) * PX_PER_TILE;
+    let roof_y = y0.min(y1) * PX_PER_TILE;
+    let by0 = roof_y - 4.0 * PX_PER_TILE;
+    let by1 = roof_y - 1.0 * PX_PER_TILE;
+    let band_h = (by1 - by0).max(PX_PER_TILE * 2.0);
 
     let mm = *((base + RVA_MONSTERS_PTR_GLOBAL) as *const usize);
     if mm < 0x10000 {
@@ -934,12 +956,8 @@ unsafe fn update_pterodactyl_patrol(base: usize, clamped_dt: f32) {
             next_x = bx1;
             new_dir = -1.0;
         }
-        let lo_y = by0.min(by1) + PX_PER_TILE;
-        let hi_y = by0.max(by1) - PX_PER_TILE;
-        let span_h = (hi_y - lo_y).max(PX_PER_TILE * 2.0);
-        let lane = ((idx % 5) as f32 + 0.5) / 5.0;
-        let target_y = (lo_y + span_h * lane + (phase * 1.4).sin() * 24.0).clamp(lo_y, hi_y);
-        let next_y = target_y;
+        let lane = ((idx % 4) as f32 + 0.5) / 4.0;
+        let next_y = (by0 + band_h * lane + (phase * 1.4).sin() * 18.0).clamp(by0, by1);
         set_creature_pos(c, c_tf, next_x, next_y);
 
         if let Ok(mut guard) = STATE.try_lock() {
@@ -1210,14 +1228,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.390 installed (base=0x{base:08X}, persistent patrol_x + res_id(+0x50) CastMagic + F9)."
+            "Flight Tech v0.400 installed (base=0x{base:08X}, open-sky roof patrol [min_x+1..max_x-1, roof-4..roof-1] + ZAP_DIAG + F9)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.390).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.400).");
     install_hook_once();
     0
 }
