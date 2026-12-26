@@ -401,7 +401,9 @@ unsafe fn apply_enemy_damage(c: usize, dmg: f32) {
         return;
     }
     let on_attack: OnAttackFn = std::mem::transmute(fn_addr);
-    on_attack(ie, std::ptr::null(), -dmg.abs(), 0x80);
+    // Byte-verified in Creature::OnAttack (0x0036BBB0 +0x0DF) & BattleEntity::OnAttack (0x002C4F30):
+    // HP = HP - dmg, so POSITIVE dmg deals damage (negative dmg HEALS the monster!).
+    on_attack(ie, std::ptr::null(), dmg.abs(), 0x00);
 }
 
 unsafe fn is_worker_ptr(c: usize, wb: usize, wc: usize) -> bool {
@@ -1248,14 +1250,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.480 installed (base=0x{base:08X}, smooth target-glide + sky-cap + true 360deg through-wall attack + anti-overkill + FPS governor)."
+            "Flight Tech v0.490 installed (base=0x{base:08X}, fixed +dmg sign + target-glide + sky-cap + 360deg through-wall attack + FPS governor)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.480).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.490).");
     install_hook_once();
     0
 }
