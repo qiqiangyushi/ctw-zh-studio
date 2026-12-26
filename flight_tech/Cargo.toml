@@ -1,6 +1,6 @@
 [package]
 name = "flight_tech"
-version = "0.43.0"
+version = "0.44.0"
 edition = "2021"
 license-file = "../LICENSE"
 description = "Standalone shelter-aware patrol helper DLL for the Flight Tech Craft The World mod (MITNC-1.0)"
@@ -14,6 +14,7 @@ hudhook = { version = "0.9", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
     "Win32_System_SystemServices",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
