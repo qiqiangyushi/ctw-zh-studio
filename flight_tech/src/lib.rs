@@ -297,7 +297,7 @@ unsafe fn read_creature_name(c: usize) -> Option<String> {
         .or_else(|| read_msvc_string(c + OFF_CREATURE_NAME_SSO + 4))
 }
 
-unsafe fn is_flight_guard_name(name: &str) -> bool {
+fn is_flight_guard_name(name: &str) -> bool {
     name == "flying_turret_drone" || name == "flying_tesla_drone"
 }
 
