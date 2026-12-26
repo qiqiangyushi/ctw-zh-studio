@@ -2713,6 +2713,15 @@ impl CtwApp {
                             it.set_prop_kv("build", "x99");
                             it.set_prop_kv("get_healt", "20%");
                         }
+                        if ui.add(self.pill_btn("激光增强 (穿透9 / 18x)", false)).clicked() {
+                            let it = &mut self.imod_items[idx];
+                            it.set_prop_kv("attack", "x18");
+                            it.set_prop_kv("missile_targets", "9");
+                            it.set_prop_kv("missile_downgrade", "0");
+                            it.set_prop_flag("missile_through", true);
+                            it.set_prop_flag("infinity_count", true);
+                            it.set_prop_flag("missile_unstuck", true);
+                        }
                         if ui.add(self.pill_btn("恢复此项原版", false)).clicked() {
                             if let Some(ref gdir) = self.game_dir.clone() {
                                 let cur = self.imod_items[idx].clone();
@@ -2742,6 +2751,15 @@ impl CtwApp {
                     let mut v_gm = self.imod_items[idx].prop_get("generate_mana").unwrap_or_default();
                     let mut v_mn = self.imod_items[idx].prop_get("mana").unwrap_or_default();
                     let mut v_arm = self.imod_items[idx].prop_get("armor").unwrap_or_default();
+                    let mut v_mtgt = self.imod_items[idx].prop_get("missile_targets").unwrap_or_default();
+                    let mut v_mdown = self.imod_items[idx].prop_get("missile_downgrade").unwrap_or_default();
+                    let mut v_dist = self.imod_items[idx].prop_get("distance").unwrap_or_default();
+                    let mut v_acc = self.imod_items[idx].prop_get("accuracy").unwrap_or_default();
+                    let mut v_mspd = self.imod_items[idx].prop_get("missile_speed").unwrap_or_default();
+                    let mut v_mgrav = self.imod_items[idx].prop_get("missile_gravity").unwrap_or_default();
+                    let mut fl_inf = self.imod_items[idx].prop_has_flag("infinity_count");
+                    let mut fl_thr = self.imod_items[idx].prop_has_flag("missile_through");
+                    let mut fl_uns = self.imod_items[idx].prop_has_flag("missile_unstuck");
                     let mut in_shop = !self.imod_items[idx].is_no_shop();
 
                     egui::Grid::new("imod_props_grid")
@@ -2804,6 +2822,48 @@ impl CtwApp {
                             ui.label(egui::RichText::new("法力药水，例: 5 / 30 / 99").size(11.0).color(self.pal.muted));
                             ui.end_row();
 
+                            ui.label("missile_targets (穿透目标数)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_mtgt)).changed() {
+                                self.imod_items[idx].set_prop_kv("missile_targets", &v_mtgt);
+                            }
+                            ui.label(egui::RichText::new("弹药穿透上限，例: 3 / 9").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("missile_downgrade (穿透衰减)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_mdown)).changed() {
+                                self.imod_items[idx].set_prop_kv("missile_downgrade", &v_mdown);
+                            }
+                            ui.label(egui::RichText::new("原版 0.25，填 0 无衰减").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("distance (射程/格)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_dist)).changed() {
+                                self.imod_items[idx].set_prop_kv("distance", &v_dist);
+                            }
+                            ui.label(egui::RichText::new("远程武器射程，例: 8 / 15").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("accuracy (命中率)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_acc)).changed() {
+                                self.imod_items[idx].set_prop_kv("accuracy", &v_acc);
+                            }
+                            ui.label(egui::RichText::new("0~1，例: 0.9 / 1(必中)").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("missile_speed (弹道速度)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_mspd)).changed() {
+                                self.imod_items[idx].set_prop_kv("missile_speed", &v_mspd);
+                            }
+                            ui.label(egui::RichText::new("激光弹默认 700").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
+                            ui.label("missile_gravity (弹道重力)");
+                            if ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut v_mgrav)).changed() {
+                                self.imod_items[idx].set_prop_kv("missile_gravity", &v_mgrav);
+                            }
+                            ui.label(egui::RichText::new("原版 5，填 0 纯直线").size(11.0).color(self.pal.muted));
+                            ui.end_row();
+
                             ui.label("商店数量 (shop_count)");
                             ui.add_sized([120.0, 22.0], egui::TextEdit::singleline(&mut self.imod_items[idx].shop_count));
                             ui.label(egui::RichText::new("单次购买获得数量").size(11.0).color(self.pal.muted));
@@ -2819,12 +2879,27 @@ impl CtwApp {
                     if ui.checkbox(&mut in_shop, "允许在商店出售（自动移除 no_shop 限制）").changed() {
                         self.imod_items[idx].set_no_shop(!in_shop);
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut fl_inf, "无限弹药 (infinity_count)").changed() {
+                            self.imod_items[idx].set_prop_flag("infinity_count", fl_inf);
+                        }
+                        if ui.checkbox(&mut fl_thr, "穿透目标 (missile_through)").changed() {
+                            self.imod_items[idx].set_prop_flag("missile_through", fl_thr);
+                        }
+                        if ui.checkbox(&mut fl_uns, "不卡地形 (missile_unstuck)").changed() {
+                            self.imod_items[idx].set_prop_flag("missile_unstuck", fl_uns);
+                        }
+                    });
 
                     ui.add_space(8.0);
                     // Split remaining properties into clean per-row numeric/value editors (no more vertical text overflow!)
                     const KNOWN_KEYS: &[&str] = &[
                         "attack", "speed", "build", "get_healt", "regen_healt", "armor",
-                        "generate_mana", "mana", "no_shop",
+                        "generate_mana", "mana", "no_shop", "missile_targets", "missile_downgrade",
+                        "distance", "accuracy", "missile_speed", "missile_gravity",
+                    ];
+                    const KNOWN_FLAGS: &[&str] = &[
+                        "no_shop", "infinity_count", "missile_through", "missile_unstuck",
                     ];
                     let prop_pairs = translate_properties_cn(&self.imod_items[idx].properties);
                     let mut extra_kvs: Vec<(String, String, String)> = Vec::new();
@@ -2837,7 +2912,7 @@ impl CtwApp {
                             }
                         } else {
                             let fl = tok.trim().to_lowercase();
-                            if fl != "no_shop" && !fl.is_empty() {
+                            if !KNOWN_FLAGS.contains(&fl.as_str()) && !fl.is_empty() {
                                 extra_flags.push((tok.trim().to_string(), dsc));
                             }
                         }

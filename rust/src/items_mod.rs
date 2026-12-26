@@ -177,6 +177,34 @@ impl ItemModEntry {
         self.properties = parts.join(",");
     }
 
+    pub fn set_prop_flag(&mut self, flag: &str, enabled: bool) {
+        let f_low = flag.to_lowercase();
+        let mut parts: Vec<String> = self
+            .properties
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|t| {
+                if t.is_empty() {
+                    return false;
+                }
+                if t.to_lowercase() == f_low {
+                    return false;
+                }
+                if let Some((k, _)) = t.split_once('=') {
+                    if k.trim().to_lowercase() == f_low {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|s| s.to_string())
+            .collect();
+        if enabled {
+            parts.push(flag.to_string());
+        }
+        self.properties = parts.join(",");
+    }
+
     pub fn set_no_shop(&mut self, no_shop: bool) {
         let mut parts: Vec<String> = self
             .properties
