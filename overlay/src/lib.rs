@@ -18,10 +18,13 @@ use hudhook::{Hudhook, ImguiRenderLoop, MessageFilter, RenderContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
 
 use crate::game_api::{
-    add_exp, install_game_hooks, note_render_tick, read_daytime, read_warehouse_summary,
-    read_workers_hp_summary, set_all_items_count, set_all_workers_hp, set_day_or_night, set_mana,
-    DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE, GOD_BLOCK_COUNT,
-    GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL, PORTAL_BLOCK_COUNT,
+    add_exp, install_game_hooks, note_render_tick, read_daytime, read_monsters_count,
+    read_warehouse_summary, read_workers_hp_summary, read_world_mouse_pos, search_warehouse_items,
+    set_all_items_count, set_all_monsters_hp_one, set_all_workers_damage, set_all_workers_hp,
+    set_all_workers_satiety, set_day_or_night, set_mana, set_single_item_count,
+    ResourceItemRow, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
+    GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
+    PORTAL_BLOCK_COUNT,
 };
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 
@@ -34,6 +37,42 @@ fn log_path() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("ctw_zh_overlay.log")))
         .unwrap_or_else(|| PathBuf::from("ctw_zh_overlay.log"))
+}
+
+fn cfg_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("ctw_zh_overlay.cfg")))
+        .unwrap_or_else(|| PathBuf::from("ctw_zh_overlay.cfg"))
+}
+
+fn load_saved_toggles() -> (bool, bool, bool, bool, bool) {
+    let mut vals = (false, false, false, false, false);
+    if let Ok(txt) = std::fs::read_to_string(cfg_path()) {
+        for ln in txt.lines() {
+            if let Some((k, v)) = ln.split_once('=') {
+                let on = v.trim() == "1";
+                match k.trim() {
+                    "freeze_daytime" => vals.0 = on,
+                    "lock_portals" => vals.1 = on,
+                    "god_mode_dwarves" => vals.2 = on,
+                    "one_hit_kill" => vals.3 = on,
+                    "free_dig_machine" => vals.4 = on,
+                    _ => {}
+                }
+            }
+        }
+    }
+    vals
+}
+
+fn save_toggles(fd: bool, lp: bool, gm: bool, ohk: bool, fdm: bool) {
+    let b = |v: bool| if v { '1' } else { '0' };
+    let body = format!(
+        "freeze_daytime={}\nlock_portals={}\ngod_mode_dwarves={}\none_hit_kill={}\nfree_dig_machine={}\n",
+        b(fd), b(lp), b(gm), b(ohk), b(fdm)
+    );
+    let _ = std::fs::write(cfg_path(), body);
 }
 
 fn log_line(msg: &str) {
@@ -57,11 +96,19 @@ struct OverlayApp {
     exp_input: String,
     mana_input: String,
     item_qty_input: String,
+    item_search: String,
+    item_search_last: String,
+    item_results: Vec<ResourceItemRow>,
+    item_results_frame: u64,
+    single_qty_input: String,
     hp_input: String,
+    satiety_input: String,
+    damage_input: String,
     warehouse_cache: Option<(usize, usize)>,
     warehouse_cache_frame: u64,
-    workers_hp_cache: Option<(usize, f32, f32)>,
+    workers_hp_cache: Option<(usize, f32, f32, f32, f32)>,
     workers_hp_cache_frame: u64,
+    monsters_cache: Option<usize>,
     freeze_daytime: bool,
     lock_portals: bool,
     god_mode_dwarves: bool,
@@ -74,6 +121,12 @@ struct OverlayApp {
 impl OverlayApp {
     fn new() -> Self {
         let (main_pdb, eng_pdb) = check_pdb_files();
+        let (fd, lp, gm, ohk, fdm) = load_saved_toggles();
+        FREEZE_DAYTIME.store(fd, Ordering::Relaxed);
+        LOCK_PORTALS.store(lp, Ordering::Relaxed);
+        GOD_MODE_DWARVES.store(gm, Ordering::Relaxed);
+        ONE_HIT_KILL.store(ohk, Ordering::Relaxed);
+        FREE_DIG_MACHINE.store(fdm, Ordering::Relaxed);
         Self {
             visible: true,
             f8_was_down: false,
@@ -90,19 +143,37 @@ impl OverlayApp {
             exp_input: "1000".to_string(),
             mana_input: "999".to_string(),
             item_qty_input: "999".to_string(),
+            item_search: String::new(),
+            item_search_last: "\0".to_string(),
+            item_results: Vec::new(),
+            item_results_frame: 0,
+            single_qty_input: "100".to_string(),
             hp_input: "200".to_string(),
+            satiety_input: "100".to_string(),
+            damage_input: "30".to_string(),
             warehouse_cache: None,
             warehouse_cache_frame: 0,
             workers_hp_cache: None,
             workers_hp_cache_frame: 0,
-            freeze_daytime: false,
-            lock_portals: false,
-            god_mode_dwarves: false,
-            one_hit_kill: false,
-            free_dig_machine: false,
-            status_line: "v0.2.6 就绪 · 按 F8 显示/隐藏".to_string(),
+            monsters_cache: None,
+            freeze_daytime: fd,
+            lock_portals: lp,
+            god_mode_dwarves: gm,
+            one_hit_kill: ohk,
+            free_dig_machine: fdm,
+            status_line: "v0.2.7 就绪（已自动恢复上次开关）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
         }
+    }
+
+    fn persist(&self) {
+        save_toggles(
+            self.freeze_daytime,
+            self.lock_portals,
+            self.god_mode_dwarves,
+            self.one_hit_kill,
+            self.free_dig_machine,
+        );
     }
 
     fn load_chinese_font(ctx: &mut Context) {
@@ -188,7 +259,7 @@ impl ImguiRenderLoop for OverlayApp {
                 log_line(&self.hook_status);
             }
         }
-        log_line("D3D11 ImGui overlay v0.2.6 initialized.");
+        log_line("D3D11 ImGui overlay v0.2.7 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -202,14 +273,31 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW-ZH 游戏内实时控制台 v0.2.6")
+        ui.window("CTW-ZH 游戏内实时控制台 v0.2.7")
             .opened(&mut open)
-            .position([90.0, 90.0], Condition::FirstUseEver)
-            .size([860.0, 840.0], Condition::FirstUseEver)
+            .position([70.0, 60.0], Condition::FirstUseEver)
+            .size([880.0, 820.0], Condition::FirstUseEver)
             .build(|| {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
+                if self.workers_hp_cache_frame == 0
+                    || self.frame_count.saturating_sub(self.workers_hp_cache_frame) >= 60
+                {
+                    self.workers_hp_cache = read_workers_hp_summary();
+                    self.monsters_cache = read_monsters_count();
+                    self.workers_hp_cache_frame = self.frame_count.max(1);
+                }
+                let mouse_str = read_world_mouse_pos()
+                    .map(|(x, y)| format!("鼠标({x},{y})"))
+                    .unwrap_or_else(|| "鼠标(--)".to_string());
+                let mon_str = self
+                    .monsters_cache
+                    .map(|n| format!("生物:{n}"))
+                    .unwrap_or_else(|| "生物:--".to_string());
+                let day_str = read_daytime()
+                    .map(|dt| format!("第{}天 {}", dt.day, if dt.state == 0 { "白天" } else { "黑夜" }))
+                    .unwrap_or_else(|| "未进存档".to_string());
                 ui.text_disabled(format!(
-                    "x86 32位 | 渲染帧: {} | {} | F8 显示/隐藏",
+                    "{day_str} | {mon_str} | {mouse_str} | 帧:{} | {}",
                     self.frame_count, self.hook_status
                 ));
                 ui.separator();
@@ -285,10 +373,11 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.same_line();
                 if ui.checkbox("冻结昼夜时间", &mut self.freeze_daytime) {
                     FREEZE_DAYTIME.store(self.freeze_daytime, Ordering::Relaxed);
+                    self.persist();
                     self.status_line = if self.freeze_daytime {
-                        "已冻结昼夜时间流逝".to_string()
+                        "已冻结昼夜时间流逝（已记住开关）".to_string()
                     } else {
-                        "已恢复昼夜时间流逝".to_string()
+                        "已恢复昼夜时间流逝（已记住开关）".to_string()
                     };
                 }
 
@@ -298,10 +387,11 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.text_colored([0.98, 0.80, 0.45, 1.0], "④ 魔法传送门永不自动关闭 (MPortal::Close)");
                 if ui.checkbox("锁定传送门不关闭（阻止到期消失）", &mut self.lock_portals) {
                     LOCK_PORTALS.store(self.lock_portals, Ordering::Relaxed);
+                    self.persist();
                     self.status_line = if self.lock_portals {
-                        "已锁定魔法传送门不自动关闭".to_string()
+                        "已锁定魔法传送门不自动关闭（已记住开关）".to_string()
                     } else {
-                        "已解除魔法传送门锁定".to_string()
+                        "已解除魔法传送门锁定（已记住开关）".to_string()
                     };
                 }
                 ui.same_line();
@@ -312,32 +402,40 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
 
-                // 5. Dwarf / Hero God Mode & One-Hit Kill
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑤ 矮人/英雄无敌锁血 & 一击秒怪 (实时生效)");
+                // 5. Dwarf / Hero God Mode, One-Hit Kill & Safe Monster HP=1
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑤ 矮人/英雄无敌 & 野怪压血 (实时生效)");
                 if ui.checkbox("矮人/蛙仙人/美猴王无敌 (受击0伤害)", &mut self.god_mode_dwarves) {
                     GOD_MODE_DWARVES.store(self.god_mode_dwarves, Ordering::Relaxed);
+                    self.persist();
                     self.status_line = if self.god_mode_dwarves {
-                        "已开启矮人/全部英雄无敌锁血".to_string()
+                        "已开启矮人/全部英雄无敌锁血（已记住开关）".to_string()
                     } else {
-                        "已关闭矮人/英雄无敌锁血".to_string()
+                        "已关闭矮人/英雄无敌锁血（已记住开关）".to_string()
                     };
                 }
                 ui.same_line();
                 ui.text_disabled(format!(
-                    "已拦截受击：{} 次",
+                    "已拦截：{} 次",
                     GOD_BLOCK_COUNT.load(Ordering::Relaxed)
                 ));
-                if ui.checkbox("一击秒怪 (慎用：部分非矮人单位也走此函数)", &mut self.one_hit_kill) {
+                if ui.button("安全版：非矮人生物全压 1 血") {
+                    let r = set_all_monsters_hp_one();
+                    self.report(r);
+                    self.workers_hp_cache_frame = 0;
+                }
+                ui.same_line();
+                if ui.checkbox("全局秒杀 (慎用)", &mut self.one_hit_kill) {
                     ONE_HIT_KILL.store(self.one_hit_kill, Ordering::Relaxed);
+                    self.persist();
                     self.status_line = if self.one_hit_kill {
-                        "已开启一击秒怪".to_string()
+                        "已开启全局一击秒怪（已记住开关）".to_string()
                     } else {
-                        "已关闭一击秒怪".to_string()
+                        "已关闭全局一击秒怪（已记住开关）".to_string()
                     };
                 }
                 ui.same_line();
                 ui.text_disabled(format!(
-                    "已触发秒杀：{} 次",
+                    "秒杀：{} 次",
                     OHK_HIT_COUNT.load(Ordering::Relaxed)
                 ));
 
@@ -346,10 +444,11 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑥ 挖掘机 0 耗蓝 & 无限铁轨/桥梁 (实时生效)");
                 if ui.checkbox("挖掘机不耗蓝 & 铁轨/桥梁自动补满", &mut self.free_dig_machine) {
                     FREE_DIG_MACHINE.store(self.free_dig_machine, Ordering::Relaxed);
+                    self.persist();
                     self.status_line = if self.free_dig_machine {
-                        "已开启挖掘机 0 耗蓝 & 无限铁轨/桥梁".to_string()
+                        "已开启挖掘机 0 耗蓝 & 无限铁轨/桥梁（已记住开关）".to_string()
                     } else {
-                        "已关闭挖掘机 0 耗蓝 & 无限铁轨/桥梁".to_string()
+                        "已关闭挖掘机 0 耗蓝 & 无限铁轨/桥梁（已记住开关）".to_string()
                     };
                 }
                 ui.same_line();
@@ -408,26 +507,20 @@ impl ImguiRenderLoop for OverlayApp {
                 }
 
                 ui.separator();
-                // 8. Live Dwarf/Hero HP Editor (works on existing saves!)
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑧ 实时修改全部矮人/英雄血量 (老存档直接生效)");
-                if self.workers_hp_cache_frame == 0
-                    || self.frame_count.saturating_sub(self.workers_hp_cache_frame) >= 60
-                {
-                    self.workers_hp_cache = read_workers_hp_summary();
-                    self.workers_hp_cache_frame = self.frame_count.max(1);
-                }
-                if let Some((cnt, avg_cur, avg_max)) = self.workers_hp_cache {
+                // 8. Live Dwarf/Hero Encrypted Stats Editor (HP / Max HP / Satiety / Damage)
+                ui.text_colored([0.98, 0.80, 0.45, 1.0], "⑧ 实时修改全部矮人/英雄属性 (老存档直接生效)");
+                if let Some((cnt, avg_cur, avg_max, avg_sat, avg_dmg)) = self.workers_hp_cache {
                     ui.text(format!(
-                        "当前矮人/英雄：{cnt} 人  |  平均血量：{avg_cur:.0} / {avg_max:.0}"
+                        "矮人/英雄：{cnt} 人  |  均血：{avg_cur:.0}/{avg_max:.0}  |  饱食：{avg_sat:.0}  |  攻击：{avg_dmg:.1}"
                     ));
                 } else {
                     ui.text_disabled("请先进入游戏存档以读取矮人/英雄列表");
                 }
-                let _w4 = ui.push_item_width(100.0);
+                let _w4 = ui.push_item_width(88.0);
                 ui.input_text("##hp_in", &mut self.hp_input).build();
                 drop(_w4);
                 ui.same_line();
-                if ui.button("全部设为此血量(当前+上限)") {
+                if ui.button("改血量(当前+上限)") {
                     let r = self
                         .hp_input
                         .trim()
@@ -444,16 +537,99 @@ impl ImguiRenderLoop for OverlayApp {
                     self.workers_hp_cache_frame = 0;
                 }
                 for preset in [100i32, 200, 500, 999] {
-                    if ui.button(format!("全员{preset}血")) {
+                    ui.same_line();
+                    if ui.button(format!("{preset}血")) {
                         self.hp_input = preset.to_string();
                         let r = set_all_workers_hp(Some(preset as f32));
                         self.report(r);
                         self.workers_hp_cache_frame = 0;
                     }
-                    ui.same_line();
                 }
-                ui.new_line();
-                ui.text_disabled("提示：穿脱装备可能按基础值重算上限，可再点一次或同时开「⑤ 无敌」。");
+                let _w5 = ui.push_item_width(88.0);
+                ui.input_text("##sat_in", &mut self.satiety_input).build();
+                drop(_w5);
+                ui.same_line();
+                if ui.button("全员改饱食") {
+                    let r = self
+                        .satiety_input
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| "请输入 1~99999 数字".to_string())
+                        .and_then(set_all_workers_satiety);
+                    self.report(r);
+                    self.workers_hp_cache_frame = 0;
+                }
+                ui.same_line();
+                let _w6 = ui.push_item_width(88.0);
+                ui.input_text("##dmg_in", &mut self.damage_input).build();
+                drop(_w6);
+                ui.same_line();
+                if ui.button("全员改基础攻击") {
+                    let r = self
+                        .damage_input
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| "请输入 0.1~99999 数字".to_string())
+                        .and_then(set_all_workers_damage);
+                    self.report(r);
+                    self.workers_hp_cache_frame = 0;
+                }
+
+                ui.separator();
+                // 9. Single-item search & give/set (exact before -> after accounting)
+                if ui.collapsing_header("⑨ 单件物品精准搜索与增减 (wood / rail / mithril_ingot ...)", imgui::TreeNodeFlags::DEFAULT_OPEN) {
+                    let _ws = ui.push_item_width(220.0);
+                    ui.input_text("搜物品ID##item_s", &mut self.item_search)
+                        .hint("例: wood / stone / rail")
+                        .build();
+                    drop(_ws);
+                    ui.same_line();
+                    ui.text("目标数:");
+                    ui.same_line();
+                    let _wq = ui.push_item_width(80.0);
+                    ui.input_text("##single_qty", &mut self.single_qty_input).build();
+                    drop(_wq);
+                    ui.same_line();
+                    if ui.button("刷新##item_ref") {
+                        self.item_results_frame = 0;
+                    }
+                    if self.item_search != self.item_search_last
+                        || self.item_results_frame == 0
+                        || self.frame_count.saturating_sub(self.item_results_frame) >= 90
+                    {
+                        self.item_results = search_warehouse_items(&self.item_search, 30);
+                        self.item_search_last = self.item_search.clone();
+                        self.item_results_frame = self.frame_count.max(1);
+                    }
+                    let mut action: Option<(i32, String, i32)> = None;
+                    let tgt_val = self.single_qty_input.trim().parse::<i32>().unwrap_or(100);
+                    ui.child_window("single_item_list")
+                        .size([0.0, 145.0])
+                        .border(true)
+                        .build(|| {
+                            for it in &self.item_results {
+                                ui.text(format!("[{:3}] {:<24} 库存: {}", it.id, it.name, it.count));
+                                ui.same_line();
+                                if ui.small_button(format!("+10##a{}", it.id)) {
+                                    action = Some((it.id, it.name.clone(), (it.count + 10).min(99_999)));
+                                }
+                                ui.same_line();
+                                if ui.small_button(format!("+100##b{}", it.id)) {
+                                    action = Some((it.id, it.name.clone(), (it.count + 100).min(99_999)));
+                                }
+                                ui.same_line();
+                                if ui.small_button(format!("设为{tgt_val}##c{}", it.id)) {
+                                    action = Some((it.id, it.name.clone(), tgt_val));
+                                }
+                            }
+                        });
+                    if let Some((rid, rname, rtarget)) = action {
+                        let r = set_single_item_count(rid, &rname, rtarget);
+                        self.report(r);
+                        self.item_results_frame = 0;
+                        self.warehouse_cache_frame = 0;
+                    }
+                }
 
                 ui.separator();
                 if ui.collapsing_header("高级：PDB 符号扫描与 M2 核心符号导出", imgui::TreeNodeFlags::empty()) {
@@ -537,7 +713,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.6)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.2.7)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

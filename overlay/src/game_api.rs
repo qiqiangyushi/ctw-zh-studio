@@ -21,21 +21,38 @@ const RVA_WORLD_GET_RES_COUNT: usize = 0x0089_98E0; // int __thiscall(World*, in
 const RVA_WORLD_GET_RES_PTR: usize = 0x0089_9930; // CraftResource* __thiscall(World*, int res_id)
 const RVA_WORLD_CHANGE_RES_COUNT: usize = 0x0088_67B0; // bool __thiscall(World*, int res_id, int delta, u8 f1, u8 f2)
 const RVA_AI_MANAGER_PTR_GLOBAL: usize = 0x00E9_054C; // AIManager* (from IInstance<AIManager>::GetInstance)
+const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18; // MonstersManager* (from IInstance<MonstersManager>::GetInstance)
+const RVA_CRYPTED_F32_GET: usize = 0x0021_A580; // f32 __thiscall CryptedVariable<float>::Get()
+const RVA_CRYPTED_F32_SET: usize = 0x0022_1F30; // void __thiscall CryptedVariable<float>::Set(f32)
 
-// Verified offsets inside World & CraftResource (from World::GetResourcePtr / ChangeResourceCount)
+// Verified offsets inside World & CraftResource (from World::GetResourcePtr / ChangeResourceCount / SetMousePos)
 const OFF_WORLD_RES_BEGIN: usize = 0x1C;
 const OFF_WORLD_RES_END: usize = 0x20;
+const OFF_WORLD_MOUSE_X: usize = 0x240;
+const OFF_WORLD_MOUSE_Y: usize = 0x244;
 const CRAFT_RES_STRIDE: usize = 0x298;
+const OFF_RES_NAME_SSO: usize = 0x04; // MSVC std::string { union[16], size(+0x10), cap(+0x14) }
 const OFF_RES_FLAGS: usize = 0x40;
 const FLAG_RES_SKIP: u32 = 0x0200_0000;
 
-// Verified offsets inside AIManager & Worker/BattleEntity (from GetWorkersCount / GetHealt / GetHealtMax)
+// Verified offsets inside AIManager & Worker (from GetWorkersCount / UpdateHealtSatiety / GetDamage)
 const OFF_AI_WORKERS_BEGIN: usize = 0x40;
 const OFF_AI_WORKERS_END: usize = 0x44;
-const OFF_ENTITY_HEALT: usize = 0x68;
-const OFF_ENTITY_HEALT_MAX: usize = 0x6C;
+const OFF_WORKER_ACTIVE: usize = 0x2D0;
+const OFF_WORKER_HEALT_ENC: usize = 0x190;     // CryptedVariable<float>
+const OFF_WORKER_SATIETY_ENC: usize = 0x1A4;   // CryptedVariable<float>
+const OFF_WORKER_HEALT_MAX_ENC: usize = 0x1C0; // CryptedVariable<float>
+const OFF_WORKER_BASE_DAMAGE: usize = 0x804;   // f32 (from Worker::GetDamage)
+
+// Verified offsets inside MonstersManager & Creature (from MonstersManager::GetCreaturesCount / BattleEntity::OnAttack)
+const OFF_MM_CREATURES_BEGIN: usize = 0x0C;
+const OFF_MM_CREATURES_END: usize = 0x10;
+const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
+const OFF_BE_HEALT: usize = 0x68;
+const OFF_BE_HEALT_MAX: usize = 0x6C;
 
 // Verified offsets inside DayTime (from DayTime::Update / SetCurrentDayTime)
+const OFF_DT_DAY_COUNT: usize = 0xBC;
 const OFF_DT_CURRENT_TIME: usize = 0xC0;
 const OFF_DT_STATE0_END: usize = 0xC4;
 const OFF_DT_CYCLE_LEN: usize = 0xD8;
@@ -59,6 +76,8 @@ type DigUseManaFn = unsafe extern "thiscall" fn(*mut c_void);
 type GetResCountFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> i32;
 type GetResPtrFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void;
 type ChangeResCountFn = unsafe extern "thiscall" fn(*mut c_void, i32, i32, u32, u32) -> u8;
+type CryptedGetF32Fn = unsafe extern "thiscall" fn(*const c_void) -> f32;
+type CryptedSetF32Fn = unsafe extern "thiscall" fn(*mut c_void, f32);
 
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_OK: AtomicBool = AtomicBool::new(false);
@@ -317,6 +336,7 @@ fn live_daytime_ptr() -> Option<*mut c_void> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DayTimeSnapshot {
+    pub day: i32,
     pub current: f32,
     pub day_end: f32,
     pub cycle: f32,
@@ -326,6 +346,7 @@ pub struct DayTimeSnapshot {
 pub fn read_daytime() -> Option<DayTimeSnapshot> {
     let ptr = live_daytime_ptr()? as usize;
     unsafe {
+        let day = *((ptr + OFF_DT_DAY_COUNT) as *const i32);
         let current = *((ptr + OFF_DT_CURRENT_TIME) as *const f32);
         let day_end = *((ptr + OFF_DT_STATE0_END) as *const f32);
         let cycle = *((ptr + OFF_DT_CYCLE_LEN) as *const f32);
@@ -334,6 +355,7 @@ pub fn read_daytime() -> Option<DayTimeSnapshot> {
             return None;
         }
         Some(DayTimeSnapshot {
+            day,
             current,
             day_end,
             cycle,
@@ -523,33 +545,48 @@ fn live_workers_slice() -> Option<(*const *mut c_void, usize)> {
     Some((begin as *const *mut c_void, count))
 }
 
-/// Return `(count, avg_cur_hp, avg_max_hp)` across live dwarves/heroes in AIManager.
-pub fn read_workers_hp_summary() -> Option<(usize, f32, f32)> {
+/// Return `(count, avg_cur_hp, avg_max_hp, avg_satiety, avg_damage)` across live dwarves/heroes.
+/// Uses the game's own `CryptedVariable<float>::Get` for encrypted `healt`/`healt_max`/`satiety`.
+pub fn read_workers_hp_summary() -> Option<(usize, f32, f32, f32, f32)> {
     let (ptr, count) = live_workers_slice()?;
+    let base = exe_base();
+    let cget: CryptedGetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void) };
     let mut valid = 0usize;
-    let mut sum_cur = 0.0_f32;
-    let mut sum_max = 0.0_f32;
+    let (mut s_cur, mut s_max, mut s_sat, mut s_dmg) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
     for i in 0..count {
         let w = unsafe { *ptr.add(i) };
         if w.is_null() {
             continue;
         }
         let wa = w as usize;
-        let cur = unsafe { *((wa + OFF_ENTITY_HEALT) as *const f32) };
-        let mx = unsafe { *((wa + OFF_ENTITY_HEALT_MAX) as *const f32) };
+        if unsafe { *((wa + OFF_WORKER_ACTIVE) as *const u8) } == 0 {
+            continue;
+        }
+        let cur = unsafe { cget((wa + OFF_WORKER_HEALT_ENC) as *const c_void) };
+        let mx = unsafe { cget((wa + OFF_WORKER_HEALT_MAX_ENC) as *const c_void) };
+        let sat = unsafe { cget((wa + OFF_WORKER_SATIETY_ENC) as *const c_void) };
+        let dmg = unsafe { *((wa + OFF_WORKER_BASE_DAMAGE) as *const f32) };
         if cur.is_finite() && mx.is_finite() && mx > 0.1 && mx < 100_000.0 {
             valid += 1;
-            sum_cur += cur;
-            sum_max += mx;
+            s_cur += cur;
+            s_max += mx;
+            if sat.is_finite() && sat >= 0.0 && sat < 100_000.0 {
+                s_sat += sat;
+            }
+            if dmg.is_finite() && dmg >= 0.0 && dmg < 100_000.0 {
+                s_dmg += dmg;
+            }
         }
     }
     if valid == 0 {
         return None;
     }
-    Some((valid, sum_cur / valid as f32, sum_max / valid as f32))
+    let n = valid as f32;
+    Some((valid, s_cur / n, s_max / n, s_sat / n, s_dmg / n))
 }
 
-/// Set live HP (and max HP when `target_hp` is `Some`) for all dwarves/heroes in the current save.
+/// Set live HP (and max HP when `target_hp` is `Some`) using verified `CryptedVariable<float>::Set`.
 pub fn set_all_workers_hp(target_hp: Option<f32>) -> Result<String, String> {
     if let Some(v) = target_hp {
         if !v.is_finite() || v < 1.0 || v > 99_999.0 {
@@ -559,27 +596,37 @@ pub fn set_all_workers_hp(target_hp: Option<f32>) -> Result<String, String> {
     let Some((ptr, count)) = live_workers_slice() else {
         return Err("未找到 AIManager 矮人列表（请先进入存档）".to_string());
     };
+    let base = exe_base();
+    let cget: CryptedGetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void) };
+    let cset: CryptedSetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void) };
     let mut updated = 0usize;
+    let mut before_sample = 0.0_f32;
     for i in 0..count {
         let w = unsafe { *ptr.add(i) };
         if w.is_null() {
             continue;
         }
         let wa = w as usize;
+        if unsafe { *((wa + OFF_WORKER_ACTIVE) as *const u8) } == 0 {
+            continue;
+        }
         unsafe {
-            let cur_p = (wa + OFF_ENTITY_HEALT) as *mut f32;
-            let max_p = (wa + OFF_ENTITY_HEALT_MAX) as *mut f32;
-            let mx = *max_p;
+            let mx = cget((wa + OFF_WORKER_HEALT_MAX_ENC) as *const c_void);
             if !mx.is_finite() || mx <= 0.1 || mx >= 100_000.0 {
                 continue;
             }
+            if updated == 0 {
+                before_sample = cget((wa + OFF_WORKER_HEALT_ENC) as *const c_void);
+            }
             match target_hp {
                 Some(v) => {
-                    *max_p = v;
-                    *cur_p = v;
+                    cset((wa + OFF_WORKER_HEALT_MAX_ENC) as *mut c_void, v);
+                    cset((wa + OFF_WORKER_HEALT_ENC) as *mut c_void, v);
                 }
                 None => {
-                    *cur_p = mx;
+                    cset((wa + OFF_WORKER_HEALT_ENC) as *mut c_void, mx);
                 }
             }
             updated += 1;
@@ -589,7 +636,284 @@ pub fn set_all_workers_hp(target_hp: Option<f32>) -> Result<String, String> {
         return Err("当前存档未找到可修改的矮人/英雄".to_string());
     }
     Ok(match target_hp {
-        Some(v) => format!("已将 {updated} 名矮人/英雄血量与上限设为 {v:.0}"),
+        Some(v) => format!("已改 {updated} 人血量+上限：{before_sample:.0} → {v:.0}"),
         None => format!("已将 {updated} 名矮人/英雄全部回满血"),
     })
+}
+
+/// Refill satiety or set base attack damage across all active dwarves/heroes.
+pub fn set_all_workers_satiety(val: f32) -> Result<String, String> {
+    if !val.is_finite() || val < 1.0 || val > 99_999.0 {
+        return Err("饱食度范围请填 1 ~ 99999".to_string());
+    }
+    let Some((ptr, count)) = live_workers_slice() else {
+        return Err("未找到 AIManager 矮人列表（请先进入存档）".to_string());
+    };
+    let base = exe_base();
+    let cget: CryptedGetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void) };
+    let cset: CryptedSetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void) };
+    let mut updated = 0usize;
+    let mut before_sample = 0.0_f32;
+    for i in 0..count {
+        let w = unsafe { *ptr.add(i) };
+        if w.is_null() {
+            continue;
+        }
+        let wa = w as usize;
+        if unsafe { *((wa + OFF_WORKER_ACTIVE) as *const u8) } == 0 {
+            continue;
+        }
+        unsafe {
+            let cur = cget((wa + OFF_WORKER_SATIETY_ENC) as *const c_void);
+            if !cur.is_finite() || cur < 0.0 || cur >= 100_000.0 {
+                continue;
+            }
+            if updated == 0 {
+                before_sample = cur;
+            }
+            cset((wa + OFF_WORKER_SATIETY_ENC) as *mut c_void, val);
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return Err("未找到可修改饱食度的矮人/英雄".to_string());
+    }
+    Ok(format!("已改 {updated} 人饱食度：{before_sample:.1} → {val:.0}"))
+}
+
+pub fn set_all_workers_damage(val: f32) -> Result<String, String> {
+    if !val.is_finite() || val < 0.1 || val > 99_999.0 {
+        return Err("攻击力范围请填 0.1 ~ 99999".to_string());
+    }
+    let Some((ptr, count)) = live_workers_slice() else {
+        return Err("未找到 AIManager 矮人列表（请先进入存档）".to_string());
+    };
+    let mut updated = 0usize;
+    let mut before_sample = 0.0_f32;
+    for i in 0..count {
+        let w = unsafe { *ptr.add(i) };
+        if w.is_null() {
+            continue;
+        }
+        let wa = w as usize;
+        if unsafe { *((wa + OFF_WORKER_ACTIVE) as *const u8) } == 0 {
+            continue;
+        }
+        unsafe {
+            let dp = (wa + OFF_WORKER_BASE_DAMAGE) as *mut f32;
+            let cur = *dp;
+            if !cur.is_finite() || cur < 0.0 || cur >= 100_000.0 {
+                continue;
+            }
+            if updated == 0 {
+                before_sample = cur;
+            }
+            *dp = val;
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return Err("未找到可修改攻击力的矮人/英雄".to_string());
+    }
+    Ok(format!("已改 {updated} 人基础攻击：{before_sample:.1} → {val:.1}"))
+}
+
+#[derive(Clone, Debug)]
+pub struct ResourceItemRow {
+    pub id: i32,
+    pub name: String,
+    pub count: i32,
+}
+
+unsafe fn read_msvc_string(addr: usize) -> Option<String> {
+    let len = *((addr + 0x10) as *const usize);
+    let cap = *((addr + 0x14) as *const usize);
+    if len == 0 || len > 96 || cap < len || cap > 4096 {
+        return None;
+    }
+    let ptr = if cap > 0x0F {
+        *(addr as *const *const u8)
+    } else {
+        addr as *const u8
+    };
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len);
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+pub fn search_warehouse_items(query: &str, max_results: usize) -> Vec<ResourceItemRow> {
+    let Some((world, count)) = live_world_ptr() else {
+        return Vec::new();
+    };
+    let base = exe_base();
+    let get_cnt: GetResCountFn =
+        unsafe { std::mem::transmute((base + RVA_WORLD_GET_RES_COUNT) as *const c_void) };
+    let get_ptr: GetResPtrFn =
+        unsafe { std::mem::transmute((base + RVA_WORLD_GET_RES_PTR) as *const c_void) };
+    let kw = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    for idx in 0..count {
+        let ptr = unsafe { get_ptr(world, idx as i32) };
+        if ptr.is_null() {
+            continue;
+        }
+        let pa = ptr as usize;
+        let flags = unsafe { *((pa + OFF_RES_FLAGS) as *const u32) };
+        if flags & FLAG_RES_SKIP != 0 {
+            continue;
+        }
+        let Some(name) = (unsafe { read_msvc_string(pa + OFF_RES_NAME_SSO) }) else {
+            continue;
+        };
+        if !kw.is_empty() && !name.to_ascii_lowercase().contains(&kw) {
+            continue;
+        }
+        let cnt = unsafe { get_cnt(world, idx as i32) };
+        out.push(ResourceItemRow {
+            id: idx as i32,
+            name,
+            count: cnt,
+        });
+        if out.len() >= max_results {
+            break;
+        }
+    }
+    out
+}
+
+pub fn set_single_item_count(res_id: i32, res_name: &str, target: i32) -> Result<String, String> {
+    if target < 0 || target > 99_999 {
+        return Err("数量范围请填 0 ~ 99999".to_string());
+    }
+    let Some((world, count)) = live_world_ptr() else {
+        return Err("未找到 World 仓库实例（请先进入存档）".to_string());
+    };
+    if res_id < 0 || (res_id as usize) >= count {
+        return Err(format!("无效物品 ID：{res_id}"));
+    }
+    let base = exe_base();
+    unsafe {
+        let get_cnt: GetResCountFn =
+            std::mem::transmute((base + RVA_WORLD_GET_RES_COUNT) as *const c_void);
+        let chg_cnt: ChangeResCountFn =
+            std::mem::transmute((base + RVA_WORLD_CHANGE_RES_COUNT) as *const c_void);
+        let before = get_cnt(world, res_id);
+        let delta = target - before;
+        if delta == 0 {
+            return Ok(format!("{res_name} 已经是 {before}（未变动）"));
+        }
+        let ok = chg_cnt(world, res_id, delta, 0, 0);
+        let after = get_cnt(world, res_id);
+        if ok != 0 || after == target {
+            Ok(format!("{res_name}：{before} → {after}"))
+        } else {
+            Err(format!("{res_name} 修改未生效（{before} → {after}）"))
+        }
+    }
+}
+
+pub fn read_world_mouse_pos() -> Option<(i32, i32)> {
+    let (world, _) = live_world_ptr()?;
+    let w = world as usize;
+    unsafe {
+        let x = *((w + OFF_WORLD_MOUSE_X) as *const i32);
+        let y = *((w + OFF_WORLD_MOUSE_Y) as *const i32);
+        Some((x, y))
+    }
+}
+
+fn live_creatures_slice() -> Option<(*const *mut c_void, usize)> {
+    let base = exe_base();
+    if base == 0 {
+        return None;
+    }
+    let mm = unsafe { *((base + RVA_MONSTERS_PTR_GLOBAL) as *const *mut c_void) };
+    if mm.is_null() {
+        return None;
+    }
+    let m = mm as usize;
+    let begin = unsafe { *((m + OFF_MM_CREATURES_BEGIN) as *const usize) };
+    let end = unsafe { *((m + OFF_MM_CREATURES_END) as *const usize) };
+    if begin == 0 || end < begin {
+        return None;
+    }
+    let count = (end - begin) / std::mem::size_of::<usize>();
+    if count > 4096 {
+        return None;
+    }
+    Some((begin as *const *mut c_void, count))
+}
+
+/// Return count of non-worker living creatures in MonstersManager.
+pub fn read_monsters_count() -> Option<usize> {
+    let (cptr, ccnt) = live_creatures_slice()?;
+    let workers = live_workers_slice();
+    let mut alive = 0usize;
+    for i in 0..ccnt {
+        let c = unsafe { *cptr.add(i) };
+        if c.is_null() {
+            continue;
+        }
+        if let Some((wp, wc)) = workers {
+            let mut is_w = false;
+            for j in 0..wc {
+                if unsafe { *wp.add(j) } == c {
+                    is_w = true;
+                    break;
+                }
+            }
+            if is_w {
+                continue;
+            }
+        }
+        let be = (c as usize) + OFF_CREATURE_BATTLE_ENTITY;
+        let hp = unsafe { *((be + OFF_BE_HEALT) as *const f32) };
+        let mx = unsafe { *((be + OFF_BE_HEALT_MAX) as *const f32) };
+        if hp.is_finite() && mx.is_finite() && hp > 0.0 && mx > 0.1 && mx < 100_000.0 {
+            alive += 1;
+        }
+    }
+    Some(alive)
+}
+
+/// Safer alternative to global One-Hit Kill: set HP of all living non-worker creatures to 1.0.
+pub fn set_all_monsters_hp_one() -> Result<String, String> {
+    let Some((cptr, ccnt)) = live_creatures_slice() else {
+        return Err("未找到 MonstersManager 生物列表（请先进入存档）".to_string());
+    };
+    let workers = live_workers_slice();
+    let mut hit = 0usize;
+    for i in 0..ccnt {
+        let c = unsafe { *cptr.add(i) };
+        if c.is_null() {
+            continue;
+        }
+        if let Some((wp, wc)) = workers {
+            let mut is_w = false;
+            for j in 0..wc {
+                if unsafe { *wp.add(j) } == c {
+                    is_w = true;
+                    break;
+                }
+            }
+            if is_w {
+                continue;
+            }
+        }
+        let be = (c as usize) + OFF_CREATURE_BATTLE_ENTITY;
+        unsafe {
+            let hp_p = (be + OFF_BE_HEALT) as *mut f32;
+            let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
+            let hp = *hp_p;
+            if hp.is_finite() && mx.is_finite() && hp > 1.0 && mx > 0.1 && mx < 100_000.0 {
+                *hp_p = 1.0;
+                hit += 1;
+            }
+        }
+    }
+    Ok(format!("已将 {hit} 只存活野怪/非矮人生物压血至 1"))
 }
