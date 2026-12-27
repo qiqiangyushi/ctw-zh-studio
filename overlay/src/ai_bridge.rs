@@ -18,6 +18,7 @@ const MAX_DISPLAY_CHARS: usize = 3500;
 pub enum BridgeMode {
     Recipe,
     AskAi,
+    AskScreen,
 }
 
 pub struct BridgeState {
@@ -77,7 +78,8 @@ impl BridgeState {
         self.busy = true;
         self.status = match mode {
             BridgeMode::Recipe => "正在查本机 1,833 条配方...".to_string(),
-            BridgeMode::AskAi => "正在查证本机 XML 并询问 AI...".to_string(),
+            BridgeMode::AskAi => "正在查证本机攻略与 XML 并询问 AI...".to_string(),
+            BridgeMode::AskScreen => "正在截当前游戏画面并询问 AI 下一步...".to_string(),
         };
         let slot = Arc::clone(&self.pending);
         thread::spawn(move || {
@@ -137,6 +139,15 @@ fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
             let body = format!("{{\"question\":\"{esc}\",\"keyword\":\"{esc}\"}}");
             format!(
                 "POST /ask HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
+        BridgeMode::AskScreen => {
+            let esc = json_escape(query);
+            let body = format!("{{\"question\":\"{esc}\",\"capture_screen\":true}}");
+            format!(
+                "POST /ask_screen HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .into_bytes()
@@ -260,17 +271,30 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// 将桥接返回的 JSON 转为游戏内适合 22px 阅读的纯文本。
 pub fn format_bridge_response(mode: BridgeMode, body: &str) -> String {
-    if mode == BridgeMode::AskAi {
+    if matches!(mode, BridgeMode::AskAi | BridgeMode::AskScreen) {
         if let Some(ans) = extract_json_str(body, "content") {
             let mut out = format!("【AI 回答】\n{ans}\n");
+            if mode == BridgeMode::AskScreen {
+                if body.contains("\"sent_to_llm\": true") || body.contains("\"sent_to_llm\":true") {
+                    out.push_str("\n（已附带当前游戏窗口截图分析）");
+                }
+            }
             if let Some(nm) = extract_json_str(body, "name") {
                 out.push_str(&format!("\n【首条本机 XML 证据】{nm}"));
             }
             return truncate_chars(&out, MAX_DISPLAY_CHARS);
         }
         if let Some(reason) = extract_json_str(body, "reason") {
-            let mut out = format!("【纯本地模式】未调远程 AI：{reason}\n\n【本机 XML 真实证据】\n");
-            out.push_str(&format_recipe_compact(body));
+            let mut out = format!("【纯本地模式】未调远程 AI：{reason}\n");
+            if let Some(guide) = extract_json_str(body, "guide_excerpt") {
+                if !guide.trim().is_empty() {
+                    out.push_str(&format!("\n【相关本机攻略 (guide.txt)】\n{guide}\n"));
+                }
+            }
+            if !body.contains("\"match_count\": 0") && !body.contains("\"match_count\":0") {
+                out.push_str("\n【本机 XML 真实证据】\n");
+                out.push_str(&format_recipe_compact(body));
+            }
             return truncate_chars(&out, MAX_DISPLAY_CHARS);
         }
     }
@@ -396,5 +420,15 @@ mod tests {
     #[test]
     fn unicode_escape_decoded() {
         assert_eq!(extract_json_str(r#"{"name":"\u9493\u9c7c\u7aff"}"#, "name").unwrap(), "钓鱼竿");
+    }
+
+    #[test]
+    fn builds_ask_screen_request_and_formats_guide() {
+        let req = String::from_utf8(build_http_request(BridgeMode::AskScreen, "看当前任务")).unwrap();
+        assert!(req.starts_with("POST /ask_screen HTTP/1.1\r\n"));
+        assert!(req.contains("\"capture_screen\":true"));
+        let body = r#"{"guide_excerpt":"先做石镐","evidence":{"match_count":0},"llm":{"ok":false,"reason":"api_key_missing"}}"#;
+        let out = format_bridge_response(BridgeMode::AskScreen, body);
+        assert!(out.contains("相关本机攻略") && out.contains("先做石镐"));
     }
 }

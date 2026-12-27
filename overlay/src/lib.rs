@@ -392,6 +392,14 @@ impl OverlayApp {
             let q = self.ai_bridge.query.clone();
             self.ai_bridge.trigger(BridgeMode::AskAi, q);
         }
+        if ui.button("看屏幕问 AI（免打字 · 自动截当前画面分析任务/下一步点什么）") {
+            let q = if self.ai_bridge.query.trim().is_empty() {
+                "请看我当前游戏屏幕和任务栏，告诉我下一步该怎么办、先做什么、点哪里？".to_string()
+            } else {
+                self.ai_bridge.query.clone()
+            };
+            self.ai_bridge.trigger(BridgeMode::AskScreen, q);
+        }
         if let Some(q) = quick_q {
             self.ai_bridge.trigger(BridgeMode::Recipe, q.to_string());
         }
