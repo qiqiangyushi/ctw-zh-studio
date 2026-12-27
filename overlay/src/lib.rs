@@ -131,6 +131,7 @@ struct OverlayApp {
     frame_count: u64,
     panel_tab: PanelTab,
     ai_bridge: BridgeState,
+    ai_win_open: bool,
     ai_fab_pos: Option<[f32; 2]>,
     ai_fab_dragging: bool,
     ai_fab_drag_off: [f32; 2],
@@ -223,6 +224,7 @@ impl OverlayApp {
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
+            ai_win_open: false,
             ai_fab_pos: load_fab_pos(),
             ai_fab_dragging: false,
             ai_fab_drag_off: [0.0, 0.0],
@@ -387,55 +389,80 @@ impl OverlayApp {
         }
     }
 
-    fn draw_ai_panel(&mut self, ui: &Ui) {
+    /// 独立精简「AI 助手」聊天弹窗（不跟 F8 控制台混在一起，截屏前自动隐身 0.2s）。
+    fn draw_ai_window(&mut self, ui: &Ui) {
         self.ai_bridge.poll();
-        ui.text_disabled("本机 1,833 条 XML 配方秒查 + 任意 OpenAI API（仅连 127.0.0.1:18765，不卡帧）");
-        let mut quick_q: Option<&'static str> = None;
-        for (idx, q) in ["钓鱼竿", "喷气背包", "磁谐振器", "外星电池", "空间传送机"]
-            .iter()
-            .enumerate()
-        {
-            if idx > 0 {
-                ui.same_line();
-            }
-            if ui.button(*q) {
-                quick_q = Some(*q);
-            }
+        if !self.ai_win_open {
+            return;
         }
-        let _w = ui.push_item_width(420.0);
-        ui.input_text("##ai_query", &mut self.ai_bridge.query)
-            .hint("输入中文名、英文 ID 或问题，如 喷气背包怎么做")
-            .build();
-        drop(_w);
-        ui.same_line();
-        if ui.button("查本机配方") {
-            let q = self.ai_bridge.query.clone();
-            self.ai_bridge.trigger(BridgeMode::Recipe, q);
-        }
-        ui.same_line();
-        if ui.button("问 AI") {
-            let q = self.ai_bridge.query.clone();
-            self.ai_bridge.trigger(BridgeMode::AskAi, q);
-        }
-        if ui.button("看屏幕问 AI（免打字 · 自动截当前画面分析任务/下一步点什么）") {
-            let q = if self.ai_bridge.query.trim().is_empty() {
-                "请看我当前游戏屏幕和任务栏，告诉我下一步该怎么办、先做什么、点哪里？".to_string()
-            } else {
-                self.ai_bridge.query.clone()
-            };
-            self.ai_bridge.trigger(BridgeMode::AskScreen, q);
-        }
-        if let Some(q) = quick_q {
-            self.ai_bridge.trigger(BridgeMode::Recipe, q.to_string());
-        }
-        ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.ai_bridge.status);
-        ui.separator();
-        ui.child_window("ai_output")
-            .size([0.0, 0.0])
-            .border(true)
+        let ds = ui.io().display_size;
+        let win_w = 470.0;
+        let win_h = 520.0;
+        let def_x = (ds[0] - win_w - 96.0).max(20.0);
+        let def_y = 90.0f32.min((ds[1] - win_h - 20.0).max(20.0));
+
+        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.11, 0.09, 0.07, 0.96]);
+        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.76, 0.50, 0.20, 0.95]);
+        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
+        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([14.0, 12.0]));
+
+        let mut open = self.ai_win_open;
+        ui.window("AI 助手##ctw_ai_chat")
+            .opened(&mut open)
+            .position([def_x, def_y], Condition::FirstUseEver)
+            .size([win_w, win_h], Condition::FirstUseEver)
             .build(|| {
-                ui.text_wrapped(&self.ai_bridge.output);
+                let _cb = ui.push_style_color(imgui::StyleColor::Button, [0.72, 0.36, 0.08, 1.0]);
+                if ui.button_with_size("看屏幕问 AI（免打字 · 自动隐身截屏）", [-1.0, 38.0]) {
+                    let q = self.ai_bridge.query.clone();
+                    self.ai_bridge.trigger(BridgeMode::AskScreen, q);
+                }
+                drop(_cb);
+
+                let mut quick_q: Option<&'static str> = None;
+                for (idx, q) in ["钓鱼竿", "喷气背包", "磁谐振器", "外星电池", "空间传送机"]
+                    .iter()
+                    .enumerate()
+                {
+                    if idx > 0 {
+                        ui.same_line();
+                    }
+                    if ui.button(*q) {
+                        quick_q = Some(*q);
+                    }
+                }
+                if let Some(q) = quick_q {
+                    self.ai_bridge.trigger(BridgeMode::Recipe, q.to_string());
+                }
+
+                ui.spacing();
+                let out_h = (ui.content_region_avail()[1] - 72.0).max(160.0);
+                ui.child_window("ai_chat_out")
+                    .size([0.0, out_h])
+                    .border(true)
+                    .build(|| {
+                        ui.text_wrapped(&self.ai_bridge.output);
+                    });
+
+                ui.spacing();
+                let _wi = ui.push_item_width(-162.0);
+                ui.input_text("##ai_chat_in", &mut self.ai_bridge.query)
+                    .hint("问任务/攻略，或输物品名...")
+                    .build();
+                drop(_wi);
+                ui.same_line();
+                if ui.button("查配方") {
+                    let q = self.ai_bridge.query.clone();
+                    self.ai_bridge.trigger(BridgeMode::Recipe, q);
+                }
+                ui.same_line();
+                if ui.button("发送") {
+                    let q = self.ai_bridge.query.clone();
+                    self.ai_bridge.trigger(BridgeMode::AskAi, q);
+                }
+                ui.text_disabled(&self.ai_bridge.status);
             });
+        self.ai_win_open = open;
     }
 
     fn draw_policy_panel(&mut self, ui: &Ui) {
@@ -541,13 +568,7 @@ impl OverlayApp {
         }
 
         if clicked && !self.ai_fab_dragging {
-            if self.visible && self.panel_tab == PanelTab::Ai {
-                self.visible = false;
-            } else {
-                self.visible = true;
-                self.panel_tab = PanelTab::Ai;
-                self.guide.back_to_console();
-            }
+            self.ai_win_open = !self.ai_win_open;
         }
     }
 }
@@ -606,8 +627,14 @@ impl ImguiRenderLoop for OverlayApp {
             }
         }
 
-        // 常驻科技树旁的暖铜可拖动「AI」悬浮小按钮
+        // 截屏问 AI 期间自动隐身 0.2s，确保截到纯净游戏画面（不挡任务书/工坊）
+        if self.ai_bridge.is_hidden_for_capture() {
+            return;
+        }
+
+        // 常驻科技树旁的暖铜「AI」悬浮小按钮 + 独立精简「AI 助手」聊天弹窗
         self.draw_ai_fab(ui);
+        self.draw_ai_window(ui);
 
         if !self.visible {
             return;
@@ -671,8 +698,6 @@ impl ImguiRenderLoop for OverlayApp {
                 }
                 if self.panel_tab == PanelTab::Guide {
                     self.draw_guide(ui);
-                } else if self.panel_tab == PanelTab::Ai {
-                    self.draw_ai_panel(ui);
                 } else if self.panel_tab == PanelTab::Policy {
                     self.draw_policy_panel(ui);
                 } else {
@@ -1182,11 +1207,15 @@ impl ImguiRenderLoop for OverlayApp {
                 }
                 }
                 if let Some(t) = next_tab {
-                    self.panel_tab = t;
-                    if t == PanelTab::Guide {
-                        self.guide.open_guide();
+                    if t == PanelTab::Ai {
+                        self.ai_win_open = true;
                     } else {
-                        self.guide.back_to_console();
+                        self.panel_tab = t;
+                        if t == PanelTab::Guide {
+                            self.guide.open_guide();
+                        } else {
+                            self.guide.back_to_console();
+                        }
                     }
                 }
                 if reload_clicked {

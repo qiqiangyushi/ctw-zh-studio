@@ -6,13 +6,15 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const BRIDGE_ADDR: &str = "127.0.0.1:18765";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const READ_TIMEOUT: Duration = Duration::from_secs(25);
+const READ_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESP_BYTES: usize = 128 * 1024;
 const MAX_DISPLAY_CHARS: usize = 3500;
+const CAPTURE_HIDE_MS: u64 = 220;
+const CAPTURE_DELAY_MS: u64 = 110;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeMode {
@@ -26,6 +28,7 @@ pub struct BridgeState {
     pub output: String,
     pub status: String,
     pub busy: bool,
+    pub hide_until: Option<Instant>,
     pending: Arc<Mutex<Option<Result<String, String>>>>,
 }
 
@@ -33,11 +36,22 @@ impl BridgeState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            output: "点上方快捷词，或输入中文名/英文ID后点「查本机配方」或「问 AI」。\n需先运行本机 start_ai_bridge.bat（仅监听 127.0.0.1:18765）。".to_string(),
-            status: "就绪（本机桥接未调用）".to_string(),
+            output: "点上方「看屏幕问 AI」可免打字识别当前画面；\n或在底部输入问题/物品名点「查配方」或「发送」。".to_string(),
+            status: "就绪".to_string(),
             busy: false,
+            hide_until: None,
             pending: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn is_hidden_for_capture(&mut self) -> bool {
+        if let Some(t) = self.hide_until {
+            if Instant::now() < t {
+                return true;
+            }
+            self.hide_until = None;
+        }
+        false
     }
 
     /// 每帧非阻塞轮询后台线程结果。
@@ -63,10 +77,10 @@ impl BridgeState {
         }
     }
 
-    /// 启动异步后台请求（不会阻塞渲染帧）。
+    /// 启动异步后台请求（不会阻塞渲染帧；AskScreen 不污染输入框且先隐身 0.1s 保证截屏纯净）。
     pub fn trigger(&mut self, mode: BridgeMode, query: String) {
         let q = query.trim().to_string();
-        if q.is_empty() {
+        if q.is_empty() && mode != BridgeMode::AskScreen {
             self.status = "请先输入关键词或问题".to_string();
             return;
         }
@@ -74,16 +88,29 @@ impl BridgeState {
             self.status = "上一条请求仍在处理中，请稍候".to_string();
             return;
         }
-        self.query = q.clone();
+        let req_q = if q.is_empty() {
+            "请看我当前游戏屏幕和任务栏，告诉我下一步该怎么办、先做什么、点哪里？".to_string()
+        } else {
+            q
+        };
+        if mode != BridgeMode::AskScreen {
+            self.query = req_q.clone();
+        }
         self.busy = true;
         self.status = match mode {
-            BridgeMode::Recipe => "正在查本机 1,833 条配方...".to_string(),
-            BridgeMode::AskAi => "正在查证本机攻略与 XML 并询问 AI...".to_string(),
-            BridgeMode::AskScreen => "正在截当前游戏画面并询问 AI 下一步...".to_string(),
+            BridgeMode::Recipe => "正在查本机配方...".to_string(),
+            BridgeMode::AskAi => "正在询问 AI...".to_string(),
+            BridgeMode::AskScreen => {
+                self.hide_until = Some(Instant::now() + Duration::from_millis(CAPTURE_HIDE_MS));
+                "正在截屏识图分析...".to_string()
+            }
         };
         let slot = Arc::clone(&self.pending);
         thread::spawn(move || {
-            let res = perform_request(mode, &q);
+            if mode == BridgeMode::AskScreen {
+                thread::sleep(Duration::from_millis(CAPTURE_DELAY_MS));
+            }
+            let res = perform_request(mode, &req_q);
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(res);
             }
@@ -273,14 +300,11 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 pub fn format_bridge_response(mode: BridgeMode, body: &str) -> String {
     if matches!(mode, BridgeMode::AskAi | BridgeMode::AskScreen) {
         if let Some(ans) = extract_json_str(body, "content") {
-            let mut out = format!("【AI 回答】\n{ans}\n");
-            if mode == BridgeMode::AskScreen {
-                if body.contains("\"sent_to_llm\": true") || body.contains("\"sent_to_llm\":true") {
-                    out.push_str("\n（已附带当前游戏窗口截图分析）");
+            let mut out = ans;
+            if mode != BridgeMode::AskScreen {
+                if let Some(nm) = extract_json_str(body, "name") {
+                    out.push_str(&format!("\n\n【关联本机 XML】{nm}"));
                 }
-            }
-            if let Some(nm) = extract_json_str(body, "name") {
-                out.push_str(&format!("\n【首条本机 XML 证据】{nm}"));
             }
             return truncate_chars(&out, MAX_DISPLAY_CHARS);
         }
