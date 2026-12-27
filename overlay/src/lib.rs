@@ -673,7 +673,7 @@ impl ImguiRenderLoop for OverlayApp {
             log_line(&format!("IME WndProc subclass installed={ok}"));
         }
         ime_fix::set_input_active((self.visible || self.ai_win_open) && ui.io().want_capture_keyboard);
-        ime_fix::drain_chars(ui.io_mut());
+        ime_fix::drain_chars();
         note_render_tick();
         note_frame_dt(ui.io().delta_time);
         if !ui.io().want_capture_mouse {

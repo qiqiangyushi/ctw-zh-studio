@@ -164,14 +164,21 @@ pub fn set_composition_pos(x: f32, y: f32) {
     }
 }
 
-/// 每帧把捕获到的中文字符喂给 ImGui。
-pub fn drain_chars(io: &mut hudhook::imgui::Io) {
+/// 每帧把捕获到的中文字符直接喂给 Dear ImGui IO（imgui-rs 0.9 的 Ui 不暴露 io_mut）。
+pub fn drain_chars() {
     if let Ok(mut q) = PENDING_CHARS.try_lock() {
         if q.is_empty() {
             return;
         }
-        for ch in q.drain(..) {
-            io.add_input_character(ch);
+        unsafe {
+            let io = hudhook::imgui::sys::igGetIO();
+            if !io.is_null() {
+                for ch in q.drain(..) {
+                    hudhook::imgui::sys::ImGuiIO_AddInputCharacter(io, ch as u32);
+                }
+            } else {
+                q.clear();
+            }
         }
     }
 }
