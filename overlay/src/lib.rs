@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use hudhook::hooks::dx11::ImguiDx11Hooks;
 use hudhook::imgui::{
@@ -128,6 +129,8 @@ struct OverlayApp {
     visible: bool,
     f8_was_down: bool,
     f7_was_down: bool,
+    v_was_down: bool,
+    last_v_tap: Option<Instant>,
     frame_count: u64,
     panel_tab: PanelTab,
     ai_bridge: BridgeState,
@@ -183,6 +186,8 @@ impl OverlayApp {
             visible: true,
             f8_was_down: false,
             f7_was_down: false,
+            v_was_down: false,
+            last_v_tap: None,
             frame_count: 0,
             pdb_report: PdbScanReport {
                 scanned: false,
@@ -295,12 +300,40 @@ impl OverlayApp {
         }
     }
 
-    fn poll_hotkey(&mut self) {
+    fn poll_hotkey(&mut self, want_capture_keyboard: bool) {
         let down = unsafe { (GetAsyncKeyState(VK_F8 as i32) as u16 & 0x8000) != 0 };
         if down && !self.f8_was_down {
             self.visible = !self.visible;
         }
         self.f8_was_down = down;
+
+        // Double-tap V (within 380ms, no Ctrl/Alt/Shift, not typing) -> auto-hide & screenshot Ask AI
+        const VK_V: i32 = 0x56;
+        const VK_SHIFT: i32 = 0x10;
+        const VK_CONTROL: i32 = 0x11;
+        const VK_MENU: i32 = 0x12;
+        let v_down = unsafe { (GetAsyncKeyState(VK_V) as u16 & 0x8000) != 0 };
+        let mod_down = unsafe {
+            (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0
+        };
+        if v_down && !self.v_was_down && !want_capture_keyboard && !mod_down {
+            let now = Instant::now();
+            if let Some(prev) = self.last_v_tap {
+                if now.duration_since(prev) <= Duration::from_millis(380) {
+                    self.last_v_tap = None;
+                    self.ai_win_open = true;
+                    let q = self.ai_bridge.query.clone();
+                    self.ai_bridge.trigger(BridgeMode::AskScreen, q);
+                } else {
+                    self.last_v_tap = Some(now);
+                }
+            } else {
+                self.last_v_tap = Some(now);
+            }
+        }
+        self.v_was_down = v_down;
 
         // F7: instant spawn at live world cursor (works even when console window is hidden)
         let f7_down = unsafe { (GetAsyncKeyState(VK_F7 as i32) as u16 & 0x8000) != 0 };
@@ -557,7 +590,7 @@ impl OverlayApp {
                 }
                 if ui.is_item_hovered() {
                     hovered = true;
-                    ui.tooltip_text("AI 助手（左键开/关 · 按住鼠标中键拖动并记住位置）");
+                    ui.tooltip_text("AI 助手（左键开/关 · 中键拖动 · 双击 V 截屏问 AI）");
                 }
             });
 
@@ -608,7 +641,7 @@ impl ImguiRenderLoop for OverlayApp {
                 self.last_screen_pos = Some(ui.io().mouse_pos);
             }
         }
-        self.poll_hotkey();
+        self.poll_hotkey(ui.io().want_capture_keyboard);
 
         // Draw crisp crosshair/circle at the recorded spawn point when Mouse mode is active
         if self.visible && self.spawn_mode == SpawnMode::Mouse {
