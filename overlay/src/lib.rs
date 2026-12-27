@@ -499,10 +499,16 @@ impl OverlayApp {
 
                 ui.spacing();
                 let _wi = ui.push_item_width(-226.0);
-                ui.input_text("##ai_chat_in", &mut self.ai_bridge.query)
+                let enter_send = ui
+                    .input_text("##ai_chat_in", &mut self.ai_bridge.query)
                     .hint("继续追问，或输物品名...")
+                    .enter_returns_true(true)
                     .build();
                 drop(_wi);
+                if enter_send {
+                    let q = self.ai_bridge.query.clone();
+                    self.ai_bridge.trigger(BridgeMode::AskAi, q);
+                }
                 ui.same_line();
                 if ui.button("查配方") {
                     let q = self.ai_bridge.query.clone();
@@ -1286,7 +1292,10 @@ impl ImguiRenderLoop for OverlayApp {
     }
 
     fn message_filter(&self, io: &Io) -> MessageFilter {
-        if !self.visible {
+        if !self.visible && !self.ai_win_open {
+            if io.want_capture_mouse {
+                return MessageFilter::InputMouse | MessageFilter::InputRaw;
+            }
             return MessageFilter::empty();
         }
         let mut f = MessageFilter::empty();
