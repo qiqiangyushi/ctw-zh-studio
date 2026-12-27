@@ -1,0 +1,400 @@
+//! 本机 AI / 配方桥接客户端（纯标准库，零新依赖，不阻塞 D3D11 渲染线程）。
+//! 对接仅监听 127.0.0.1:18765 的 ctw_http_bridge.py；桥接未启动时给出中文提示，绝不卡顿或闪退。
+//! 可单独测试：rustc --edition=2021 --test overlay/src/ai_bridge.rs
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+pub const BRIDGE_ADDR: &str = "127.0.0.1:18765";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_RESP_BYTES: usize = 128 * 1024;
+const MAX_DISPLAY_CHARS: usize = 3500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeMode {
+    Recipe,
+    AskAi,
+}
+
+pub struct BridgeState {
+    pub query: String,
+    pub output: String,
+    pub status: String,
+    pub busy: bool,
+    pending: Arc<Mutex<Option<Result<String, String>>>>,
+}
+
+impl BridgeState {
+    pub fn new() -> Self {
+        Self {
+            query: String::new(),
+            output: "点上方快捷词，或输入中文名/英文ID后点「查本机配方」或「问 AI」。\n需先运行本机 start_ai_bridge.bat（仅监听 127.0.0.1:18765）。".to_string(),
+            status: "就绪（本机桥接未调用）".to_string(),
+            busy: false,
+            pending: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// 每帧非阻塞轮询后台线程结果。
+    pub fn poll(&mut self) {
+        if !self.busy {
+            return;
+        }
+        let Ok(mut guard) = self.pending.try_lock() else {
+            return;
+        };
+        if let Some(res) = guard.take() {
+            self.busy = false;
+            match res {
+                Ok(text) => {
+                    self.output = text;
+                    self.status = "已完成".to_string();
+                }
+                Err(err) => {
+                    self.output = err;
+                    self.status = "请求失败（未卡顿）".to_string();
+                }
+            }
+        }
+    }
+
+    /// 启动异步后台请求（不会阻塞渲染帧）。
+    pub fn trigger(&mut self, mode: BridgeMode, query: String) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            self.status = "请先输入关键词或问题".to_string();
+            return;
+        }
+        if self.busy {
+            self.status = "上一条请求仍在处理中，请稍候".to_string();
+            return;
+        }
+        self.query = q.clone();
+        self.busy = true;
+        self.status = match mode {
+            BridgeMode::Recipe => "正在查本机 1,833 条配方...".to_string(),
+            BridgeMode::AskAi => "正在查证本机 XML 并询问 AI...".to_string(),
+        };
+        let slot = Arc::clone(&self.pending);
+        thread::spawn(move || {
+            let res = perform_request(mode, &q);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(res);
+            }
+        });
+    }
+}
+
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
+    match mode {
+        BridgeMode::Recipe => {
+            let path = format!("/recipe?q={}", percent_encode(query));
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        }
+        BridgeMode::AskAi => {
+            let esc = json_escape(query);
+            let body = format!("{{\"question\":\"{esc}\",\"keyword\":\"{esc}\"}}");
+            format!(
+                "POST /ask HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
+    }
+}
+
+fn split_http_body(raw: &[u8]) -> Result<(u16, String), String> {
+    let sep = b"\r\n\r\n";
+    let Some(pos) = raw.windows(4).position(|w| w == sep) else {
+        return Err("本机桥接返回格式异常（缺少 HTTP 头分隔）。".to_string());
+    };
+    let head = String::from_utf8_lossy(&raw[..pos]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = String::from_utf8_lossy(&raw[pos + 4..]).to_string();
+    Ok((status, body))
+}
+
+fn perform_request(mode: BridgeMode, query: &str) -> Result<String, String> {
+    let addr: SocketAddr = BRIDGE_ADDR
+        .parse()
+        .map_err(|_| "无效的本机桥接地址。".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| {
+        "未检测到本机桥接服务（127.0.0.1:18765）。\n请先双击运行 011-McpAiBridge\\work\\start_ai_bridge.bat，再回来点查询。\n（桥接未启动不会影响游戏运行，也不会卡顿。）".to_string()
+    })?;
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let req = build_http_request(mode, query);
+    stream
+        .write_all(&req)
+        .map_err(|_| "发送请求到本机桥接失败。".to_string())?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() >= MAX_RESP_BYTES {
+                    break;
+                }
+            }
+            Err(_) => {
+                if buf.is_empty() {
+                    return Err("等待本机桥接回应超时（请检查桥接窗口或 API 网络）。".to_string());
+                }
+                break;
+            }
+        }
+    }
+    let (status, body) = split_http_body(&buf)?;
+    if status < 200 || status >= 300 {
+        return Err(format!("本机桥接返回错误（HTTP {status}）：\n{}", truncate_chars(&body, 600)));
+    }
+    Ok(format_bridge_response(mode, &body))
+}
+
+/// 轻量提取 JSON 字符串值（兼容转义 \n / \" / \\），避免引入 serde_json 依赖。
+pub fn extract_json_str(src: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut rest = src;
+    while let Some(kpos) = rest.find(&needle) {
+        let after_key = rest[kpos + needle.len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let v = after_colon.trim_start();
+            if let Some(s) = v.strip_prefix('"') {
+                return parse_json_string_literal(s);
+            }
+        }
+        rest = &rest[kpos + needle.len()..];
+    }
+    None
+}
+
+fn parse_json_string_literal(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push_str("\n…（内容过长已截断）");
+    out
+}
+
+/// 将桥接返回的 JSON 转为游戏内适合 22px 阅读的纯文本。
+pub fn format_bridge_response(mode: BridgeMode, body: &str) -> String {
+    if mode == BridgeMode::AskAi {
+        if let Some(ans) = extract_json_str(body, "content") {
+            let mut out = format!("【AI 回答】\n{ans}\n");
+            if let Some(nm) = extract_json_str(body, "name") {
+                out.push_str(&format!("\n【首条本机 XML 证据】{nm}"));
+            }
+            return truncate_chars(&out, MAX_DISPLAY_CHARS);
+        }
+        if let Some(reason) = extract_json_str(body, "reason") {
+            let mut out = format!("【纯本地模式】未调远程 AI：{reason}\n\n【本机 XML 真实证据】\n");
+            out.push_str(&format_recipe_compact(body));
+            return truncate_chars(&out, MAX_DISPLAY_CHARS);
+        }
+    }
+    truncate_chars(&format_recipe_compact(body), MAX_DISPLAY_CHARS)
+}
+
+fn format_recipe_compact(body: &str) -> String {
+    // 尽量抽出核心可读字段；如无匹配直接展示精简 JSON。
+    let mut lines = Vec::new();
+    if let Some(cnt_pos) = body.find("\"match_count\"") {
+        let slice = &body[cnt_pos..];
+        if let Some(colon) = slice.find(':') {
+            let num: String = slice[colon + 1..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !num.is_empty() {
+                lines.push(format!("命中配方数：{num}"));
+            }
+        }
+    }
+    if body.contains("\"unique_single_source\": true") || body.contains("\"unique_single_source\":true") {
+        lines.push("⚠ 唯一来源提示：不可合成，全游戏仅 1 处掉落！".to_string());
+    }
+    // 摘录关键 JSON 行，去掉纯括号噪音，让 22px 面板清爽可读。
+    for raw in body.lines() {
+        let t = raw.trim();
+        if t.is_empty() || matches!(t, "{" | "}" | "}," | "[" | "]" | "],") {
+            continue;
+        }
+        if t.starts_with("\"total_recipes_indexed\"")
+            || t.starts_with("\"query\"")
+            || t.starts_with("\"match_count\"")
+            || t.starts_with("\"file\"")
+            || t.starts_with("\"pak\"")
+        {
+            continue;
+        }
+        let cleaned = t
+            .replace("\"id\":", "ID:")
+            .replace("\"name\":", "名称:")
+            .replace("\"station\":", "做工台:")
+            .replace("\"produce\":", "产出:")
+            .replace("\"group\":", "组:")
+            .replace("\"craftable\":", "可合成:")
+            .replace("\"slot\":", "格:")
+            .replace("\"source_id\":", "来源:")
+            .replace("\"source_type\":", "类型:")
+            .replace("\"drop_source_count\":", "掉落处数:")
+            .replace("\"direct_drop_sources_count\":", "直接掉落处数:")
+            .replace("\"ingredients\":", "材料:")
+            .replace("\"non_craftable_materials\":", "不可合成原料:")
+            .replace("\"direct_drop_sources_sample\":", "掉落示例:")
+            .replace("\"raw\":", "原始掉落:")
+            .replace(['"', ','], "")
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() && cleaned != "{" && cleaned != "}" && cleaned != "[" && cleaned != "]" {
+            lines.push(cleaned);
+        }
+    }
+    if lines.is_empty() {
+        body.to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_chinese_and_escapes_json() {
+        let enc = percent_encode("钓鱼竿");
+        assert!(enc.starts_with('%') && enc.contains("E9"));
+        assert_eq!(percent_encode("jet_pack-1.0"), "jet_pack-1.0");
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn builds_valid_http_requests() {
+        let r = String::from_utf8(build_http_request(BridgeMode::Recipe, "jet_pack")).unwrap();
+        assert!(r.starts_with("GET /recipe?q=jet_pack HTTP/1.1\r\n"));
+        let a = String::from_utf8(build_http_request(BridgeMode::AskAi, "喷气背包 \"?\"")).unwrap();
+        assert!(a.starts_with("POST /ask HTTP/1.1\r\n"));
+        assert!(a.contains("\\\"?\\\""));
+    }
+
+    #[test]
+    fn splits_http_and_parses_json_strings() {
+        let (code, body) = split_http_body(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, "{}");
+        let j = r#"{"content":"第一行\n50% \"重点\""}"#;
+        assert_eq!(extract_json_str(j, "content").unwrap(), "第一行\n50% \"重点\"");
+    }
+
+    #[test]
+    fn formats_recipe_and_offline_ai_fallback() {
+        let body = r#"{
+  "match_count": 1,
+  "results": [
+    {
+      "id": "alien_gun_magnetic_resonator",
+      "name": "磁谐振器",
+      "craftable": false,
+      "unique_single_source": true
+    }
+  ]
+}"#;
+        let out = format_bridge_response(BridgeMode::Recipe, body);
+        assert!(out.contains("命中配方数：1"));
+        assert!(out.contains("唯一来源提示"));
+        assert!(out.contains("磁谐振器"));
+
+        let ask_body = r#"{"evidence":{"match_count":1,"results":[{"name":"喷气背包"}]},"llm":{"ok":false,"reason":"api_key_missing: 未设置密钥"}}"#;
+        let out2 = format_bridge_response(BridgeMode::AskAi, ask_body);
+        assert!(out2.contains("纯本地模式") && out2.contains("喷气背包"));
+    }
+
+    #[test]
+    fn unicode_escape_decoded() {
+        assert_eq!(extract_json_str(r#"{"name":"\u9493\u9c7c\u7aff"}"#, "name").unwrap(), "钓鱼竿");
+    }
+}

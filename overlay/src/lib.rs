@@ -1,3 +1,4 @@
+mod ai_bridge;
 mod game_api;
 mod guide;
 mod pdb;
@@ -29,10 +30,12 @@ use crate::game_api::{
     GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
     PORTAL_BLOCK_COUNT,
 };
+use crate::ai_bridge::{BridgeMode, BridgeState};
 use crate::guide::{GuideState, Page, SECTION_TITLES};
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 use crate::smart_ai::{
-    install_smart_ai_hook, note_frame_dt, read_stats as read_smart_ai_stats, SMART_AI_ENABLED,
+    install_smart_ai_hook, note_frame_dt, read_skill_policy_label,
+    read_stats as read_smart_ai_stats, AI_SKILL_LOW_HP_RETREAT, AI_SKILL_POLICY, SMART_AI_ENABLED,
     SMART_AI_IGNORE_WALLS, SMART_AI_RADIUS_TILES, TASK_SHORT_EXCLUDE,
 };
 
@@ -94,11 +97,21 @@ fn log_line(msg: &str) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelTab {
+    Console,
+    Guide,
+    Ai,
+    Policy,
+}
+
 struct OverlayApp {
     visible: bool,
     f8_was_down: bool,
     f7_was_down: bool,
     frame_count: u64,
+    panel_tab: PanelTab,
+    ai_bridge: BridgeState,
     pdb_report: PdbScanReport,
     filter_text: String,
     show_core_only: bool,
@@ -186,6 +199,8 @@ impl OverlayApp {
             free_dig_machine: fdm,
             status_line: "v0.2.15 就绪（智能寻敌回退原版 + 任务防拉黑短冷却 1.5s）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
+            panel_tab: PanelTab::Console,
+            ai_bridge: BridgeState::new(),
             guide: GuideState::new(),
         }
     }
@@ -324,10 +339,7 @@ impl OverlayApp {
             .size([0.0, 0.0])
             .border(true)
             .build(|| {
-                ui.text_disabled(format!(
-                    "来源：{}（首次打开或点“刷新”时读取）",
-                    guide::GUIDE_REL_PATH
-                ));
+                ui.text_disabled("来源：guide/guide.txt（点「刷新」重读）");
                 if let Some(text) = self.guide.current_text() {
                     ui.separator();
                     ui.text_wrapped(text);
@@ -348,6 +360,92 @@ impl OverlayApp {
         if retry_clicked {
             self.guide.request_refresh();
         }
+    }
+
+    fn draw_ai_panel(&mut self, ui: &Ui) {
+        self.ai_bridge.poll();
+        ui.text_disabled("本机 1,833 条 XML 配方秒查 + 任意 OpenAI API（仅连 127.0.0.1:18765，不卡帧）");
+        let mut quick_q: Option<&'static str> = None;
+        for (idx, q) in ["钓鱼竿", "喷气背包", "磁谐振器", "外星电池", "空间传送机"]
+            .iter()
+            .enumerate()
+        {
+            if idx > 0 {
+                ui.same_line();
+            }
+            if ui.button(*q) {
+                quick_q = Some(*q);
+            }
+        }
+        let _w = ui.push_item_width(420.0);
+        ui.input_text("##ai_query", &mut self.ai_bridge.query)
+            .hint("输入中文名、英文 ID 或问题，如 喷气背包怎么做")
+            .build();
+        drop(_w);
+        ui.same_line();
+        if ui.button("查本机配方") {
+            let q = self.ai_bridge.query.clone();
+            self.ai_bridge.trigger(BridgeMode::Recipe, q);
+        }
+        ui.same_line();
+        if ui.button("问 AI") {
+            let q = self.ai_bridge.query.clone();
+            self.ai_bridge.trigger(BridgeMode::AskAi, q);
+        }
+        if let Some(q) = quick_q {
+            self.ai_bridge.trigger(BridgeMode::Recipe, q.to_string());
+        }
+        ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.ai_bridge.status);
+        ui.separator();
+        ui.child_window("ai_output")
+            .size([0.0, 0.0])
+            .border(true)
+            .build(|| {
+                ui.text_wrapped(&self.ai_bridge.output);
+            });
+    }
+
+    fn draw_policy_panel(&mut self, ui: &Ui) {
+        ui.text_colored([0.98, 0.72, 0.30, 1.0], "矮人 AI 策略技能（实时作用于 Worker::GetEnemy 钩子）");
+        ui.separator();
+        let cur = AI_SKILL_POLICY.load(Ordering::Relaxed);
+        let items: [(u32, &str, &str); 4] = [
+            (0, "默认均衡", "庇护所内与 Boss 适度优先，防扎堆。"),
+            (1, "守门护家", "强优先攻击闯入庇护所范围的敌人，不追远怪。"),
+            (2, "集火探索者", "超高优先级集火 alien_explorer（唯一必掉磁谐振器）。"),
+            (3, "优先斩杀残血", "按敌人剩余血量加权，快速收割减员。"),
+        ];
+        for (id, label, desc) in items {
+            let btn_lbl = if cur == id {
+                format!("【已启用】{label}##pol_{id}")
+            } else {
+                format!("启用 {label}##pol_{id}")
+            };
+            if ui.button(btn_lbl) {
+                AI_SKILL_POLICY.store(id, Ordering::Relaxed);
+                SMART_AI_ENABLED.store(true, Ordering::Relaxed);
+            }
+            ui.same_line();
+            ui.text_disabled(desc);
+        }
+        ui.separator();
+        let mut retreat = AI_SKILL_LOW_HP_RETREAT.load(Ordering::Relaxed);
+        if ui.checkbox("低血暂避（矮人血量 < 30% 时不主动追怪）", &mut retreat) {
+            AI_SKILL_LOW_HP_RETREAT.store(retreat, Ordering::Relaxed);
+        }
+        let st = read_smart_ai_stats();
+        ui.separator();
+        ui.text_wrapped(format!(
+            "当前策略：{} | 智能寻敌：{} | 敌人：{} | 已分配目标：{} | 低血避战累计：{} | 任务短冷却缩短：{}",
+            read_skill_policy_label(),
+            if SMART_AI_ENABLED.load(Ordering::Relaxed) { "开" } else { "关" },
+            st.enemies,
+            st.assigned_targets,
+            st.retreat_skips,
+            st.exclude_shortened
+        ));
+        ui.spacing();
+        ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
 }
 
@@ -416,30 +514,61 @@ impl ImguiRenderLoop for OverlayApp {
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
             .build(|| {
-                let mut switch_to_guide = false;
-                let mut switch_to_console = false;
+                let mut next_tab: Option<PanelTab> = None;
                 let mut reload_clicked = false;
-                if self.guide.page == Page::Console {
+                if self.panel_tab == PanelTab::Console {
                     if ui.button("攻略速查") {
-                        switch_to_guide = true;
+                        next_tab = Some(PanelTab::Guide);
+                    }
+                    ui.same_line();
+                    if ui.button("搜配方 / 问 AI") {
+                        next_tab = Some(PanelTab::Ai);
+                    }
+                    ui.same_line();
+                    if ui.button("AI 策略") {
+                        next_tab = Some(PanelTab::Policy);
                     }
                     ui.separator();
                 } else {
                     if ui.button("返回控制台") {
-                        switch_to_console = true;
+                        next_tab = Some(PanelTab::Console);
                     }
-                    ui.same_line();
-                    if ui.button("刷新") {
-                        reload_clicked = true;
+                    if self.panel_tab != PanelTab::Guide {
+                        ui.same_line();
+                        if ui.button("攻略速查##nav_g") {
+                            next_tab = Some(PanelTab::Guide);
+                        }
                     }
-                    ui.same_line();
-                    if let Some(msg) = self.guide.status_message() {
-                        ui.text_colored([0.98, 0.55, 0.35, 1.0], &msg);
+                    if self.panel_tab != PanelTab::Ai {
+                        ui.same_line();
+                        if ui.button("搜配方 / 问 AI##nav_a") {
+                            next_tab = Some(PanelTab::Ai);
+                        }
+                    }
+                    if self.panel_tab != PanelTab::Policy {
+                        ui.same_line();
+                        if ui.button("AI 策略##nav_p") {
+                            next_tab = Some(PanelTab::Policy);
+                        }
+                    }
+                    if self.panel_tab == PanelTab::Guide {
+                        ui.same_line();
+                        if ui.button("刷新") {
+                            reload_clicked = true;
+                        }
+                        ui.same_line();
+                        if let Some(msg) = self.guide.status_message() {
+                            ui.text_colored([0.98, 0.55, 0.35, 1.0], &msg);
+                        }
                     }
                     ui.separator();
                 }
-                if self.guide.page == Page::Guide {
+                if self.panel_tab == PanelTab::Guide {
                     self.draw_guide(ui);
+                } else if self.panel_tab == PanelTab::Ai {
+                    self.draw_ai_panel(ui);
+                } else if self.panel_tab == PanelTab::Policy {
+                    self.draw_policy_panel(ui);
                 } else {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
                 if self.workers_hp_cache_frame == 0
@@ -946,11 +1075,13 @@ impl ImguiRenderLoop for OverlayApp {
                     hide_clicked = true;
                 }
                 }
-                if switch_to_guide {
-                    self.guide.open_guide();
-                }
-                if switch_to_console {
-                    self.guide.back_to_console();
+                if let Some(t) = next_tab {
+                    self.panel_tab = t;
+                    if t == PanelTab::Guide {
+                        self.guide.open_guide();
+                    } else {
+                        self.guide.back_to_console();
+                    }
                 }
                 if reload_clicked {
                     self.guide.request_refresh();

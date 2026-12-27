@@ -23,8 +23,8 @@ jobs:
         with:
           workspaces: overlay
 
-      - name: Test guide parser and cached reload (i686)
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/ctw-f8-guide-009'
+      - name: Test guide parser and AI bridge client (i686)
+        if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/feature/ctw-f8-guide-009' || github.ref == 'refs/heads/feature/ctw-f8-ai-012')
         shell: pwsh
         run: |
           $testExe = Join-Path $env:RUNNER_TEMP "ctw-guide-tests.exe"
@@ -32,6 +32,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $testExe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path "overlay/src/ai_bridge.rs") {
+            $aiExe = Join-Path $env:RUNNER_TEMP "ctw-ai-bridge-tests.exe"
+            rustc --edition=2021 --test overlay/src/ai_bridge.rs --target i686-pc-windows-msvc -o $aiExe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $aiExe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build 32-bit x86 D3D11 overlay DLL
         run: cargo build --release --target i686-pc-windows-msvc --manifest-path overlay/Cargo.toml

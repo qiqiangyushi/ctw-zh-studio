@@ -76,6 +76,11 @@ pub static SMART_AI_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static SMART_AI_IGNORE_WALLS: AtomicBool = AtomicBool::new(false);
 pub static SMART_AI_RADIUS_TILES: AtomicI32 = AtomicI32::new(16);
 pub static TASK_SHORT_EXCLUDE: AtomicBool = AtomicBool::new(true);
+/// 矮人 AI 策略技能：0=默认均衡, 1=守门护家, 2=集火探索者(刷磁谐振器), 3=优先斩杀残血
+pub static AI_SKILL_POLICY: AtomicU32 = AtomicU32::new(0);
+/// 低血暂避：矮人当前血量 < 30% 时不主动追击新敌人
+pub static AI_SKILL_LOW_HP_RETREAT: AtomicBool = AtomicBool::new(false);
+static RETREAT_SKIP_COUNT: AtomicU32 = AtomicU32::new(0);
 static EXCLUDE_SHORTENED_COUNT: AtomicU32 = AtomicU32::new(0);
 static SMART_AI_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static EMA_FPS_X10: AtomicU32 = AtomicU32::new(600);
@@ -96,6 +101,8 @@ struct EnemySnap {
     cell: [i32; 2],
     in_shelter: bool,
     is_boss: bool,
+    is_explorer: bool,
+    hp_ratio: f32,
 }
 
 struct SmartAiState {
@@ -128,6 +135,17 @@ pub struct SmartAiStats {
     pub assigned_targets: u32,
     pub lock_count: u32,
     pub exclude_shortened: u32,
+    pub retreat_skips: u32,
+    pub policy_label: &'static str,
+}
+
+pub fn read_skill_policy_label() -> &'static str {
+    match AI_SKILL_POLICY.load(Ordering::Relaxed) {
+        1 => "守门护家",
+        2 => "集火探索者（磁谐振器）",
+        3 => "优先斩杀残血",
+        _ => "默认均衡",
+    }
 }
 
 pub fn read_stats() -> SmartAiStats {
@@ -144,6 +162,8 @@ pub fn read_stats() -> SmartAiStats {
         assigned_targets: LAST_ASSIGNED_CNT.load(Ordering::Relaxed),
         lock_count: LOCK_COUNT.load(Ordering::Relaxed),
         exclude_shortened: EXCLUDE_SHORTENED_COUNT.load(Ordering::Relaxed),
+        retreat_skips: RETREAT_SKIP_COUNT.load(Ordering::Relaxed),
+        policy_label: read_skill_policy_label(),
     }
 }
 
@@ -218,17 +238,21 @@ unsafe fn creature_has_id(base: usize, creature: usize, id: u32) -> bool {
     f((creature + OFF_CREATURE_BATTLE_ENTITY) as *const c_void, id)
 }
 
-unsafe fn read_creature_hp(base: usize, c: usize) -> Option<f32> {
+unsafe fn read_creature_hp_pair(base: usize, c: usize) -> Option<(f32, f32)> {
     let be = (c + OFF_CREATURE_BATTLE_ENTITY) as *const c_void;
     let get_hp: GetHealtFn = std::mem::transmute(base + RVA_BATTLE_GET_HEALT);
     let get_mx: GetHealtFn = std::mem::transmute(base + RVA_BATTLE_GET_HEALT_MAX);
     let hp = get_hp(be);
     let mx = get_mx(be);
     if hp.is_finite() && mx.is_finite() && mx > 0.1 && mx < 100_000.0 {
-        Some(hp)
+        Some((hp, mx))
     } else {
         None
     }
+}
+
+unsafe fn read_creature_hp(base: usize, c: usize) -> Option<f32> {
+    read_creature_hp_pair(base, c).map(|(hp, _)| hp)
 }
 
 unsafe fn is_creature_still_live(base: usize, target: usize) -> bool {
@@ -413,16 +437,18 @@ unsafe fn refresh_snapshot_if_stale(base: usize, st: &mut SmartAiState) -> i32 {
         let Some((cx, cy)) = get_transform_pos(base, c_tf) else {
             continue;
         };
-        let Some(hp) = read_creature_hp(base, c) else {
+        let Some((hp, max_hp)) = read_creature_hp_pair(base, c) else {
             continue;
         };
         if hp <= 0.0 {
             continue;
         }
+        let hp_ratio = (hp / max_hp).clamp(0.0, 1.0);
         let in_shelter = shelter
             .map(|(x0, y0, x1, y1)| cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1)
             .unwrap_or(false);
         let is_boss = cname.as_deref().map(|n| n.contains("boss")).unwrap_or(false);
+        let is_explorer = cname.as_deref().map(|n| n == "alien_explorer").unwrap_or(false);
         let cell = [(cx / PX_PER_TILE) as i32, (cy / PX_PER_TILE) as i32];
         st.enemies.push(EnemySnap {
             ptr: c,
@@ -431,6 +457,8 @@ unsafe fn refresh_snapshot_if_stale(base: usize, st: &mut SmartAiState) -> i32 {
             cell,
             in_shelter,
             is_boss,
+            is_explorer,
+            hp_ratio,
         });
     }
 
@@ -496,6 +524,16 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
         return std::ptr::null_mut();
     }
 
+    // 技能开关：低血暂避（HP < 30% 时不主动索敌冲锋）
+    if AI_SKILL_LOW_HP_RETREAT.load(Ordering::Relaxed) {
+        if let Some((hp, max_hp)) = read_creature_hp_pair(base, w) {
+            if hp / max_hp < 0.30 {
+                RETREAT_SKIP_COUNT.fetch_add(1, Ordering::Relaxed);
+                return std::ptr::null_mut();
+            }
+        }
+    }
+
     let self_cell = *((w + OFF_WORKER_CELL) as *const [i32; 2]);
     let can_siege: WorkerCanSiegeFn = std::mem::transmute(base + RVA_WORKER_CAN_SIEGE);
     if !can_siege(this, &self_cell) {
@@ -537,11 +575,18 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
             let assigned = st.enemy_assigned.get(&e.ptr).copied().unwrap_or(0);
             let other = if is_cur { assigned.saturating_sub(1) } else { assigned };
             let mut s = d2 + other as f32 * CROWD_PENALTY_SQ;
+            let policy = AI_SKILL_POLICY.load(Ordering::Relaxed);
             if e.in_shelter {
-                s *= 0.70;
+                s *= if policy == 1 { 0.35 } else { 0.70 };
             }
             if e.is_boss {
                 s *= 0.75;
+            }
+            if policy == 2 && e.is_explorer {
+                s *= 0.12;
+            }
+            if policy == 3 {
+                s *= 0.35 + 0.65 * e.hp_ratio;
             }
             if is_cur {
                 prev_score = Some(s);
