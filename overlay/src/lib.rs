@@ -429,8 +429,8 @@ impl OverlayApp {
             return;
         }
         let ds = ui.io().display_size;
-        let win_w = 470.0;
-        let win_h = 520.0;
+        let win_w = 530.0;
+        let win_h = 540.0;
         let def_x = (ds[0] - win_w - 96.0).max(20.0);
         let def_y = 90.0f32.min((ds[1] - win_h - 20.0).max(20.0));
 
@@ -446,11 +446,31 @@ impl OverlayApp {
             .size([win_w, win_h], Condition::FirstUseEver)
             .build(|| {
                 let _cb = ui.push_style_color(imgui::StyleColor::Button, [0.72, 0.36, 0.08, 1.0]);
-                if ui.button_with_size("看屏幕问 AI（免打字 · 自动隐身截屏）", [-1.0, 38.0]) {
+                if ui.button_with_size("看屏幕问 AI（或双击 V）", [310.0, 38.0]) {
                     let q = self.ai_bridge.query.clone();
                     self.ai_bridge.trigger(BridgeMode::AskScreen, q);
                 }
                 drop(_cb);
+                ui.same_line();
+                let voice_lbl = if self.ai_bridge.recording {
+                    "● 说完发送"
+                } else {
+                    "语音提问"
+                };
+                let vcol = if self.ai_bridge.recording {
+                    [0.78, 0.18, 0.16, 1.0]
+                } else {
+                    [0.24, 0.42, 0.28, 1.0]
+                };
+                let _cv = ui.push_style_color(imgui::StyleColor::Button, vcol);
+                if ui.button_with_size(voice_lbl, [-1.0, 38.0]) {
+                    if self.ai_bridge.recording {
+                        self.ai_bridge.trigger(BridgeMode::VoiceStopAsk, String::new());
+                    } else {
+                        self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
+                    }
+                }
+                drop(_cv);
 
                 let mut quick_q: Option<&'static str> = None;
                 for (idx, q) in ["钓鱼竿", "喷气背包", "磁谐振器", "外星电池", "空间传送机"]
@@ -478,9 +498,9 @@ impl OverlayApp {
                     });
 
                 ui.spacing();
-                let _wi = ui.push_item_width(-162.0);
+                let _wi = ui.push_item_width(-226.0);
                 ui.input_text("##ai_chat_in", &mut self.ai_bridge.query)
-                    .hint("问任务/攻略，或输物品名...")
+                    .hint("继续追问，或输物品名...")
                     .build();
                 drop(_wi);
                 ui.same_line();
@@ -492,6 +512,10 @@ impl OverlayApp {
                 if ui.button("发送") {
                     let q = self.ai_bridge.query.clone();
                     self.ai_bridge.trigger(BridgeMode::AskAi, q);
+                }
+                ui.same_line();
+                if ui.button("清空") {
+                    self.ai_bridge.trigger(BridgeMode::ChatClear, String::new());
                 }
                 ui.text_disabled(&self.ai_bridge.status);
             });

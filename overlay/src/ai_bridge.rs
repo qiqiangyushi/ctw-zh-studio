@@ -21,6 +21,9 @@ pub enum BridgeMode {
     Recipe,
     AskAi,
     AskScreen,
+    ChatClear,
+    VoiceStart,
+    VoiceStopAsk,
 }
 
 pub struct BridgeState {
@@ -28,6 +31,7 @@ pub struct BridgeState {
     pub output: String,
     pub status: String,
     pub busy: bool,
+    pub recording: bool,
     pub hide_until: Option<Instant>,
     pending: Arc<Mutex<Option<Result<String, String>>>>,
 }
@@ -36,9 +40,10 @@ impl BridgeState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            output: "点上方「看屏幕问 AI」可免打字识别当前画面；\n或在底部输入问题/物品名点「查配方」或「发送」。".to_string(),
+            output: "点上方「看屏幕问 AI」（或双击 V）免打字识图；\n点「语音提问」对着麦克风说话自动问屏幕；\n底部可直接继续追问，点「清空」重置对话记忆。".to_string(),
             status: "就绪".to_string(),
             busy: false,
+            recording: false,
             hide_until: None,
             pending: Arc::new(Mutex::new(None)),
         }
@@ -77,14 +82,18 @@ impl BridgeState {
         }
     }
 
-    /// 启动异步后台请求（不会阻塞渲染帧；AskScreen 不污染输入框且先隐身 0.1s 保证截屏纯净）。
+    /// 启动异步后台请求（不会阻塞渲染帧；AskScreen / VoiceStopAsk 先隐身 0.22s 保证截屏纯净）。
     pub fn trigger(&mut self, mode: BridgeMode, query: String) {
         let q = query.trim().to_string();
-        if q.is_empty() && mode != BridgeMode::AskScreen {
+        let no_query_needed = matches!(
+            mode,
+            BridgeMode::AskScreen | BridgeMode::ChatClear | BridgeMode::VoiceStart | BridgeMode::VoiceStopAsk
+        );
+        if q.is_empty() && !no_query_needed {
             self.status = "请先输入关键词或问题".to_string();
             return;
         }
-        if self.busy {
+        if self.busy && mode != BridgeMode::VoiceStopAsk {
             self.status = "上一条请求仍在处理中，请稍候".to_string();
             return;
         }
@@ -93,7 +102,7 @@ impl BridgeState {
         } else {
             q
         };
-        if mode != BridgeMode::AskScreen {
+        if !no_query_needed {
             self.query = req_q.clone();
         }
         self.busy = true;
@@ -104,10 +113,20 @@ impl BridgeState {
                 self.hide_until = Some(Instant::now() + Duration::from_millis(CAPTURE_HIDE_MS));
                 "正在截屏识图分析...".to_string()
             }
+            BridgeMode::ChatClear => "正在清空追问记忆...".to_string(),
+            BridgeMode::VoiceStart => {
+                self.recording = true;
+                "录音中…说完再点一次发送".to_string()
+            }
+            BridgeMode::VoiceStopAsk => {
+                self.recording = false;
+                self.hide_until = Some(Instant::now() + Duration::from_millis(CAPTURE_HIDE_MS));
+                "正在本地识别语音并问屏幕...".to_string()
+            }
         };
         let slot = Arc::clone(&self.pending);
         thread::spawn(move || {
-            if mode == BridgeMode::AskScreen {
+            if matches!(mode, BridgeMode::AskScreen | BridgeMode::VoiceStopAsk) {
                 thread::sleep(Duration::from_millis(CAPTURE_DELAY_MS));
             }
             let res = perform_request(mode, &req_q);
@@ -175,6 +194,22 @@ fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
             let body = format!("{{\"question\":\"{esc}\",\"capture_screen\":true}}");
             format!(
                 "POST /ask_screen HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
+        BridgeMode::ChatClear => format!(
+            "POST /chat_clear HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .into_bytes(),
+        BridgeMode::VoiceStart => format!(
+            "POST /voice/start HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .into_bytes(),
+        BridgeMode::VoiceStopAsk => {
+            let body = "{\"capture_screen\":true}";
+            format!(
+                "POST /voice/stop_ask HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .into_bytes()
@@ -298,10 +333,33 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// 将桥接返回的 JSON 转为游戏内适合 22px 阅读的纯文本。
 pub fn format_bridge_response(mode: BridgeMode, body: &str) -> String {
-    if matches!(mode, BridgeMode::AskAi | BridgeMode::AskScreen) {
+    if mode == BridgeMode::ChatClear {
+        return "已清空追问记忆和上一张截图缓存。".to_string();
+    }
+    if mode == BridgeMode::VoiceStart {
+        if body.contains("\"ok\": true") || body.contains("\"ok\":true") {
+            return "正在录音…对着麦克风说完后，再点「说完发送」。".to_string();
+        }
+        return extract_json_str(body, "error")
+            .unwrap_or_else(|| "麦克风启动失败。".to_string());
+    }
+    if matches!(mode, BridgeMode::AskAi | BridgeMode::AskScreen | BridgeMode::VoiceStopAsk) {
+        if mode == BridgeMode::VoiceStopAsk && (body.contains("\"ok\": false") || body.contains("\"ok\":false")) {
+            if let Some(err) = extract_json_str(body, "error") {
+                return format!("语音识别提示：{err}");
+            }
+        }
         if let Some(ans) = extract_json_str(body, "content") {
-            let mut out = ans;
-            if mode != BridgeMode::AskScreen {
+            let mut out = if mode == BridgeMode::VoiceStopAsk {
+                if let Some(tr) = extract_json_str(body, "transcript") {
+                    format!("【你说】{tr}\n\n{ans}")
+                } else {
+                    ans
+                }
+            } else {
+                ans
+            };
+            if mode == BridgeMode::AskAi {
                 if let Some(nm) = extract_json_str(body, "name") {
                     out.push_str(&format!("\n\n【关联本机 XML】{nm}"));
                 }
