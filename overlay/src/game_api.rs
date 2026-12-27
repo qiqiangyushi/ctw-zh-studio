@@ -30,6 +30,11 @@ const OFF_WORLD_RES_BEGIN: usize = 0x1C;
 const OFF_WORLD_RES_END: usize = 0x20;
 const OFF_WORLD_MOUSE_X: usize = 0x240;
 const OFF_WORLD_MOUSE_Y: usize = 0x244;
+// Verified offsets inside World (byte-verified in world_state.rs from World::FromViewToWorld RVA 0x00896ED0)
+const OFF_WORLD_VIEW_POS_X: usize = 0x46C;
+const OFF_WORLD_VIEW_POS_Y: usize = 0x470;
+const OFF_WORLD_BLOCK_SIZE: usize = 0x488;
+const OFF_WORLD_BLOCK_SIZE_SCALED: usize = 0x48C;
 const CRAFT_RES_STRIDE: usize = 0x298;
 const OFF_RES_NAME_SSO: usize = 0x04; // MSVC std::string { union[16], size(+0x10), cap(+0x14) }
 const OFF_RES_FLAGS: usize = 0x40;
@@ -844,6 +849,31 @@ pub fn read_world_mouse_pos() -> Option<(i32, i32)> {
     }
 }
 
+/// Byte-verified World::FromViewToWorld (RVA 0x00896ED0, same formula as world_state.rs::read_mouse_world_tile):
+/// world_px = screen_pos / scale - view_pos, tile = floor(world_px / block_size).
+/// The old `mouse / 60` shortcut ignored camera pan (view_pos) & zoom (scale), drifting the spawn tile
+/// by dozens of blocks once the camera moved away from the world origin.
+pub fn read_world_mouse_tile() -> Option<(i32, i32)> {
+    let (world, _) = live_world_ptr()?;
+    let w = world as usize;
+    unsafe {
+        let mx = *((w + OFF_WORLD_MOUSE_X) as *const i32) as f32;
+        let my = *((w + OFF_WORLD_MOUSE_Y) as *const i32) as f32;
+        let view_x = *((w + OFF_WORLD_VIEW_POS_X) as *const f32);
+        let view_y = *((w + OFF_WORLD_VIEW_POS_Y) as *const f32);
+        let bs_i = *((w + OFF_WORLD_BLOCK_SIZE) as *const i32);
+        let bss = *((w + OFF_WORLD_BLOCK_SIZE_SCALED) as *const f32);
+        if !view_x.is_finite() || !view_y.is_finite() || !bss.is_finite() || bs_i <= 0 {
+            return None;
+        }
+        let bs = bs_i as f32;
+        let scale = if bss > 1.0 && (bss / bs).is_finite() { bss / bs } else { 1.0 };
+        let tx = ((mx / scale - view_x) / bs).floor() as i32;
+        let ty = ((my / scale - view_y) / bs).floor() as i32;
+        Some((tx, ty))
+    }
+}
+
 fn live_creatures_slice() -> Option<(*const *mut c_void, usize)> {
     let base = exe_base();
     if base == 0 {
@@ -1183,7 +1213,7 @@ pub fn spawn_monsters_near_shelter(
 
     let sb_opt = read_shelter_bounds();
     let mouse_tile = last_world_tile.or_else(|| {
-        read_world_mouse_pos().map(|(mx, my)| ((mx / 60).max(1), (my / 60).max(1)))
+        read_world_mouse_tile().map(|(tx, ty)| (tx.max(1), ty.max(1)))
     });
 
     let add_fn: AddCreatureFn =
@@ -1252,5 +1282,10 @@ pub fn spawn_monsters_near_shelter(
         }
     }
 
-    Ok(format!("已在{src_label} ({},{}) 召唤 {count} 只 {creature_name}", first_cell.0, first_cell.1))
+    let ohk_warn = if ONE_HIT_KILL.load(Ordering::Relaxed) {
+        "⚠ 全局秒杀开启中：任何>0伤害都会即死（含飞行器直伤/环境伤害），观察召唤结果请先关闭 | "
+    } else {
+        ""
+    };
+    Ok(format!("{ohk_warn}已在{src_label} ({},{}) 召唤 {count} 只 {creature_name}", first_cell.0, first_cell.1))
 }

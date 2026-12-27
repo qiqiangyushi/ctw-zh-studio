@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, V
 use crate::game_api::{
     add_exp, install_game_hooks, note_render_tick, read_daytime, read_game_speed,
     read_monsters_count, read_shelter_bounds, read_warehouse_summary, read_workers_hp_summary,
-    read_world_mouse_pos, restore_all_monsters_hp, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
+    read_world_mouse_pos, read_world_mouse_tile, restore_all_monsters_hp, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
     set_all_workers_damage, set_all_workers_hp, set_all_workers_satiety, set_day_or_night,
     set_draw_houses_debug, set_game_speed, set_mana, set_single_item_count,
     spawn_monsters_near_shelter, ResourceItemRow, ShelterBounds, SpawnMode, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
@@ -377,7 +377,7 @@ impl OverlayApp {
         let f7_down = unsafe { (GetAsyncKeyState(VK_F7 as i32) as u16 & 0x8000) != 0 };
         if f7_down && !self.f7_was_down {
             let (_lbl, mob, cnt) = Self::spawn_preset(self.selected_mob_idx);
-            let live_tile = read_world_mouse_pos().map(|(mx, my)| ((mx / 60).max(2), (my / 60).max(2)));
+            let live_tile = read_world_mouse_tile().map(|(tx, ty)| (tx.max(2), ty.max(2)));
             let r = spawn_monsters_near_shelter(mob, cnt, SpawnMode::Mouse, live_tile);
             self.report(r);
         }
@@ -796,8 +796,8 @@ impl ImguiRenderLoop for OverlayApp {
         note_render_tick();
         note_frame_dt(ui.io().delta_time);
         if !ui.io().want_capture_mouse {
-            if let Some((mx, my)) = read_world_mouse_pos() {
-                self.last_world_tile = Some(((mx / 60).max(2), (my / 60).max(2)));
+            if let Some((tx, ty)) = read_world_mouse_tile() {
+                self.last_world_tile = Some((tx.max(2), ty.max(2)));
                 self.last_screen_pos = Some(ui.io().mouse_pos);
             }
         }
@@ -1143,7 +1143,7 @@ impl ImguiRenderLoop for OverlayApp {
                     ONE_HIT_KILL.store(self.one_hit_kill, Ordering::Relaxed);
                     self.persist();
                     self.status_line = if self.one_hit_kill {
-                        "已开启全局一击秒怪（已记住开关）".to_string()
+                        "已开启全局一击秒怪（⚠ 任何>0伤害都会即死，含环境伤/飞行器直伤；召唤测试请先关闭）".to_string()
                     } else {
                         "已关闭全局一击秒怪（已记住开关）".to_string()
                     };
@@ -1153,6 +1153,12 @@ impl ImguiRenderLoop for OverlayApp {
                     "秒杀：{} 次",
                     OHK_HIT_COUNT.load(Ordering::Relaxed)
                 ));
+                if self.one_hit_kill {
+                    ui.text_colored(
+                        [1.0, 0.35, 0.30, 1.0],
+                        "⚠ 全局秒杀生效中：任何>0伤害都会一击致死生物（含飞行器直伤与任何环境伤害），刷怪观察/守卫调试请先关闭",
+                    );
+                }
 
                 ui.separator();
                 // 6. Boring Machine Zero-Consumption
