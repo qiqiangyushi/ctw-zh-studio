@@ -1,6 +1,7 @@
 mod ai_bridge;
 mod game_api;
 mod guide;
+mod ime_fix;
 mod pdb;
 mod smart_ai;
 
@@ -505,6 +506,10 @@ impl OverlayApp {
                     .enter_returns_true(true)
                     .build();
                 drop(_wi);
+                if ui.is_item_active() {
+                    let rp = ui.item_rect_min();
+                    ime_fix::set_composition_pos(rp[0], rp[1] - 4.0);
+                }
                 if enter_send {
                     let q = self.ai_bridge.query.clone();
                     self.ai_bridge.trigger(BridgeMode::AskAi, q);
@@ -663,6 +668,12 @@ impl ImguiRenderLoop for OverlayApp {
 
     fn render(&mut self, ui: &mut Ui) {
         self.frame_count = self.frame_count.saturating_add(1);
+        if self.frame_count == 30 {
+            let ok = ime_fix::ensure_installed();
+            log_line(&format!("IME WndProc subclass installed={ok}"));
+        }
+        ime_fix::set_input_active((self.visible || self.ai_win_open) && ui.io().want_capture_keyboard);
+        ime_fix::drain_chars(ui.io_mut());
         note_render_tick();
         note_frame_dt(ui.io().delta_time);
         if !ui.io().want_capture_mouse {
