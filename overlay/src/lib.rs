@@ -509,6 +509,7 @@ impl OverlayApp {
                 if ui.is_item_active() {
                     let rp = ui.item_rect_min();
                     ime_fix::set_composition_pos(rp[0], rp[1] - 4.0);
+                    ime_fix::draw_candidate_overlay(ui, rp[0], rp[1] - 6.0);
                 }
                 if enter_send {
                     let q = self.ai_bridge.query.clone();

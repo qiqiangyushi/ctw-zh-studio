@@ -108,6 +108,164 @@ static LAST_COMP_X: AtomicIsize = AtomicIsize::new(-10000);
 static LAST_COMP_Y: AtomicIsize = AtomicIsize::new(-10000);
 static PENDING_CHARS: Mutex<Vec<char>> = Mutex::new(Vec::new());
 
+#[derive(Default, Clone)]
+struct CandidateState {
+    comp: String,
+    items: Vec<String>,
+    selection: usize,
+}
+
+static CAND_STATE: Mutex<CandidateState> = Mutex::new(CandidateState {
+    comp: String::new(),
+    items: Vec::new(),
+    selection: 0,
+});
+
+fn clear_candidates() {
+    if let Ok(mut st) = CAND_STATE.try_lock() {
+        st.comp.clear();
+        st.items.clear();
+        st.selection = 0;
+    }
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let b = buf.get(off..off + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn update_candidates_from_himc(hwnd: isize) -> String {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc == 0 {
+            return " himc=null".to_string();
+        }
+        let need = ImmGetCandidateListW(himc, 0, std::ptr::null_mut(), 0);
+        let info = if need >= 24 && need <= 16384 {
+            let mut buf = vec![0u8; need as usize];
+            let got = ImmGetCandidateListW(himc, 0, buf.as_mut_ptr() as *mut c_void, need);
+            if got >= 24 {
+                let len = (got as usize).min(buf.len());
+                let count = read_u32_le(&buf[..len], 8).unwrap_or(0) as usize;
+                let sel = read_u32_le(&buf[..len], 12).unwrap_or(0) as usize;
+                let page_start = read_u32_le(&buf[..len], 16).unwrap_or(0) as usize;
+                let page_size = read_u32_le(&buf[..len], 20).unwrap_or(9) as usize;
+                let page_len = if page_size == 0 { 9 } else { page_size.min(9) };
+                let start = page_start.min(count);
+                let end = (start + page_len).min(count);
+                let mut items = Vec::with_capacity(end.saturating_sub(start));
+                for i in start..end {
+                    let Some(str_off) = read_u32_le(&buf[..len], 24 + i * 4) else {
+                        break;
+                    };
+                    let off = str_off as usize;
+                    if off >= len {
+                        continue;
+                    }
+                    let mut u16s = Vec::new();
+                    let mut pos = off;
+                    while pos + 1 < len {
+                        let ch = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+                        if ch == 0 {
+                            break;
+                        }
+                        u16s.push(ch);
+                        pos += 2;
+                        if u16s.len() >= 32 {
+                            break;
+                        }
+                    }
+                    if !u16s.is_empty() {
+                        items.push(String::from_utf16_lossy(&u16s));
+                    }
+                }
+                let local_sel = sel.saturating_sub(start).min(items.len().saturating_sub(1));
+                let n = items.len();
+                if let Ok(mut st) = CAND_STATE.try_lock() {
+                    st.items = items;
+                    st.selection = local_sel;
+                }
+                format!(" cand_bytes={} count={} shown={} sel={}", got, count, n, sel)
+            } else {
+                format!(" cand_got={}", got)
+            }
+        } else {
+            format!(" cand_need={}", need)
+        };
+        ImmReleaseContext(hwnd, himc);
+        info
+    }
+}
+
+/// 在 AI 输入框正上方用 ImGui 前景层绘制自绘拼音候选栏（彻底绕过 D3D11 全屏/无边框遮挡原生候选窗）。
+pub fn draw_candidate_overlay(ui: &hudhook::imgui::Ui, anchor_x: f32, anchor_y: f32) {
+    let snap = match CAND_STATE.try_lock() {
+        Ok(st) if !st.items.is_empty() || !st.comp.is_empty() => st.clone(),
+        _ => return,
+    };
+    let line_h = ui.text_line_height_with_spacing();
+    let pad_x = 10.0f32;
+    let pad_y = 6.0f32;
+    let gap = 12.0f32;
+    let labels: Vec<String> = snap
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!("{}.{}", i + 1, w))
+        .collect();
+    let mut row_w = 0.0f32;
+    for (i, lbl) in labels.iter().enumerate() {
+        row_w += ui.calc_text_size(lbl)[0];
+        if i + 1 < labels.len() {
+            row_w += gap;
+        }
+    }
+    let comp_w = if snap.comp.is_empty() {
+        0.0
+    } else {
+        ui.calc_text_size(&snap.comp)[0]
+    };
+    let total_w = row_w.max(comp_w).max(120.0) + pad_x * 2.0;
+    let rows = (if snap.comp.is_empty() { 0 } else { 1 })
+        + (if labels.is_empty() { 0 } else { 1 });
+    let total_h = (rows as f32) * line_h + pad_y * 2.0;
+
+    let ds = ui.io().display_size;
+    let x0 = anchor_x.clamp(8.0, (ds[0] - total_w - 8.0).max(8.0));
+    let mut y0 = anchor_y - total_h;
+    if y0 < 8.0 {
+        y0 = anchor_y + 38.0;
+    }
+
+    let dl = ui.get_foreground_draw_list();
+    let p_min = [x0, y0];
+    let p_max = [x0 + total_w, y0 + total_h];
+    dl.add_rect(p_min, p_max, [0.09, 0.10, 0.13, 0.96])
+        .filled(true)
+        .rounding(6.0)
+        .build();
+    dl.add_rect(p_min, p_max, [0.85, 0.50, 0.18, 0.95])
+        .rounding(6.0)
+        .thickness(1.3)
+        .build();
+
+    let mut cy = y0 + pad_y;
+    if !snap.comp.is_empty() {
+        dl.add_text([x0 + pad_x, cy], [0.98, 0.72, 0.32, 1.0], &snap.comp);
+        cy += line_h;
+    }
+    let mut cx = x0 + pad_x;
+    for (i, lbl) in labels.iter().enumerate() {
+        let col = if i == snap.selection {
+            [1.0, 0.84, 0.30, 1.0]
+        } else {
+            [0.93, 0.91, 0.87, 1.0]
+        };
+        dl.add_text([cx, cy], col, lbl);
+        cx += ui.calc_text_size(lbl)[0] + gap;
+    }
+}
+
 fn ime_log(msg: String) {
     let n = LOG_COUNT.fetch_add(1, Ordering::Relaxed);
     if n < MAX_IME_LOGS {
@@ -186,6 +344,7 @@ pub fn set_input_active(active: bool) {
         GOT_COMP_RESULT.store(false, Ordering::Relaxed);
         LAST_COMP_X.store(-10000, Ordering::Relaxed);
         LAST_COMP_Y.store(-10000, Ordering::Relaxed);
+        clear_candidates();
     }
     if active != prev {
         let hwnd = TARGET_HWND.load(Ordering::Acquire);
@@ -322,42 +481,55 @@ unsafe extern "system" fn ime_wnd_proc(
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_IME_NOTIFY => {
-                // 跳过高频的 0x9 (IMN_SETCANDIDATEPOS) / 0xB (IMN_SETCOMPOSITIONWINDOW) 刷屏，
-                // 重点记录候选框打开/变化/关闭（0x3/0x4/0x5）与候选词数量，判断是否为游戏遮挡还是 TSF 空列表。
-                if matches!(wparam, 0x0003 | 0x0004 | 0x0005 | 0x0008) {
-                    let mut cand_info = String::new();
-                    if matches!(wparam, 0x0004 | 0x0005) {
-                        let himc = ImmGetContext(hwnd);
-                        if himc != 0 {
-                            let need = ImmGetCandidateListW(himc, 0, std::ptr::null_mut(), 0);
-                            if need >= 24 && need <= 16384 {
-                                let mut buf = vec![0u8; need as usize];
-                                let got = ImmGetCandidateListW(
-                                    himc,
-                                    0,
-                                    buf.as_mut_ptr() as *mut c_void,
-                                    need,
-                                );
-                                if got >= 24 {
-                                    let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                                    let sel = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-                                    cand_info = format!(" cand_bytes={} count={} sel={}", got, count, sel);
-                                } else {
-                                    cand_info = format!(" cand_got={}", got);
-                                }
-                            } else {
-                                cand_info = format!(" cand_need={}", need);
-                            }
-                            ImmReleaseContext(hwnd, himc);
-                        }
+                // 实际 Win32 常量：0x3=IMN_CHANGECANDIDATE，0x4=IMN_CLOSECANDIDATE，0x5=IMN_OPENCANDIDATE。
+                match wparam {
+                    0x0003 | 0x0005 => {
+                        let cand_info = update_candidates_from_himc(hwnd);
+                        ime_log(format!("WM_IME_NOTIFY cmd=0x{:X}{}", wparam, cand_info));
                     }
-                    ime_log(format!("WM_IME_NOTIFY cmd=0x{:X}{} ->DefWindowProcW", wparam, cand_info));
+                    0x0004 => {
+                        clear_candidates();
+                        ime_log("WM_IME_NOTIFY cmd=0x4 CLOSECANDIDATE".to_string());
+                    }
+                    0x0008 => {
+                        ime_log("WM_IME_NOTIFY cmd=0x8 SETOPENSTATUS".to_string());
+                    }
+                    _ => {}
                 }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_IME_COMPOSITION => {
                 let has_res = (lparam & GCS_RESULTSTR) != 0;
                 let has_comp = (lparam & GCS_COMPSTR) != 0;
+                if has_comp {
+                    let himc = ImmGetContext(hwnd);
+                    if himc != 0 {
+                        let clen = ImmGetCompositionStringW(
+                            himc,
+                            GCS_COMPSTR as u32,
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        if clen > 0 && clen <= 1024 {
+                            let mut cbuf = vec![0u16; (clen as usize) / 2];
+                            let cgot = ImmGetCompositionStringW(
+                                himc,
+                                GCS_COMPSTR as u32,
+                                cbuf.as_mut_ptr() as *mut c_void,
+                                clen as u32,
+                            );
+                            if cgot > 0 {
+                                let valid = (cgot as usize / 2).min(cbuf.len());
+                                let comp_text = String::from_utf16_lossy(&cbuf[..valid]);
+                                if let Ok(mut st) = CAND_STATE.try_lock() {
+                                    st.comp = comp_text;
+                                }
+                            }
+                        }
+                        ImmReleaseContext(hwnd, himc);
+                    }
+                    let _ = update_candidates_from_himc(hwnd);
+                }
                 if has_res {
                     let himc = ImmGetContext(hwnd);
                     let mut byte_len = -1;
@@ -387,6 +559,9 @@ unsafe extern "system" fn ime_wnd_proc(
                         }
                         ImmReleaseContext(hwnd, himc);
                     }
+                    if !has_comp {
+                        clear_candidates();
+                    }
                     ime_log(format!(
                         "WM_IME_COMPOSITION RES lp=0x{:X} himc={} bytes={} pushed={} comp={}",
                         lparam as u32, himc != 0, byte_len, pushed, has_comp
@@ -397,12 +572,13 @@ unsafe extern "system" fn ime_wnd_proc(
                     return 0;
                 }
                 if has_comp {
-                    ime_log(format!("WM_IME_COMPOSITION COMP lp=0x{:X} ->DefWindowProcW", lparam as u32));
+                    ime_log(format!("WM_IME_COMPOSITION COMP lp=0x{:X}", lparam as u32));
                 }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_IME_ENDCOMPOSITION => {
                 GOT_COMP_RESULT.store(false, Ordering::Relaxed);
+                clear_candidates();
                 ime_log("WM_IME_ENDCOMPOSITION ->DefWindowProcW".to_string());
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
