@@ -450,7 +450,7 @@ impl OverlayApp {
                 let main_lbl = if self.ai_bridge.busy {
                     "分析中…"
                 } else {
-                    "看屏幕问 AI（或双击 V）"
+                    "看屏幕问 AI（双击 V）"
                 };
                 let main_w = (ui.content_region_avail()[0] - 10.0) * 0.62;
                 if ui.button_with_size(main_lbl, [main_w, 38.0]) {
@@ -479,40 +479,70 @@ impl OverlayApp {
                 }
                 drop(_cv);
 
-                let _v_cfp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 5.0]));
-                let _v_cis = ui.push_style_var(imgui::StyleVar::ItemSpacing([6.0, 6.0]));
-                let mut quick_q: Option<&'static str> = None;
-                for (idx, q) in ["钓鱼竿", "喷气背包", "磁谐振器", "外星电池", "传送机"]
-                    .iter()
-                    .enumerate()
-                {
-                    if idx > 0 {
-                        ui.same_line();
-                    }
-                    if ui.button(*q) {
-                        quick_q = Some(*q);
-                    }
-                }
-                drop(_v_cis);
-                drop(_v_cfp);
-                if let Some(q) = quick_q {
-                    self.ai_bridge.trigger(BridgeMode::Recipe, q.to_string());
-                }
-
                 ui.spacing();
                 let out_h = (ui.content_region_avail()[1] - 78.0).max(160.0);
                 ui.child_window("ai_chat_out")
                     .size([0.0, out_h])
                     .border(true)
                     .build(|| {
-                        ui.text_wrapped(&self.ai_bridge.output);
+                        let has_pending =
+                            self.ai_bridge.busy && self.ai_bridge.pending_question.is_some();
+                        if self.ai_bridge.history.is_empty() && !has_pending {
+                            if self.ai_bridge.output.is_empty() {
+                                ui.text_wrapped("暂无对话，点上方「看屏幕问 AI」或直接输入提问。");
+                            } else {
+                                ui.text_wrapped(&self.ai_bridge.output);
+                            }
+                        } else {
+                            for (q, a) in &self.ai_bridge.history {
+                                let _tq = ui.push_style_color(
+                                    imgui::StyleColor::Text,
+                                    [0.98, 0.78, 0.36, 1.0],
+                                );
+                                ui.text_wrapped(format!("你：{}", q));
+                                drop(_tq);
+                                ui.text_wrapped(a);
+                                ui.spacing();
+                                ui.separator();
+                                ui.spacing();
+                            }
+                            if has_pending {
+                                if let Some(ref pq) = self.ai_bridge.pending_question {
+                                    let _tq = ui.push_style_color(
+                                        imgui::StyleColor::Text,
+                                        [0.98, 0.78, 0.36, 1.0],
+                                    );
+                                    ui.text_wrapped(format!("你：{}", pq));
+                                    drop(_tq);
+                                }
+                                let _tp = ui.push_style_color(
+                                    imgui::StyleColor::Text,
+                                    [0.70, 0.67, 0.62, 1.0],
+                                );
+                                ui.text_wrapped(&self.ai_bridge.output);
+                                drop(_tp);
+                            } else if self.ai_bridge.status.contains("失败")
+                                && !self.ai_bridge.output.is_empty()
+                            {
+                                let _te = ui.push_style_color(
+                                    imgui::StyleColor::Text,
+                                    [0.98, 0.52, 0.36, 1.0],
+                                );
+                                ui.text_wrapped(&self.ai_bridge.output);
+                                drop(_te);
+                            }
+                        }
+                        if self.ai_bridge.auto_scroll {
+                            ui.set_scroll_here_y_with_ratio(1.0);
+                            self.ai_bridge.auto_scroll = false;
+                        }
                     });
 
                 ui.spacing();
-                let _wi = ui.push_item_width(-252.0);
+                let _wi = ui.push_item_width(-152.0);
                 let enter_send = ui
                     .input_text("##ai_chat_in", &mut self.ai_bridge.query)
-                    .hint("继续追问，或输物品名...")
+                    .hint("输入问题，回车发送...")
                     .enter_returns_true(true)
                     .build();
                 drop(_wi);
@@ -526,12 +556,7 @@ impl OverlayApp {
                     self.ai_bridge.trigger(BridgeMode::AskAi, q);
                 }
                 let _v_bfp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 5.0]));
-                let _v_bis = ui.push_style_var(imgui::StyleVar::ItemSpacing([6.0, 6.0]));
-                ui.same_line();
-                if ui.button("查配方") {
-                    let q = self.ai_bridge.query.clone();
-                    self.ai_bridge.trigger(BridgeMode::Recipe, q);
-                }
+                let _v_bis = ui.push_style_var(imgui::StyleVar::ItemSpacing([5.0, 6.0]));
                 ui.same_line();
                 let send_lbl = if self.ai_bridge.busy {
                     "发送中…"

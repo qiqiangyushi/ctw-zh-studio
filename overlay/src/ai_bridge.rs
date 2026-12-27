@@ -15,6 +15,7 @@ const MAX_RESP_BYTES: usize = 128 * 1024;
 const MAX_DISPLAY_CHARS: usize = 3500;
 const CAPTURE_HIDE_MS: u64 = 220;
 const CAPTURE_DELAY_MS: u64 = 110;
+const MAX_HISTORY_TURNS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeMode {
@@ -33,6 +34,9 @@ pub struct BridgeState {
     pub busy: bool,
     pub recording: bool,
     pub hide_until: Option<Instant>,
+    pub history: Vec<(String, String)>,
+    pub pending_question: Option<String>,
+    pub auto_scroll: bool,
     last_req: Option<(BridgeMode, String)>,
     pending: Arc<Mutex<Option<Result<String, String>>>>,
 }
@@ -41,14 +45,26 @@ impl BridgeState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            output: "点上方「看屏幕问 AI」（或双击 V）免打字识图；\n点「语音提问」对着麦克风说话自动问屏幕；\n底部可直接继续追问，点「清空」重置对话记忆。".to_string(),
+            output: "点上方「看屏幕问 AI」（双击 V）免打字识图；\n点「语音提问」对着麦克风说话自动问屏幕；\n底部输入问题回车或点「发送」，滚轮可翻看历史。".to_string(),
             status: "就绪".to_string(),
             busy: false,
             recording: false,
             hide_until: None,
+            history: Vec::new(),
+            pending_question: None,
+            auto_scroll: false,
             last_req: None,
             pending: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn push_history(&mut self, q: String, a: String) {
+        self.history.push((q, a));
+        if self.history.len() > MAX_HISTORY_TURNS {
+            let drop_n = self.history.len() - MAX_HISTORY_TURNS;
+            self.history.drain(0..drop_n);
+        }
+        self.auto_scroll = true;
     }
 
     pub fn is_hidden_for_capture(&mut self) -> bool {
@@ -72,27 +88,52 @@ impl BridgeState {
         if let Some(res) = guard.take() {
             self.busy = false;
             let last = self.last_req.take();
+            let pq = self.pending_question.take();
             match res {
                 Ok(text) => {
                     match last {
-                        Some((BridgeMode::AskAi | BridgeMode::Recipe, uq)) if !uq.is_empty() => {
-                            self.output = format!("你：{}\n\n{}", uq, text);
-                            if self.query.trim() == uq {
+                        Some((BridgeMode::ChatClear, _)) => {
+                            self.history.clear();
+                            self.output.clear();
+                            self.status = "已清空对话".to_string();
+                        }
+                        Some((BridgeMode::AskAi | BridgeMode::Recipe, uq)) => {
+                            let q_show = if !uq.is_empty() {
+                                uq.clone()
+                            } else {
+                                pq.unwrap_or_default()
+                            };
+                            self.push_history(q_show, text.clone());
+                            self.output = text;
+                            if !uq.is_empty() && self.query.trim() == uq {
                                 self.query.clear();
                             }
+                            self.status = "已完成".to_string();
                         }
-                        Some((BridgeMode::AskScreen, uq)) if !uq.is_empty() => {
-                            self.output = format!("你：{}\n\n{}", uq, text);
+                        Some((BridgeMode::AskScreen | BridgeMode::VoiceStopAsk, uq)) => {
+                            let q_show = if !uq.is_empty() {
+                                uq
+                            } else {
+                                pq.unwrap_or_else(|| "看屏幕问 AI".to_string())
+                            };
+                            self.push_history(q_show, text.clone());
+                            self.output = text;
+                            self.status = "已完成".to_string();
                         }
                         _ => {
                             self.output = text;
+                            self.status = "已完成".to_string();
                         }
                     }
-                    self.status = "已完成".to_string();
                 }
                 Err(err) => {
                     self.output = err;
-                    self.status = "请求失败（未卡顿）".to_string();
+                    self.auto_scroll = true;
+                    self.status = if matches!(last, Some((BridgeMode::ChatClear, _))) {
+                        "清空失败（本地已清空）".to_string()
+                    } else {
+                        "请求失败（未卡顿）".to_string()
+                    };
                 }
             }
         }
@@ -123,30 +164,51 @@ impl BridgeState {
             self.query = req_q.clone();
         }
         if mode != BridgeMode::VoiceStart {
-            self.last_req = Some((mode, user_q));
+            self.last_req = Some((mode, user_q.clone()));
         }
         self.busy = true;
         self.status = match mode {
             BridgeMode::Recipe => {
-                self.output = format!("你：{}\n正在查本机配方…", req_q);
+                self.pending_question = Some(req_q.clone());
+                self.auto_scroll = true;
+                self.output = "正在查本机配方…".to_string();
                 "正在查本机配方…".to_string()
             }
             BridgeMode::AskAi => {
-                self.output = format!("你：{}\n正在思考…", req_q);
+                self.pending_question = Some(req_q.clone());
+                self.auto_scroll = true;
+                self.output = "正在思考…".to_string();
                 "正在询问 AI…".to_string()
             }
             BridgeMode::AskScreen => {
+                let label = if user_q.is_empty() {
+                    "看屏幕问 AI".to_string()
+                } else {
+                    user_q
+                };
+                self.pending_question = Some(label.clone());
+                self.last_req = Some((mode, label));
+                self.auto_scroll = true;
                 self.hide_until = Some(Instant::now() + Duration::from_millis(CAPTURE_HIDE_MS));
                 self.output = "已截取当前画面，正在识图分析…".to_string();
                 "截屏识图中…".to_string()
             }
-            BridgeMode::ChatClear => "正在清空追问记忆…".to_string(),
+            BridgeMode::ChatClear => {
+                self.history.clear();
+                self.output.clear();
+                self.pending_question = None;
+                self.auto_scroll = false;
+                "正在清空追问记忆…".to_string()
+            }
             BridgeMode::VoiceStart => {
                 self.recording = true;
                 "录音中，点此发送".to_string()
             }
             BridgeMode::VoiceStopAsk => {
                 self.recording = false;
+                self.pending_question = Some("语音问屏幕".to_string());
+                self.last_req = Some((mode, "语音问屏幕".to_string()));
+                self.auto_scroll = true;
                 self.hide_until = Some(Instant::now() + Duration::from_millis(CAPTURE_HIDE_MS));
                 self.output = "正在识别语音并识图分析…".to_string();
                 "识别语音并识图中…".to_string()
@@ -547,33 +609,68 @@ mod tests {
         let mut st = BridgeState::new();
         st.query = "喷气背包怎么做".to_string();
         st.last_req = Some((BridgeMode::AskAi, "喷气背包怎么做".to_string()));
+        st.pending_question = Some("喷气背包怎么做".to_string());
         st.busy = true;
         *st.pending.lock().unwrap() = Some(Err("连接失败".to_string()));
         st.poll();
         assert_eq!(st.query, "喷气背包怎么做");
         assert_eq!(st.output, "连接失败");
+        assert!(st.history.is_empty());
 
         st.last_req = Some((BridgeMode::AskAi, "喷气背包怎么做".to_string()));
+        st.pending_question = Some("喷气背包怎么做".to_string());
         st.busy = true;
         *st.pending.lock().unwrap() = Some(Ok("先造工作台".to_string()));
         st.poll();
         assert_eq!(st.query, "");
-        assert_eq!(st.output, "你：喷气背包怎么做\n\n先造工作台");
+        assert_eq!(st.output, "先造工作台");
+        assert_eq!(st.history.last().unwrap(), &("喷气背包怎么做".to_string(), "先造工作台".to_string()));
+        assert!(st.auto_scroll);
 
         st.query = "新追问".to_string();
         st.last_req = Some((BridgeMode::Recipe, "钓鱼竿".to_string()));
+        st.pending_question = Some("钓鱼竿".to_string());
         st.busy = true;
         *st.pending.lock().unwrap() = Some(Ok("木棍+线".to_string()));
         st.poll();
         assert_eq!(st.query, "新追问");
-        assert_eq!(st.output, "你：钓鱼竿\n\n木棍+线");
+        assert_eq!(st.history.len(), 2);
+        assert_eq!(st.history.last().unwrap(), &("钓鱼竿".to_string(), "木棍+线".to_string()));
 
         st.query = "保留此句".to_string();
         st.last_req = Some((BridgeMode::AskScreen, String::new()));
+        st.pending_question = None;
         st.busy = true;
         *st.pending.lock().unwrap() = Some(Ok("先点科技树".to_string()));
         st.poll();
         assert_eq!(st.query, "保留此句");
-        assert_eq!(st.output, "先点科技树");
+        assert_eq!(st.history.len(), 3);
+        assert_eq!(st.history.last().unwrap(), &("看屏幕问 AI".to_string(), "先点科技树".to_string()));
+    }
+
+    #[test]
+    fn history_keeps_multiple_turns_caps_at_20_and_clears() {
+        let mut st = BridgeState::new();
+        for i in 1..=22 {
+            st.auto_scroll = false;
+            st.last_req = Some((BridgeMode::AskAi, format!("问{}", i)));
+            st.pending_question = Some(format!("问{}", i));
+            st.busy = true;
+            *st.pending.lock().unwrap() = Some(Ok(format!("答{}", i)));
+            st.poll();
+            assert!(st.auto_scroll);
+        }
+        assert_eq!(st.history.len(), 20);
+        assert_eq!(st.history.first().unwrap(), &("问3".to_string(), "答3".to_string()));
+        assert_eq!(st.history.last().unwrap(), &("问22".to_string(), "答22".to_string()));
+
+        st.last_req = Some((BridgeMode::ChatClear, String::new()));
+        st.pending_question = None;
+        st.busy = true;
+        *st.pending.lock().unwrap() = Some(Ok("ok".to_string()));
+        st.poll();
+        assert!(st.history.is_empty());
+        assert!(st.output.is_empty());
+        assert!(st.pending_question.is_none());
     }
 }
