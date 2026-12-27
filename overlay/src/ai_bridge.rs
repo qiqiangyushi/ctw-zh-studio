@@ -82,10 +82,13 @@ impl BridgeState {
         if !self.busy {
             return;
         }
-        let Ok(mut guard) = self.pending.try_lock() else {
-            return;
+        let res = {
+            let Ok(mut guard) = self.pending.try_lock() else {
+                return;
+            };
+            guard.take()
         };
-        if let Some(res) = guard.take() {
+        if let Some(res) = res {
             self.busy = false;
             let last = self.last_req.take();
             let pq = self.pending_question.take();
