@@ -31,7 +31,7 @@ use crate::game_api::{
     PORTAL_BLOCK_COUNT,
 };
 use crate::ai_bridge::{BridgeMode, BridgeState};
-use crate::guide::{GuideState, Page, SECTION_TITLES};
+use crate::guide::{GuideState, SECTION_TITLES};
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 use crate::smart_ai::{
     install_smart_ai_hook, note_frame_dt, read_skill_policy_label,
@@ -470,7 +470,7 @@ impl OverlayApp {
             .position([def_x, def_y], Condition::FirstUseEver)
             .title_bar(false)
             .resizable(false)
-            .scrollbar(false)
+            .scroll_bar(false)
             .always_auto_resize(true)
             .movable(true)
             .build(|| {
