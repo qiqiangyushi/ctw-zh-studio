@@ -162,8 +162,21 @@ pub fn parse_guide(bytes: &[u8]) -> Result<GuideData, GuideError> {
             }
             continue;
         }
+        // 以已知标题 "[标题]" 开头但行尾带附加内容（如 "[森林] 说明"）→ 格式错；
+        // 普通正文（如 "[不是标题] 森林内容"）不受影响。
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                let maybe_title = &rest[..end];
+                if let Some(idx) = SECTION_TITLES.iter().position(|t| *t == maybe_title) {
+                    return Err(GuideError::BadTitle(idx));
+                }
+            }
+        }
         if expect == 0 {
-            // 出现正文前必须先有第一节标题：此时整份内容开头不是合法的 [新手必看]。
+            // 首节标题前的空行允许忽略；非空内容早于首节标题报 BadTitle(0)。
+            if trimmed.is_empty() {
+                continue;
+            }
             return Err(GuideError::BadTitle(0));
         }
         let cur = expect - 1;
@@ -376,7 +389,7 @@ mod tests {
         let d = parse_guide(&bytes).unwrap();
         // 段内空行保留（其中纯空白的行原样保留），节尾空行去掉。
         assert_eq!(d.sections[0], "  \nA\n\nB");
-        assert_eq!(d.sections[5], "X");
+        assert_eq!(d.sections[5], "\nX");
     }
 
     #[test]
@@ -523,8 +536,18 @@ mod tests {
 
         let big = TempFile::new("big", &vec![b'\n'; MAX_BYTES + 1]);
         assert_eq!(load_guide(&big.path).unwrap_err(), GuideError::TooLarge);
-        let edge = TempFile::new("edge", &vec![b' '; MAX_BYTES]);
-        // 不超限时不会报 TooLarge（内容缺少节标题，应报缺节）
+        let mut edge_buf = Vec::with_capacity(MAX_BYTES);
+        while edge_buf.len() < MAX_BYTES {
+            let chunk = (MAX_BYTES - edge_buf.len()).min(1024);
+            if chunk > 1 {
+                edge_buf.extend(std::iter::repeat(b' ').take(chunk - 1));
+                edge_buf.push(b'\n');
+            } else {
+                edge_buf.push(b'\n');
+            }
+        }
+        let edge = TempFile::new("edge", &edge_buf);
+        // 不超限时不会报 TooLarge（内容只有空白行且缺少节标题，应报缺节）
         assert_eq!(load_guide(&edge.path).unwrap_err(), GuideError::MissingSection(0));
     }
 
