@@ -9,7 +9,7 @@ use std::mem::size_of;
 
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 
-use crate::ai_bridge::json_escape;
+use crate::ai_bridge::{json_escape, map_drops_json_rows};
 use crate::game_api::read_daytime;
 
 const MAX_WORLD_STATE_BYTES: usize = 32 * 1024;
@@ -20,6 +20,7 @@ const MAX_VIEWPORT_ITEMS: usize = 48;
 const MAX_WORKERS: usize = 64;
 const MAX_CREATURES: usize = 256;
 const MAX_RESOURCES: usize = 4096;
+const MAX_DROPS: usize = 8192;
 
 // Byte-verified RVAs (CraftWorld.exe PE32 x86)
 const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;
@@ -35,6 +36,8 @@ const OFF_WORLD_BLOCK_TYPES_BEGIN: usize = 0xE4;
 const OFF_WORLD_BLOCK_TYPES_END: usize = 0xE8;
 const OFF_WORLD_ITEM_ENTITIES_BEGIN: usize = 0x194;
 const OFF_WORLD_ITEM_ENTITIES_END: usize = 0x198;
+const OFF_WORLD_DYNAMIC_BEGIN: usize = 0x188;
+const OFF_WORLD_DYNAMIC_END: usize = 0x18C;
 const OFF_WORLD_MOUSE_X: usize = 0x240;
 const OFF_WORLD_MOUSE_Y: usize = 0x244;
 const OFF_WORLD_BLOCKS: usize = 0x468;
@@ -84,6 +87,13 @@ const OFF_IE_ITEM_PTR: usize = 0x164;
 const OFF_IE_IS_HOVER: usize = 0x18E;
 const OFF_IE_IS_SELECTED: usize = 0x18F;
 const OFF_ITEM_NAME_STR: usize = 0x64; // iqHashStringBase<32>(+0x60) -> BaseString(+0x04)
+
+// DynamicEntity（地上散落掉落物/动态实体，PDB TPI size 0x228；数组为 iqArray<Ref<DynamicEntity>>，
+// 元素 4B 指针）：ResourceId +0x17C（World::CollectResourcesFromBlock 0x8877E0 字节核实），
+// 收集条件同该函数：+0xD4 激活标志非零、+0x160 忙标志为零；Transform 在 GameObject 基类 +0x28。
+const OFF_DE_RES_ID: usize = 0x17C;
+const OFF_DE_ACTIVE: usize = 0xD4;
+const OFF_DE_BUSY: usize = 0x160;
 
 // AIManager / MonstersManager / AI / Worker / CharTask / Creature
 const OFF_AI_WORKERS_BEGIN: usize = 0x40;
@@ -808,12 +818,13 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     // 5. Non-zero stock items (with string name)
     let mut stock = Vec::new();
     let resources_raw_total = read_vec_raw_count(world + OFF_WORLD_RES_BEGIN, world + OFF_WORLD_RES_END, CRAFT_RES_STRIDE);
-    if let Some((res_begin, res_cnt)) = read_vec_slice(
+    let res_slice = read_vec_slice(
         world + OFF_WORLD_RES_BEGIN,
         world + OFF_WORLD_RES_END,
         CRAFT_RES_STRIDE,
         MAX_RESOURCES,
-    ) {
+    );
+    if let Some((res_begin, res_cnt)) = res_slice {
         let get_cnt: GetResCountFn = std::mem::transmute((base + RVA_WORLD_GET_RES_COUNT) as *const c_void);
         for id in 0..res_cnt {
             if stock.len() >= 80 {
@@ -836,42 +847,120 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
         }
     }
 
+    // 5.5 地上散落掉落物 map_drops：遍历 World+0x188 m_dynamicEntities（iqArray<Ref<DynamicEntity>>，
+    // 元素 4B 指针），按 ResourceId 查 CraftResource 表取名，聚合 name + count + 最近 [tx,ty]，
+    // 最多 48 种（32KB 裁剪保护照旧）。收集条件与 World::CollectResourcesFromBlock(0x8877E0) 一致。
+    let mut drops_acc_map: HashMap<String, (usize, i64, [i32; 2])> = HashMap::new();
+    let mut drops_fail_ptr = 0usize;
+    let mut drops_skip_inactive = 0usize;
+    let mut drops_skip_busy = 0usize;
+    let mut drops_fail_res = 0usize;
+    let mut drops_fail_name = 0usize;
+    let mut drops_fail_pos = 0usize;
+    let drops_raw_total = read_vec_raw_count(
+        world + OFF_WORLD_DYNAMIC_BEGIN,
+        world + OFF_WORLD_DYNAMIC_END,
+        4,
+    );
+    if let Some((res_begin, res_cnt)) = res_slice {
+        if let Some((dp_begin, dp_cnt)) = read_vec_slice(
+            world + OFF_WORLD_DYNAMIC_BEGIN,
+            world + OFF_WORLD_DYNAMIC_END,
+            4,
+            MAX_DROPS,
+        ) {
+            for i in 0..dp_cnt {
+                let Some(de) = read_ptr(dp_begin + i * 4) else {
+                    drops_fail_ptr += 1;
+                    continue;
+                };
+                if read_u8(de + OFF_DE_ACTIVE).unwrap_or(0) == 0 {
+                    drops_skip_inactive += 1;
+                    continue;
+                }
+                if read_i32(de + OFF_DE_BUSY).unwrap_or(1) != 0 {
+                    drops_skip_busy += 1;
+                    continue;
+                }
+                let Some(res_id) = read_i32(de + OFF_DE_RES_ID) else {
+                    drops_fail_res += 1;
+                    continue;
+                };
+                if res_id < 0 || res_id as usize >= res_cnt {
+                    drops_fail_res += 1;
+                    continue;
+                }
+                let res_row = res_begin + res_id as usize * CRAFT_RES_STRIDE;
+                let name = read_msvc_string(res_row + OFF_RES_NAME_STR)
+                    .or_else(|| read_msvc_string(res_row + OFF_RES_NAME_STR_FALLBACK))
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    drops_fail_name += 1;
+                    continue;
+                }
+                let Some((cx, cy)) = read_item_entity_tile(de, bs, w_x, w_y) else {
+                    drops_fail_pos += 1;
+                    continue;
+                };
+                let ddx = (cx - anchor_x) as i64;
+                let ddy = (cy - anchor_y) as i64;
+                let cd2 = ddx * ddx + ddy * ddy;
+                let entry = drops_acc_map.entry(name).or_insert((0, i64::MAX, [cx, cy]));
+                entry.0 += 1;
+                if cd2 < entry.1 {
+                    entry.1 = cd2;
+                    entry.2 = [cx, cy];
+                }
+            }
+        }
+    }
+    let mut drops_vec: Vec<(i64, String, usize, [i32; 2])> = drops_acc_map
+        .into_iter()
+        .map(|(nm, (cnt, d2, pos))| (d2, nm, cnt, pos))
+        .collect();
+    let drops_kinds = drops_vec.len();
+    let drops_valid: usize = drops_vec.iter().map(|t| t.2).sum();
+    let map_drops = map_drops_json_rows(&mut drops_vec, 48);
+
     let debug_counts = format!(
-        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"world_mouse_px\":[{},{}],\"view_pos\":[{},{}],\"view_size_scaled\":[{},{}],\"block_size\":{},\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"first_item_debug\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_fail_hp\":{},\"creatures_alive_valid\":{},\"creature_filter_fail\":{{\"ptr\":{},\"death\":{},\"hp\":{}}},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{}}}",
+        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"world_mouse_px\":[{},{}],\"view_pos\":[{},{}],\"view_size_scaled\":[{},{}],\"block_size\":{},\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"first_item_debug\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_fail_hp\":{},\"creatures_alive_valid\":{},\"creature_filter_fail\":{{\"ptr\":{},\"death\":{},\"hp\":{}}},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{},\"drops_vec_total\":{},\"drops_kinds\":{},\"drops_valid\":{},\"drops_fail\":{{\"ptr\":{},\"inactive\":{},\"busy\":{},\"res\":{},\"name\":{},\"pos\":{}}}}}",
         w_x, w_y, mx, my, fmt_f1(world_px_x), fmt_f1(world_px_y), fmt_f1(view_x), fmt_f1(view_y),
         fmt_f1(view_sz_x), fmt_f1(view_sz_y), bs as i32, fmt_f1(block_sz_scaled),
         anchor_x, anchor_y, bt_cnt, hover_block_ids[0], hover_block_ids[1], hover_block_ids[2],
         items_vec_total, items_valid_total, first_item_debug,
         creatures_raw_total, creatures_non_worker, creatures_skip_death, creatures_fail_hp, creatures_alive_valid,
         creatures_fail_ptr, creatures_skip_death, creatures_fail_hp,
-        workers_raw_total, workers.len(), resources_raw_total
+        workers_raw_total, workers.len(), resources_raw_total,
+        drops_raw_total, drops_kinds, drops_valid,
+        drops_fail_ptr, drops_skip_inactive, drops_skip_busy, drops_fail_res, drops_fail_name, drops_fail_pos
     );
 
-    let build_json = |stock_s: &[String], vp_s: &[String], mi_s: &[String], mc_s: &[String], en_s: &[String], wk_s: &[String]| {
+    let build_json = |stock_s: &[String], vp_s: &[String], mi_s: &[String], md_s: &[String], mc_s: &[String], en_s: &[String], wk_s: &[String]| {
         format!(
-            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"items_total\":{},\"items_sample_first5\":[{}],\"viewport_items\":[{}],\"map_items\":[{}],\"map_creatures\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}],\"debug_counts\":{}}}",
+            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"items_total\":{},\"items_sample_first5\":[{}],\"viewport_items\":[{}],\"map_items\":[{}],\"map_drops\":[{}],\"map_creatures\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}],\"debug_counts\":{}}}",
             tx, ty, day_state, day_time, cycle,
             json_escape(&front), json_escape(&back), json_escape(&bg),
             hover_items.join(","), items_valid_total, items_sample_first5.join(","),
-            vp_s.join(","), mi_s.join(","), mc_s.join(","), hover_creatures.join(","),
+            vp_s.join(","), mi_s.join(","), md_s.join(","), mc_s.join(","), hover_creatures.join(","),
             wk_s.join(","), en_s.join(","), stock_s.join(","),
             debug_counts,
         )
     };
 
-    let mut out = build_json(&stock, &viewport_items, &map_items, &map_creatures, &enemies, &workers);
+    let mut out = build_json(&stock, &viewport_items, &map_items, &map_drops, &map_creatures, &enemies, &workers);
     if out.len() > MAX_WORLD_STATE_BYTES {
-        out = build_json(&[], &viewport_items, &map_items, &map_creatures, &enemies, &workers);
+        out = build_json(&[], &viewport_items, &map_items, &map_drops, &map_creatures, &enemies, &workers);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
-        out = build_json(&[], &[], &map_items, &map_creatures, &enemies, &workers);
+        out = build_json(&[], &[], &map_items, &map_drops, &map_creatures, &enemies, &workers);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
         let mi_trim = &map_items[..map_items.len().min(24)];
+        let md_trim = &map_drops[..map_drops.len().min(24)];
         let mc_trim = &map_creatures[..map_creatures.len().min(24)];
         let wk_trim = &workers[..workers.len().min(8)];
         let en_trim = &enemies[..enemies.len().min(8)];
-        out = build_json(&[], &[], mi_trim, mc_trim, en_trim, wk_trim);
+        out = build_json(&[], &[], mi_trim, md_trim, mc_trim, en_trim, wk_trim);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
         return None;

@@ -141,7 +141,7 @@ struct OverlayApp {
     ai_fab_dragging: bool,
     ai_fab_drag_off: [f32; 2],
     hover_bar_text: String,
-    locked_hover_text: Option<String>,
+    last_hover_world: Option<String>,
     locked_world_state: Option<String>,
     last_hover_poll: Option<Instant>,
     pdb_report: PdbScanReport,
@@ -240,7 +240,7 @@ impl OverlayApp {
             ai_fab_dragging: false,
             ai_fab_drag_off: [0.0, 0.0],
             hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
-            locked_hover_text: None,
+            last_hover_world: None,
             locked_world_state: None,
             last_hover_poll: None,
             guide: GuideState::new(),
@@ -333,11 +333,8 @@ impl OverlayApp {
         if v_down && !self.v_was_down && !want_capture_keyboard && !mod_down {
             self.ai_win_open = !self.ai_win_open;
             if self.ai_win_open {
-                self.locked_hover_text =
-                    world_state::capture_hover_summary().map(|s| s.replacen("悬停：", "锁定：", 1));
                 self.locked_world_state = world_state::capture_snapshot_json();
             } else {
-                self.locked_hover_text = None;
                 self.locked_world_state = None;
             }
         }
@@ -351,8 +348,6 @@ impl OverlayApp {
             } else if !self.ai_bridge.query.trim().is_empty() {
                 if !self.ai_win_open {
                     self.ai_win_open = true;
-                    self.locked_hover_text = world_state::capture_hover_summary()
-                        .map(|s| s.replacen("悬停：", "锁定：", 1));
                     self.locked_world_state = world_state::capture_snapshot_json();
                 }
                 let q = self.ai_bridge.query.clone();
@@ -364,8 +359,6 @@ impl OverlayApp {
             } else {
                 if !self.ai_win_open {
                     self.ai_win_open = true;
-                    self.locked_hover_text = world_state::capture_hover_summary()
-                        .map(|s| s.replacen("悬停：", "锁定：", 1));
                     self.locked_world_state = world_state::capture_snapshot_json();
                 }
                 self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
@@ -477,12 +470,21 @@ impl OverlayApp {
         let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
         let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([14.0, 12.0]));
 
-        if self.last_hover_poll.map(|t| t.elapsed().as_millis() >= 100).unwrap_or(true) {
+        // 顶部悬停栏：鼠标在游戏世界(!want_capture_mouse)时每 100ms 实时刷新；
+        // 鼠标进入 AI 弹窗后停止轮询，保留最后一次世界悬停值显示。
+        if !ui.io().want_capture_mouse
+            && self.last_hover_poll.map(|t| t.elapsed().as_millis() >= 100).unwrap_or(true)
+        {
             self.last_hover_poll = Some(Instant::now());
-            if let Some(s) = world_state::capture_hover_summary() {
-                self.hover_bar_text = s;
-            } else {
-                self.hover_bar_text = "悬停：未进存档".to_string();
+            match world_state::capture_hover_summary() {
+                Some(s) => {
+                    self.hover_bar_text = s.clone();
+                    self.last_hover_world = Some(s);
+                }
+                None => {
+                    self.hover_bar_text = "悬停：未进存档".to_string();
+                    self.last_hover_world = None;
+                }
             }
         }
         let mut open = self.ai_win_open;
@@ -494,8 +496,11 @@ impl OverlayApp {
                 let has_draft = !self.ai_bridge.query.trim().is_empty();
                 let (voice_lbl, vcol) = if self.ai_bridge.recording {
                     ("● 停止识别(B)", [0.78, 0.18, 0.16, 1.0])
+                } else if self.ai_bridge.busy {
+                    // busy 时顶部键不再显示成可发送状态
+                    ("处理中…", [0.45, 0.40, 0.34, 1.0])
                 } else if has_draft {
-                    ("发送(B/回车)", [0.72, 0.44, 0.10, 1.0])
+                    ("发送草稿(B/回车)", [0.72, 0.44, 0.10, 1.0])
                 } else {
                     ("录音(B)", [0.24, 0.42, 0.28, 1.0])
                 };
@@ -504,15 +509,19 @@ impl OverlayApp {
                 if ui.button_with_size(voice_lbl, [main_w, 38.0]) {
                     if self.ai_bridge.recording {
                         self.ai_bridge.trigger(BridgeMode::VoiceStopStt, String::new());
-                    } else if has_draft {
-                        let q = self.ai_bridge.query.clone();
-                        let ws = self
-                            .locked_world_state
-                            .clone()
-                            .or_else(world_state::capture_snapshot_json);
-                        self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
+                    } else if !self.ai_bridge.busy {
+                        if has_draft {
+                            let q = self.ai_bridge.query.clone();
+                            let ws = self
+                                .locked_world_state
+                                .clone()
+                                .or_else(world_state::capture_snapshot_json);
+                            self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
+                        } else {
+                            self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
+                        }
                     } else {
-                        self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
+                        // busy：点击不重复入队
                     }
                 }
                 drop(_cv);
@@ -535,7 +544,7 @@ impl OverlayApp {
 
                 let _th = ui.push_style_color(imgui::StyleColor::Text, [0.96, 0.80, 0.44, 1.0]);
                 let bar_txt = self
-                    .locked_hover_text
+                    .last_hover_world
                     .as_deref()
                     .unwrap_or(&self.hover_bar_text);
                 ui.text_wrapped(bar_txt);
@@ -646,7 +655,6 @@ impl OverlayApp {
                 ui.text_disabled(&self.ai_bridge.status);
             });
         if !open && self.ai_win_open {
-            self.locked_hover_text = None;
             self.locked_world_state = None;
         }
         self.ai_win_open = open;

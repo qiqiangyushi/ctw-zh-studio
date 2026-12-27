@@ -39,7 +39,8 @@ pub struct BridgeState {
     pub pending_question: Option<String>,
     pub auto_scroll: bool,
     last_req: Option<(BridgeMode, String)>,
-    pending: Arc<Mutex<Option<Result<String, String>>>>,
+    req_epoch: u64,
+    pending: Arc<Mutex<Option<(u64, Result<String, String>)>>>,
 }
 
 impl BridgeState {
@@ -55,6 +56,7 @@ impl BridgeState {
             pending_question: None,
             auto_scroll: false,
             last_req: None,
+            req_epoch: 0,
             pending: Arc::new(Mutex::new(None)),
         }
     }
@@ -89,7 +91,11 @@ impl BridgeState {
             };
             guard.take()
         };
-        if let Some(res) = res {
+        if let Some((epoch, res)) = res {
+            if epoch != self.req_epoch {
+                // 过期在途结果：已被新的清空/语音停止打断，直接丢弃并继续等待当前请求。
+                return;
+            }
             self.busy = false;
             let last = self.last_req.take();
             let pq = self.pending_question.take();
@@ -175,7 +181,12 @@ impl BridgeState {
             self.status = "请先输入关键词或问题".to_string();
             return;
         }
-        if self.busy && !matches!(mode, BridgeMode::VoiceStopAsk | BridgeMode::VoiceStopStt) {
+        if self.busy
+            && !matches!(
+                mode,
+                BridgeMode::VoiceStopAsk | BridgeMode::VoiceStopStt | BridgeMode::ChatClear
+            )
+        {
             self.status = "请求处理中，请稍候…".to_string();
             return;
         }
@@ -191,6 +202,8 @@ impl BridgeState {
         if mode != BridgeMode::VoiceStart {
             self.last_req = Some((mode, user_q.clone()));
         }
+        self.req_epoch = self.req_epoch.wrapping_add(1);
+        let epoch = self.req_epoch;
         self.busy = true;
         self.status = match mode {
             BridgeMode::Recipe => {
@@ -219,9 +232,11 @@ impl BridgeState {
                 "截屏识图中…".to_string()
             }
             BridgeMode::ChatClear => {
+                self.query.clear();
                 self.history.clear();
                 self.output.clear();
                 self.pending_question = None;
+                self.recording = false;
                 self.auto_scroll = false;
                 "正在清空追问记忆…".to_string()
             }
@@ -251,7 +266,7 @@ impl BridgeState {
             }
             let res = perform_request(mode, &req_q, world_state.as_deref());
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some(res);
+                *guard = Some((epoch, res));
             }
         });
     }
@@ -289,6 +304,26 @@ pub fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// map_drops 聚合行的纯 JSON 序列化：按最近距离升序、限量；放在本模块便于 rustc --test 独立测试。
+pub fn map_drops_json_rows(
+    acc: &mut Vec<(i64, String, usize, [i32; 2])>,
+    limit: usize,
+) -> Vec<String> {
+    acc.sort_by_key(|t| t.0);
+    acc.iter()
+        .take(limit)
+        .map(|(_d2, nm, cnt, pos)| {
+            format!(
+                "{{\"name\":\"{}\",\"count\":{},\"nearest\":[{},{}]}}",
+                json_escape(nm),
+                cnt,
+                pos[0],
+                pos[1]
+            )
+        })
+        .collect()
 }
 
 fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
@@ -675,7 +710,7 @@ mod tests {
         st.last_req = Some((BridgeMode::AskAi, "喷气背包怎么做".to_string()));
         st.pending_question = Some("喷气背包怎么做".to_string());
         st.busy = true;
-        *st.pending.lock().unwrap() = Some(Err("连接失败".to_string()));
+        *st.pending.lock().unwrap() = Some((st.req_epoch, Err("连接失败".to_string())));
         st.poll();
         assert_eq!(st.query, "喷气背包怎么做");
         assert_eq!(st.output, "连接失败");
@@ -684,7 +719,7 @@ mod tests {
         st.last_req = Some((BridgeMode::AskAi, "喷气背包怎么做".to_string()));
         st.pending_question = Some("喷气背包怎么做".to_string());
         st.busy = true;
-        *st.pending.lock().unwrap() = Some(Ok("先造工作台".to_string()));
+        *st.pending.lock().unwrap() = Some((st.req_epoch, Ok("先造工作台".to_string())));
         st.poll();
         assert_eq!(st.query, "");
         assert_eq!(st.output, "先造工作台");
@@ -695,7 +730,7 @@ mod tests {
         st.last_req = Some((BridgeMode::Recipe, "钓鱼竿".to_string()));
         st.pending_question = Some("钓鱼竿".to_string());
         st.busy = true;
-        *st.pending.lock().unwrap() = Some(Ok("木棍+线".to_string()));
+        *st.pending.lock().unwrap() = Some((st.req_epoch, Ok("木棍+线".to_string())));
         st.poll();
         assert_eq!(st.query, "新追问");
         assert_eq!(st.history.len(), 2);
@@ -705,7 +740,7 @@ mod tests {
         st.last_req = Some((BridgeMode::AskScreen, String::new()));
         st.pending_question = None;
         st.busy = true;
-        *st.pending.lock().unwrap() = Some(Ok("先点科技树".to_string()));
+        *st.pending.lock().unwrap() = Some((st.req_epoch, Ok("先点科技树".to_string())));
         st.poll();
         assert_eq!(st.query, "保留此句");
         assert_eq!(st.history.len(), 3);
@@ -720,7 +755,7 @@ mod tests {
             st.last_req = Some((BridgeMode::AskAi, format!("问{}", i)));
             st.pending_question = Some(format!("问{}", i));
             st.busy = true;
-            *st.pending.lock().unwrap() = Some(Ok(format!("答{}", i)));
+        *st.pending.lock().unwrap() = Some((st.req_epoch, Ok(format!("答{}", i))));
             st.poll();
             assert!(st.auto_scroll);
         }
@@ -731,7 +766,7 @@ mod tests {
         st.last_req = Some((BridgeMode::ChatClear, String::new()));
         st.pending_question = None;
         st.busy = true;
-        *st.pending.lock().unwrap() = Some(Ok("ok".to_string()));
+        *st.pending.lock().unwrap() = Some((st.req_epoch, Ok("ok".to_string())));
         st.poll();
         assert!(st.history.is_empty());
         assert!(st.output.is_empty());
@@ -784,10 +819,79 @@ mod tests {
         let mut st = BridgeState::new();
         st.last_req = Some((BridgeMode::VoiceStopStt, String::new()));
         st.busy = true;
-        *st.pending.lock().unwrap() = Some(Ok(tr));
+        *st.pending.lock().unwrap() = Some((st.req_epoch, Ok(tr)));
         st.poll();
         assert_eq!(st.query, "这个门怎么开");
         assert!(st.history.is_empty());
         assert!(!st.busy);
+    }
+
+    #[test]
+    fn chat_clear_forced_even_when_busy_or_recording() {
+        let mut st = BridgeState::new();
+        st.query = "在途草稿".to_string();
+        st.output = "旧回答".to_string();
+        st.history = vec![("旧问".to_string(), "旧答".to_string())];
+        st.pending_question = Some("旧问".to_string());
+        st.recording = true;
+        st.busy = true;
+        st.auto_scroll = true;
+        st.last_req = Some((BridgeMode::AskAi, "旧问".to_string()));
+        st.trigger(BridgeMode::ChatClear, String::new());
+        assert!(st.query.is_empty());
+        assert!(st.history.is_empty());
+        assert!(st.output.is_empty());
+        assert!(st.pending_question.is_none());
+        assert!(!st.recording);
+        assert!(!st.auto_scroll);
+        assert!(st.busy);
+        assert!(matches!(st.last_req, Some((BridgeMode::ChatClear, _))));
+    }
+
+    #[test]
+    fn stale_inflight_result_discarded_and_current_epoch_consumed() {
+        let mut st = BridgeState::new();
+        st.busy = true;
+        st.req_epoch = 7;
+        st.last_req = Some((BridgeMode::ChatClear, String::new()));
+        st.output = "旧内容".to_string();
+        *st.pending.lock().unwrap() = Some((6, Ok("迟到回答".to_string())));
+        st.poll();
+        assert!(st.busy);
+        assert_eq!(st.output, "旧内容");
+        *st.pending.lock().unwrap() = Some((
+            7,
+            Ok("已清空追问记忆和上一张截图缓存。".to_string()),
+        ));
+        st.poll();
+        assert!(!st.busy);
+        assert!(st.history.is_empty());
+        assert!(st.output.is_empty());
+        assert_eq!(st.status, "已清空对话");
+    }
+
+    #[test]
+    fn map_drops_json_rows_sorted_capped_and_escaped() {
+        let mut acc = vec![
+            (100i64, "zombie_brain".to_string(), 3usize, [42i32, 7]),
+            (25, "stone".to_string(), 12, [10, 20]),
+            (400, "木柴\"x\"".to_string(), 1, [5, 5]),
+        ];
+        let rows = map_drops_json_rows(&mut acc, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            "{\"name\":\"stone\",\"count\":12,\"nearest\":[10,20]}"
+        );
+        assert_eq!(
+            rows[1],
+            "{\"name\":\"zombie_brain\",\"count\":3,\"nearest\":[42,7]}"
+        );
+        let mut acc2 = vec![(1i64, "木柴\"x\"".to_string(), 1usize, [5, 5])];
+        let rows2 = map_drops_json_rows(&mut acc2, 48);
+        assert_eq!(
+            rows2[0],
+            "{\"name\":\"木柴\\\"x\\\"\",\"count\":1,\"nearest\":[5,5]}"
+        );
     }
 }
