@@ -107,7 +107,7 @@ fn save_fab_pos(pos: [f32; 2]) {
     );
 }
 
-fn log_line(msg: &str) {
+pub(crate) fn log_line(msg: &str) {
     let _g = LOG_LOCK.lock();
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
