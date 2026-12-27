@@ -25,6 +25,7 @@ pub enum BridgeMode {
     ChatClear,
     VoiceStart,
     VoiceStopAsk,
+    VoiceStopStt,
 }
 
 pub struct BridgeState {
@@ -45,7 +46,7 @@ impl BridgeState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            output: "点「语音提问」或底部输入问题回车/点「发送」（默认带实时世界状态，不截屏）；\n右上「截屏问」可选附带屏幕截图辅助识图；\n滚轮可翻看多轮历史，点「清空」重置。".to_string(),
+            output: "按 V 展开/收起并锁定鼠标目标；\n按 B 录音 → 再按 B 转文字填入输入框（可改错字）→ 再按 B 或回车发送；\n右上「截屏问」可选附带屏幕截图辅助识图。".to_string(),
             status: "就绪".to_string(),
             busy: false,
             recording: false,
@@ -95,6 +96,10 @@ impl BridgeState {
             match res {
                 Ok(text) => {
                     match last {
+                        Some((BridgeMode::VoiceStopStt, _)) => {
+                            self.query = text;
+                            self.status = "已转文字，可修改后再按 B 或回车发送".to_string();
+                        }
                         Some((BridgeMode::ChatClear, _)) => {
                             self.history.clear();
                             self.output.clear();
@@ -130,13 +135,17 @@ impl BridgeState {
                     }
                 }
                 Err(err) => {
-                    self.output = err;
-                    self.auto_scroll = true;
-                    self.status = if matches!(last, Some((BridgeMode::ChatClear, _))) {
-                        "清空失败（本地已清空）".to_string()
+                    if matches!(last, Some((BridgeMode::VoiceStopStt, _))) {
+                        self.status = err;
                     } else {
-                        "请求失败（未卡顿）".to_string()
-                    };
+                        self.output = err;
+                        self.auto_scroll = true;
+                        self.status = if matches!(last, Some((BridgeMode::ChatClear, _))) {
+                            "清空失败（本地已清空）".to_string()
+                        } else {
+                            "请求失败（未卡顿）".to_string()
+                        };
+                    }
                 }
             }
         }
@@ -156,13 +165,17 @@ impl BridgeState {
         let q = query.trim().to_string();
         let no_query_needed = matches!(
             mode,
-            BridgeMode::AskScreen | BridgeMode::ChatClear | BridgeMode::VoiceStart | BridgeMode::VoiceStopAsk
+            BridgeMode::AskScreen
+                | BridgeMode::ChatClear
+                | BridgeMode::VoiceStart
+                | BridgeMode::VoiceStopAsk
+                | BridgeMode::VoiceStopStt
         );
         if q.is_empty() && !no_query_needed {
             self.status = "请先输入关键词或问题".to_string();
             return;
         }
-        if self.busy && mode != BridgeMode::VoiceStopAsk {
+        if self.busy && !matches!(mode, BridgeMode::VoiceStopAsk | BridgeMode::VoiceStopStt) {
             self.status = "请求处理中，请稍候…".to_string();
             return;
         }
@@ -214,7 +227,13 @@ impl BridgeState {
             }
             BridgeMode::VoiceStart => {
                 self.recording = true;
-                "录音中，点此发送".to_string()
+                "录音中…再按 B 转文字".to_string()
+            }
+            BridgeMode::VoiceStopStt => {
+                self.recording = false;
+                self.pending_question = None;
+                self.last_req = Some((mode, String::new()));
+                "正在本地识别语音…".to_string()
             }
             BridgeMode::VoiceStopAsk => {
                 self.recording = false;
@@ -327,7 +346,26 @@ fn build_http_request_with_ws(
             )
             .into_bytes()
         }
+        BridgeMode::VoiceStopStt => format!(
+            "POST /voice/stop_stt HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )
+        .into_bytes(),
     }
+}
+
+pub fn parse_stt_transcript(body: &str) -> Result<String, String> {
+    if body.contains("\"ok\":false") || body.contains("\"ok\": false") {
+        let err = extract_json_str(body, "error").unwrap_or_else(|| "未知错误".to_string());
+        return Err(format!("语音识别失败：{err}"));
+    }
+    let tr = extract_json_str(body, "transcript")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if tr.is_empty() {
+        return Err("未识别到有效语音，请再按 B 重录".to_string());
+    }
+    Ok(tr)
 }
 
 fn split_http_body(raw: &[u8]) -> Result<(u16, String), String> {
@@ -382,6 +420,9 @@ fn perform_request(mode: BridgeMode, query: &str, world_state: Option<&str>) -> 
     let (status, body) = split_http_body(&buf)?;
     if status < 200 || status >= 300 {
         return Err(format!("本机桥接返回错误（HTTP {status}）：\n{}", truncate_chars(&body, 600)));
+    }
+    if mode == BridgeMode::VoiceStopStt {
+        return parse_stt_transcript(&body);
     }
     Ok(format_bridge_response(mode, &body))
 }
@@ -727,5 +768,26 @@ mod tests {
         assert!(!raw_none.contains("world_state"));
 
         assert_eq!(truncate_chars("你好世界ABC", 4), "你好世界\n…（内容过长已截断）");
+    }
+
+    #[test]
+    fn voice_stop_stt_builds_request_parses_transcript_and_does_not_autosend() {
+        let req = String::from_utf8(build_http_request(BridgeMode::VoiceStopStt, "")).unwrap();
+        assert!(req.starts_with("POST /voice/stop_stt HTTP/1.1\r\n"));
+        assert!(req.ends_with("\r\n\r\n{}"));
+
+        let tr = parse_stt_transcript(r#"{"ok":true,"transcript":"  这个门怎么开  "}"#).unwrap();
+        assert_eq!(tr, "这个门怎么开");
+        assert!(parse_stt_transcript(r#"{"ok":false,"error":"mic_empty"}"#).is_err());
+        assert!(parse_stt_transcript(r#"{"ok":true,"transcript":"   "}"#).is_err());
+
+        let mut st = BridgeState::new();
+        st.last_req = Some((BridgeMode::VoiceStopStt, String::new()));
+        st.busy = true;
+        *st.pending.lock().unwrap() = Some(Ok(tr));
+        st.poll();
+        assert_eq!(st.query, "这个门怎么开");
+        assert!(st.history.is_empty());
+        assert!(!st.busy);
     }
 }

@@ -41,8 +41,11 @@ const OFF_WORLD_MOUSE_Y: usize = 0x244;
 const OFF_WORLD_BLOCKS: usize = 0x468;
 const OFF_WORLD_VIEW_POS_X: usize = 0x46C;
 const OFF_WORLD_VIEW_POS_Y: usize = 0x470;
+const OFF_WORLD_VIEW_SIZE_SCALED_X: usize = 0x460;
+const OFF_WORLD_VIEW_SIZE_SCALED_Y: usize = 0x464;
 const OFF_WORLD_SIZE_X: usize = 0x47C;
 const OFF_WORLD_SIZE_Y: usize = 0x480;
+const OFF_WORLD_BLOCK_SIZE: usize = 0x488;
 const OFF_WORLD_BLOCK_SIZE_SCALED: usize = 0x48C;
 
 // Block (0x20 bytes) & BlockType
@@ -61,10 +64,20 @@ const OFF_RES_NAME_STR_FALLBACK: usize = 0x04; // game_api.rs verified fallback
 
 // ItemEntity / Transform / Item
 const OFF_GO_TRANSFORM: usize = 0x28;
+const OFF_GO_BBOX_POS_X: usize = 0x38;
+const OFF_GO_BBOX_POS_Y: usize = 0x3C;
+const OFF_TRANSFORM_PARENT_DEP: usize = 0x08;
 const OFF_TRANSFORM_POS_X: usize = 0x0C;
 const OFF_TRANSFORM_POS_Y: usize = 0x10;
 const OFF_TRANSFORM_CELL_X: usize = 0x14;
 const OFF_TRANSFORM_CELL_Y: usize = 0x18;
+const OFF_TRANSFORM_LOCAL_POS_X: usize = 0x1C;
+const OFF_TRANSFORM_LOCAL_POS_Y: usize = 0x20;
+const OFF_TRANSFORM_LOCAL_CELL_X: usize = 0x24;
+const OFF_TRANSFORM_LOCAL_CELL_Y: usize = 0x28;
+const OFF_TRANSFORM_PARENT: usize = 0x6C;
+const OFF_ENTITY_PREV_POS_X: usize = 0xCC;
+const OFF_ENTITY_PREV_POS_Y: usize = 0xD0;
 const OFF_ENTITY_NEED_REMOVE: usize = 0xDC;
 const OFF_IE_ITEM_PTR: usize = 0x164;
 const OFF_IE_IS_HOVER: usize = 0x18E;
@@ -89,10 +102,6 @@ const OFF_AI_IS_DEATH: usize = 0x454;
 const OFF_WORKER_TASK_REF: usize = 0x73C;
 const OFF_WORKER_FUTURE_TASK_REF: usize = 0x744;
 const OFF_CHARTASK_TYPE: usize = 0x40;
-const OFF_CREATURE_TRANSFORM: usize = 0x74;
-const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
-const OFF_BE_HEALT: usize = 0x68;
-const OFF_BE_HEALT_MAX: usize = 0x6C;
 
 type GetResCountFn = unsafe extern "thiscall" fn(*const c_void, i32) -> i32;
 type CryptedGetF32Fn = unsafe extern "thiscall" fn(*const c_void) -> f32;
@@ -322,7 +331,85 @@ unsafe fn read_hover_block(world: usize, w_x: i32, w_y: i32, tx: i32, ty: i32) -
     (front, back, bg, ids, bt_cnt)
 }
 
-/// 轻量只读悬停摘要（供 AI 助手顶部每 100ms 刷新一次）：返回 `悬停：<标签> | 坐标 (tx,ty)`。
+/// Byte-verified from World::FromViewToWorld (RVA 0x00896ED0):
+/// world_px = screen_pos / scale - m_viewPosition, tile = floor(world_px / m_blockSize).
+unsafe fn read_mouse_world_tile(world: usize) -> (i32, i32, i32, i32, f32, f32, f32, f32, f32, f32) {
+    let mx = read_i32(world + OFF_WORLD_MOUSE_X).unwrap_or(0);
+    let my = read_i32(world + OFF_WORLD_MOUSE_Y).unwrap_or(0);
+    let view_x = read_f32(world + OFF_WORLD_VIEW_POS_X).unwrap_or(0.0);
+    let view_y = read_f32(world + OFF_WORLD_VIEW_POS_Y).unwrap_or(0.0);
+    let bs = read_i32(world + OFF_WORLD_BLOCK_SIZE).unwrap_or(60).max(1) as f32;
+    let bss = read_f32(world + OFF_WORLD_BLOCK_SIZE_SCALED).unwrap_or(bs);
+    let scale = if bss > 1.0 && (bss / bs).is_finite() { bss / bs } else { 1.0 };
+    let world_px_x = (mx as f32) / scale - view_x;
+    let world_px_y = (my as f32) / scale - view_y;
+    let tx = (world_px_x / bs).floor() as i32;
+    let ty = (world_px_y / bs).floor() as i32;
+    (tx, ty, mx, my, view_x, view_y, bs, bss, world_px_x, world_px_y)
+}
+
+/// Byte-verified from Transform::SetPositionCell (0x7c9e80) & GetPosition (0x7c9770):
+/// static ItemEntity stores tile coords in localPositionCell (+0x24/+0x28) and pixel coords in localPosition (+0x1C/+0x20).
+unsafe fn read_item_entity_tile(ie: usize, bs: f32, w_x: i32, w_y: i32) -> Option<(i32, i32)> {
+    let in_world = |cx: i32, cy: i32| cx >= 0 && cy >= 0 && cx < w_x && cy < w_y;
+    if let Some(tr) = read_ptr(ie + OFF_GO_TRANSFORM) {
+        let lcx = read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_X).unwrap_or(-1);
+        let lcy = read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_Y).unwrap_or(-1);
+        let mut lpx = read_f32(tr + OFF_TRANSFORM_LOCAL_POS_X).unwrap_or(0.0);
+        let mut lpy = read_f32(tr + OFF_TRANSFORM_LOCAL_POS_Y).unwrap_or(0.0);
+        if read_u8(tr + OFF_TRANSFORM_PARENT_DEP).unwrap_or(0) != 0 {
+            if let Some(parent) = read_ptr(tr + OFF_TRANSFORM_PARENT) {
+                lpx += read_f32(parent + OFF_TRANSFORM_LOCAL_POS_X).unwrap_or(0.0);
+                lpy += read_f32(parent + OFF_TRANSFORM_LOCAL_POS_Y).unwrap_or(0.0);
+            }
+        }
+        if (lcx != 0 || lcy != 0) && in_world(lcx, lcy) {
+            return Some((lcx, lcy));
+        }
+        if lpx.abs() > 1.0 || lpy.abs() > 1.0 {
+            let cx = (lpx / bs).floor() as i32;
+            let cy = (lpy / bs).floor() as i32;
+            if in_world(cx, cy) {
+                return Some((cx, cy));
+            }
+        }
+        let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
+        let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
+        if px.abs() > 1.0 || py.abs() > 1.0 {
+            let cx = (px / bs).floor() as i32;
+            let cy = (py / bs).floor() as i32;
+            if in_world(cx, cy) {
+                return Some((cx, cy));
+            }
+        }
+        let pcx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-1);
+        let pcy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-1);
+        if (pcx != 0 || pcy != 0) && in_world(pcx, pcy) {
+            return Some((pcx, pcy));
+        }
+    }
+    let prev_x = read_f32(ie + OFF_ENTITY_PREV_POS_X).unwrap_or(0.0);
+    let prev_y = read_f32(ie + OFF_ENTITY_PREV_POS_Y).unwrap_or(0.0);
+    if prev_x.abs() > 1.0 || prev_y.abs() > 1.0 {
+        let cx = (prev_x / bs).floor() as i32;
+        let cy = (prev_y / bs).floor() as i32;
+        if in_world(cx, cy) {
+            return Some((cx, cy));
+        }
+    }
+    let bb_x = read_f32(ie + OFF_GO_BBOX_POS_X).unwrap_or(0.0);
+    let bb_y = read_f32(ie + OFF_GO_BBOX_POS_Y).unwrap_or(0.0);
+    if bb_x.abs() > 1.0 || bb_y.abs() > 1.0 {
+        let cx = (bb_x / bs).floor() as i32;
+        let cy = (bb_y / bs).floor() as i32;
+        if in_world(cx, cy) {
+            return Some((cx, cy));
+        }
+    }
+    Some((0, 0))
+}
+
+/// 轻量只读悬停摘要（供 AI 助手顶部每 100ms 刷新一次或按 V 锁定瞬间抓取）。
 pub fn capture_hover_summary() -> Option<String> {
     let base = unsafe { GetModuleHandleA(std::ptr::null()) as usize };
     if base < 0x10000 {
@@ -335,10 +422,7 @@ pub fn capture_hover_summary() -> Option<String> {
         if w_x <= 0 || w_y <= 0 || w_x > MAX_WORLD_DIM || w_y > MAX_WORLD_DIM {
             return None;
         }
-        let mx = read_i32(world + OFF_WORLD_MOUSE_X).unwrap_or(0);
-        let my = read_i32(world + OFF_WORLD_MOUSE_Y).unwrap_or(0);
-        let tx = (mx as f32 / PX_PER_TILE).floor() as i32;
-        let ty = (my as f32 / PX_PER_TILE).floor() as i32;
+        let (tx, ty, _mx, _my, _vx, _vy, bs, _bss, _wpx, _wpy) = read_mouse_world_tile(world);
 
         // 1. Check creatures near mouse (<= 3 tiles)
         if let Some(mm) = read_ptr(base + RVA_MONSTERS_PTR_GLOBAL) {
@@ -354,14 +438,14 @@ pub fn capture_hover_summary() -> Option<String> {
                     if read_u8(c + OFF_AI_IS_DEATH).unwrap_or(1) != 0 {
                         continue;
                     }
-                    let (ctx, cty) = match read_ptr(c + OFF_CREATURE_TRANSFORM) {
-                        Some(tr) => {
-                            let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
-                            let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
-                            ((px / PX_PER_TILE).floor() as i32, (py / PX_PER_TILE).floor() as i32)
-                        }
-                        None => continue,
-                    };
+                    let mut ctx = read_i32(c + OFF_AI_CELL_X).unwrap_or(-1);
+                    let mut cty = read_i32(c + OFF_AI_CELL_Y).unwrap_or(-1);
+                    if ctx < 0 || cty < 0 || ctx >= w_x || cty >= w_y {
+                        let px = read_f32(c + OFF_AI_POS_X).unwrap_or(0.0);
+                        let py = read_f32(c + OFF_AI_POS_Y).unwrap_or(0.0);
+                        ctx = (px / bs).floor() as i32;
+                        cty = (py / bs).floor() as i32;
+                    }
                     let d = (ctx - tx).abs() + (cty - ty).abs();
                     if d <= 3 {
                         if let Some(nm) = read_msvc_string(c + OFF_AI_NAME_HASH_STR + 4)
@@ -402,10 +486,8 @@ pub fn capture_hover_summary() -> Option<String> {
                     }
                 }
                 if near_item.is_none() {
-                    if let Some(tr) = read_ptr(ie + OFF_GO_TRANSFORM) {
-                        let cx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-9999);
-                        let cy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-9999);
-                        if (cx - tx).abs() <= 1 && (cy - ty).abs() <= 1 {
+                    if let Some((cx, cy)) = read_item_entity_tile(ie, bs, w_x, w_y) {
+                        if (cx - tx).abs() <= 1 && (cy - ty).abs() <= 1 && (cx != 0 || cy != 0) {
                             if let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) {
                                 near_item = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR);
                             }
@@ -447,13 +529,9 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     if w_x <= 0 || w_y <= 0 || w_x > MAX_WORLD_DIM || w_y > MAX_WORLD_DIM {
         return None;
     }
-    let mx = read_i32(world + OFF_WORLD_MOUSE_X).unwrap_or(0);
-    let my = read_i32(world + OFF_WORLD_MOUSE_Y).unwrap_or(0);
-    let tx = (mx as f32 / PX_PER_TILE).floor() as i32;
-    let ty = (my as f32 / PX_PER_TILE).floor() as i32;
-    let view_x = read_f32(world + OFF_WORLD_VIEW_POS_X).unwrap_or(0.0);
-    let view_y = read_f32(world + OFF_WORLD_VIEW_POS_Y).unwrap_or(0.0);
-    let block_sz_scaled = read_f32(world + OFF_WORLD_BLOCK_SIZE_SCALED).unwrap_or(0.0);
+    let (tx, ty, mx, my, view_x, view_y, bs, block_sz_scaled, world_px_x, world_px_y) = read_mouse_world_tile(world);
+    let view_sz_x = read_f32(world + OFF_WORLD_VIEW_SIZE_SCALED_X).unwrap_or(0.0);
+    let view_sz_y = read_f32(world + OFF_WORLD_VIEW_SIZE_SCALED_Y).unwrap_or(0.0);
 
     let (day_state, day_time, cycle) = match read_daytime() {
         Some(d) => (d.state, fmt_f1(d.current), fmt_f1(d.cycle)),
@@ -539,6 +617,7 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
         4,
     );
     let mut items_valid_total = 0usize;
+    let mut first_item_debug = String::from("null");
     if let Some((ie_begin, ie_cnt)) = read_vec_slice(
         world + OFF_WORLD_ITEM_ENTITIES_BEGIN,
         world + OFF_WORLD_ITEM_ENTITIES_END,
@@ -552,20 +631,28 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
             }
             let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) else { continue };
             let Some(name) = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR) else { continue };
-            let (ix, iy) = match read_ptr(ie + OFF_GO_TRANSFORM) {
-                Some(tr) => {
-                    let cx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-9999);
-                    let cy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-9999);
-                    if cx >= 0 && cy >= 0 && cx < MAX_WORLD_DIM && cy < MAX_WORLD_DIM {
-                        (cx, cy)
-                    } else {
-                        let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
-                        let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
-                        ((px / PX_PER_TILE).floor() as i32, (py / PX_PER_TILE).floor() as i32)
-                    }
-                }
-                None => continue,
-            };
+            if items_valid_total == 0 {
+                let (lcx, lcy, lpx, lpy, px, py) = match read_ptr(ie + OFF_GO_TRANSFORM) {
+                    Some(tr) => (
+                        read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_X).unwrap_or(-99),
+                        read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_Y).unwrap_or(-99),
+                        fmt_f1(read_f32(tr + OFF_TRANSFORM_LOCAL_POS_X).unwrap_or(0.0)),
+                        fmt_f1(read_f32(tr + OFF_TRANSFORM_LOCAL_POS_Y).unwrap_or(0.0)),
+                        fmt_f1(read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0)),
+                        fmt_f1(read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0)),
+                    ),
+                    None => (-99, -99, 0.0, 0.0, 0.0, 0.0),
+                };
+                let pvx = fmt_f1(read_f32(ie + OFF_ENTITY_PREV_POS_X).unwrap_or(0.0));
+                let pvy = fmt_f1(read_f32(ie + OFF_ENTITY_PREV_POS_Y).unwrap_or(0.0));
+                let bbx = fmt_f1(read_f32(ie + OFF_GO_BBOX_POS_X).unwrap_or(0.0));
+                let bby = fmt_f1(read_f32(ie + OFF_GO_BBOX_POS_Y).unwrap_or(0.0));
+                first_item_debug = format!(
+                    "{{\"lcell\":[{},{}],\"lpos\":[{},{}],\"pos\":[{},{}],\"prev\":[{},{}],\"bb\":[{},{}]}}",
+                    lcx, lcy, lpx, lpy, px, py, pvx, pvy, bbx, bby
+                );
+            }
+            let Some((ix, iy)) = read_item_entity_tile(ie, bs, w_x, w_y) else { continue };
             items_valid_total += 1;
             if items_sample_first5.len() < 5 {
                 items_sample_first5.push(format!(
@@ -632,6 +719,7 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     let mut creatures_raw_total: isize = -1;
     let mut creatures_non_worker = 0usize;
     let mut creatures_skip_death = 0usize;
+    let mut creatures_fail_hp = 0usize;
     let mut creatures_alive_valid = 0usize;
     if let Some(mm) = read_ptr(base + RVA_MONSTERS_PTR_GLOBAL) {
         creatures_raw_total = read_vec_raw_count(mm + OFF_MM_CREATURES_BEGIN, mm + OFF_MM_CREATURES_END, 4);
@@ -651,28 +739,30 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                     creatures_skip_death += 1;
                     continue;
                 }
-                let be = c + OFF_CREATURE_BATTLE_ENTITY;
-                let hp = read_f32(be + OFF_BE_HEALT).unwrap_or(0.0);
-                let max_hp = read_f32(be + OFF_BE_HEALT_MAX).unwrap_or(0.0);
-                if hp <= 0.0 || max_hp <= 0.1 || max_hp >= 100_000.0 {
+                // Byte-verified from Battle::GetHealt (0x271df0) & GetHealtMax (0x271e00):
+                // Creature inherits AI::m_healt (+0x190) and AI::m_healtMax (+0x1C0) as CryptedVariable<float>.
+                let hp = if is_readable(c + OFF_WORKER_HEALT_ENC, 0x14) {
+                    get_crypt((c + OFF_WORKER_HEALT_ENC) as *const c_void)
+                } else { 0.0 };
+                let max_hp = if is_readable(c + OFF_WORKER_HEALT_MAX_ENC, 0x14) {
+                    get_crypt((c + OFF_WORKER_HEALT_MAX_ENC) as *const c_void)
+                } else { 0.0 };
+                if !hp.is_finite() || !max_hp.is_finite() || hp <= 0.0 || max_hp <= 0.1 || max_hp >= 100_000.0 {
+                    creatures_fail_hp += 1;
                     continue;
                 }
                 creatures_alive_valid += 1;
                 let name = read_msvc_string(c + OFF_AI_NAME_HASH_STR + 4)
                     .or_else(|| read_msvc_string(c + OFF_AI_NAME_HASH_STR))
                     .unwrap_or_default();
-                let (ctx, cty) = match read_ptr(c + OFF_CREATURE_TRANSFORM) {
-                    Some(tr) => {
-                        let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
-                        let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
-                        ((px / PX_PER_TILE).floor() as i32, (py / PX_PER_TILE).floor() as i32)
-                    }
-                    None => {
-                        let px = read_f32(c + OFF_AI_POS_X).unwrap_or(0.0);
-                        let py = read_f32(c + OFF_AI_POS_Y).unwrap_or(0.0);
-                        ((px / PX_PER_TILE).floor() as i32, (py / PX_PER_TILE).floor() as i32)
-                    }
-                };
+                let mut ctx = read_i32(c + OFF_AI_CELL_X).unwrap_or(-1);
+                let mut cty = read_i32(c + OFF_AI_CELL_Y).unwrap_or(-1);
+                if ctx < 0 || cty < 0 || ctx >= w_x || cty >= w_y {
+                    let px = read_f32(c + OFF_AI_POS_X).unwrap_or(0.0);
+                    let py = read_f32(c + OFF_AI_POS_Y).unwrap_or(0.0);
+                    ctx = (px / bs).floor() as i32;
+                    cty = (py / bs).floor() as i32;
+                }
                 let row = format!(
                     "{{\"name\":\"{}\",\"hp\":{},\"max_hp\":{},\"tx\":{},\"ty\":{}}}",
                     json_escape(&name), fmt_f1(hp), fmt_f1(max_hp), ctx, cty
@@ -745,11 +835,12 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     }
 
     let debug_counts = format!(
-        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"view_pos\":[{},{}],\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_alive_valid\":{},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{}}}",
-        w_x, w_y, mx, my, fmt_f1(view_x), fmt_f1(view_y), fmt_f1(block_sz_scaled),
+        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"world_mouse_px\":[{},{}],\"view_pos\":[{},{}],\"view_size_scaled\":[{},{}],\"block_size\":{},\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"first_item_debug\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_fail_hp\":{},\"creatures_alive_valid\":{},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{}}}",
+        w_x, w_y, mx, my, fmt_f1(world_px_x), fmt_f1(world_px_y), fmt_f1(view_x), fmt_f1(view_y),
+        fmt_f1(view_sz_x), fmt_f1(view_sz_y), bs as i32, fmt_f1(block_sz_scaled),
         anchor_x, anchor_y, bt_cnt, hover_block_ids[0], hover_block_ids[1], hover_block_ids[2],
-        items_vec_total, items_valid_total,
-        creatures_raw_total, creatures_non_worker, creatures_skip_death, creatures_alive_valid,
+        items_vec_total, items_valid_total, first_item_debug,
+        creatures_raw_total, creatures_non_worker, creatures_skip_death, creatures_fail_hp, creatures_alive_valid,
         workers_raw_total, workers.len(), resources_raw_total
     );
 

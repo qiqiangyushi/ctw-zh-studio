@@ -132,7 +132,7 @@ struct OverlayApp {
     f8_was_down: bool,
     f7_was_down: bool,
     v_was_down: bool,
-    last_v_tap: Option<Instant>,
+    b_was_down: bool,
     frame_count: u64,
     panel_tab: PanelTab,
     ai_bridge: BridgeState,
@@ -141,6 +141,8 @@ struct OverlayApp {
     ai_fab_dragging: bool,
     ai_fab_drag_off: [f32; 2],
     hover_bar_text: String,
+    locked_hover_text: Option<String>,
+    locked_world_state: Option<String>,
     last_hover_poll: Option<Instant>,
     pdb_report: PdbScanReport,
     filter_text: String,
@@ -191,7 +193,7 @@ impl OverlayApp {
             f8_was_down: false,
             f7_was_down: false,
             v_was_down: false,
-            last_v_tap: None,
+            b_was_down: false,
             frame_count: 0,
             pdb_report: PdbScanReport {
                 scanned: false,
@@ -238,6 +240,8 @@ impl OverlayApp {
             ai_fab_dragging: false,
             ai_fab_drag_off: [0.0, 0.0],
             hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
+            locked_hover_text: None,
+            locked_world_state: None,
             last_hover_poll: None,
             guide: GuideState::new(),
         }
@@ -313,34 +317,61 @@ impl OverlayApp {
         }
         self.f8_was_down = down;
 
-        // Double-tap V (within 380ms, no Ctrl/Alt/Shift, not typing) -> auto-hide & screenshot Ask AI
+        // Single-tap V: toggle AI window and lock live cursor target/world_state on open.
+        // Single-tap B: 3-state voice flow (record -> stop_stt fill input -> confirm send).
         const VK_V: i32 = 0x56;
+        const VK_B: i32 = 0x42;
         const VK_SHIFT: i32 = 0x10;
         const VK_CONTROL: i32 = 0x11;
         const VK_MENU: i32 = 0x12;
-        let v_down = unsafe { (GetAsyncKeyState(VK_V) as u16 & 0x8000) != 0 };
         let mod_down = unsafe {
             (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0
         };
+        let v_down = unsafe { (GetAsyncKeyState(VK_V) as u16 & 0x8000) != 0 };
         if v_down && !self.v_was_down && !want_capture_keyboard && !mod_down {
-            let now = Instant::now();
-            if let Some(prev) = self.last_v_tap {
-                if now.duration_since(prev) <= Duration::from_millis(380) {
-                    self.last_v_tap = None;
-                    self.ai_win_open = true;
-                    let q = self.ai_bridge.query.clone();
-                    let ws = world_state::capture_snapshot_json();
-                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskScreen, q, ws);
-                } else {
-                    self.last_v_tap = Some(now);
-                }
+            self.ai_win_open = !self.ai_win_open;
+            if self.ai_win_open {
+                self.locked_hover_text =
+                    world_state::capture_hover_summary().map(|s| s.replacen("悬停：", "锁定：", 1));
+                self.locked_world_state = world_state::capture_snapshot_json();
             } else {
-                self.last_v_tap = Some(now);
+                self.locked_hover_text = None;
+                self.locked_world_state = None;
             }
         }
         self.v_was_down = v_down;
+
+        let b_down = unsafe { (GetAsyncKeyState(VK_B) as u16 & 0x8000) != 0 };
+        let b_allowed = self.ai_bridge.recording || (!want_capture_keyboard && !mod_down);
+        if b_down && !self.b_was_down && b_allowed {
+            if self.ai_bridge.recording {
+                self.ai_bridge.trigger(BridgeMode::VoiceStopStt, String::new());
+            } else if !self.ai_bridge.query.trim().is_empty() {
+                if !self.ai_win_open {
+                    self.ai_win_open = true;
+                    self.locked_hover_text = world_state::capture_hover_summary()
+                        .map(|s| s.replacen("悬停：", "锁定：", 1));
+                    self.locked_world_state = world_state::capture_snapshot_json();
+                }
+                let q = self.ai_bridge.query.clone();
+                let ws = self
+                    .locked_world_state
+                    .clone()
+                    .or_else(world_state::capture_snapshot_json);
+                self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
+            } else {
+                if !self.ai_win_open {
+                    self.ai_win_open = true;
+                    self.locked_hover_text = world_state::capture_hover_summary()
+                        .map(|s| s.replacen("悬停：", "锁定：", 1));
+                    self.locked_world_state = world_state::capture_snapshot_json();
+                }
+                self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
+            }
+        }
+        self.b_was_down = b_down;
 
         // F7: instant spawn at live world cursor (works even when console window is hidden)
         let f7_down = unsafe { (GetAsyncKeyState(VK_F7 as i32) as u16 & 0x8000) != 0 };
@@ -460,22 +491,26 @@ impl OverlayApp {
             .position([def_x, def_y], Condition::FirstUseEver)
             .size([win_w, win_h], Condition::FirstUseEver)
             .build(|| {
-                let voice_lbl = if self.ai_bridge.recording {
-                    "● 说完发送"
+                let has_draft = !self.ai_bridge.query.trim().is_empty();
+                let (voice_lbl, vcol) = if self.ai_bridge.recording {
+                    ("● 停止识别(B)", [0.78, 0.18, 0.16, 1.0])
+                } else if has_draft {
+                    ("发?再按B或回车", [0.72, 0.44, 0.10, 1.0])
                 } else {
-                    "语音提问"
-                };
-                let vcol = if self.ai_bridge.recording {
-                    [0.78, 0.18, 0.16, 1.0]
-                } else {
-                    [0.24, 0.42, 0.28, 1.0]
+                    ("录音(B)", [0.24, 0.42, 0.28, 1.0])
                 };
                 let main_w = (ui.content_region_avail()[0] - 10.0) * 0.68;
                 let _cv = ui.push_style_color(imgui::StyleColor::Button, vcol);
                 if ui.button_with_size(voice_lbl, [main_w, 38.0]) {
                     if self.ai_bridge.recording {
-                        let ws = world_state::capture_snapshot_json();
-                        self.ai_bridge.trigger_with_world_state(BridgeMode::VoiceStopAsk, String::new(), ws);
+                        self.ai_bridge.trigger(BridgeMode::VoiceStopStt, String::new());
+                    } else if has_draft {
+                        let q = self.ai_bridge.query.clone();
+                        let ws = self
+                            .locked_world_state
+                            .clone()
+                            .or_else(world_state::capture_snapshot_json);
+                        self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
                     } else {
                         self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
                     }
@@ -490,13 +525,20 @@ impl OverlayApp {
                 };
                 if ui.button_with_size(scr_lbl, [-1.0, 38.0]) {
                     let q = self.ai_bridge.query.clone();
-                    let ws = world_state::capture_snapshot_json();
+                    let ws = self
+                        .locked_world_state
+                        .clone()
+                        .or_else(world_state::capture_snapshot_json);
                     self.ai_bridge.trigger_with_world_state(BridgeMode::AskScreen, q, ws);
                 }
                 drop(_cb);
 
                 let _th = ui.push_style_color(imgui::StyleColor::Text, [0.96, 0.80, 0.44, 1.0]);
-                ui.text_wrapped(&self.hover_bar_text);
+                let bar_txt = self
+                    .locked_hover_text
+                    .as_deref()
+                    .unwrap_or(&self.hover_bar_text);
+                ui.text_wrapped(bar_txt);
                 drop(_th);
 
                 ui.spacing();
@@ -573,7 +615,10 @@ impl OverlayApp {
                 }
                 if enter_send {
                     let q = self.ai_bridge.query.clone();
-                    let ws = world_state::capture_snapshot_json();
+                    let ws = self
+                        .locked_world_state
+                        .clone()
+                        .or_else(world_state::capture_snapshot_json);
                     self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
                 }
                 let _v_bfp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 5.0]));
@@ -586,7 +631,10 @@ impl OverlayApp {
                 };
                 if ui.button(send_lbl) {
                     let q = self.ai_bridge.query.clone();
-                    let ws = world_state::capture_snapshot_json();
+                    let ws = self
+                        .locked_world_state
+                        .clone()
+                        .or_else(world_state::capture_snapshot_json);
                     self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
                 }
                 ui.same_line();
@@ -597,6 +645,10 @@ impl OverlayApp {
                 drop(_v_bfp);
                 ui.text_disabled(&self.ai_bridge.status);
             });
+        if !open && self.ai_win_open {
+            self.locked_hover_text = None;
+            self.locked_world_state = None;
+        }
         self.ai_win_open = open;
     }
 
