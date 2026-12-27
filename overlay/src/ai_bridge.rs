@@ -144,6 +144,15 @@ impl BridgeState {
 
     /// 启动异步后台请求（不会阻塞渲染帧；AskScreen / VoiceStopAsk 先隐身 0.22s 保证截屏纯净）。
     pub fn trigger(&mut self, mode: BridgeMode, query: String) {
+        self.trigger_with_world_state(mode, query, None);
+    }
+
+    pub fn trigger_with_world_state(
+        &mut self,
+        mode: BridgeMode,
+        query: String,
+        world_state: Option<String>,
+    ) {
         let q = query.trim().to_string();
         let no_query_needed = matches!(
             mode,
@@ -222,7 +231,7 @@ impl BridgeState {
             if matches!(mode, BridgeMode::AskScreen | BridgeMode::VoiceStopAsk) {
                 thread::sleep(Duration::from_millis(CAPTURE_DELAY_MS));
             }
-            let res = perform_request(mode, &req_q);
+            let res = perform_request(mode, &req_q, world_state.as_deref());
             if let Ok(mut guard) = slot.lock() {
                 *guard = Some(res);
             }
@@ -265,6 +274,18 @@ pub fn json_escape(s: &str) -> String {
 }
 
 fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
+    build_http_request_with_ws(mode, query, None)
+}
+
+fn build_http_request_with_ws(
+    mode: BridgeMode,
+    query: &str,
+    world_state: Option<&str>,
+) -> Vec<u8> {
+    let ws_suffix = match world_state.filter(|s| !s.is_empty() && s.len() <= 32 * 1024) {
+        Some(ws) => format!(",\"world_state\":{ws}"),
+        None => String::new(),
+    };
     match mode {
         BridgeMode::Recipe => {
             let path = format!("/recipe?q={}", percent_encode(query));
@@ -275,7 +296,7 @@ fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
         }
         BridgeMode::AskAi => {
             let esc = json_escape(query);
-            let body = format!("{{\"question\":\"{esc}\",\"keyword\":\"{esc}\"}}");
+            let body = format!("{{\"question\":\"{esc}\",\"keyword\":\"{esc}\"{ws_suffix}}}");
             format!(
                 "POST /ask HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -284,7 +305,7 @@ fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
         }
         BridgeMode::AskScreen => {
             let esc = json_escape(query);
-            let body = format!("{{\"question\":\"{esc}\",\"capture_screen\":true}}");
+            let body = format!("{{\"question\":\"{esc}\",\"capture_screen\":true{ws_suffix}}}");
             format!(
                 "POST /ask_screen HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -300,7 +321,7 @@ fn build_http_request(mode: BridgeMode, query: &str) -> Vec<u8> {
         )
         .into_bytes(),
         BridgeMode::VoiceStopAsk => {
-            let body = "{\"capture_screen\":true}";
+            let body = format!("{{\"capture_screen\":true{ws_suffix}}}");
             format!(
                 "POST /voice/stop_ask HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -326,7 +347,7 @@ fn split_http_body(raw: &[u8]) -> Result<(u16, String), String> {
     Ok((status, body))
 }
 
-fn perform_request(mode: BridgeMode, query: &str) -> Result<String, String> {
+fn perform_request(mode: BridgeMode, query: &str, world_state: Option<&str>) -> Result<String, String> {
     let addr: SocketAddr = BRIDGE_ADDR
         .parse()
         .map_err(|_| "无效的本机桥接地址。".to_string())?;
@@ -335,7 +356,7 @@ fn perform_request(mode: BridgeMode, query: &str) -> Result<String, String> {
     })?;
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-    let req = build_http_request(mode, query);
+    let req = build_http_request_with_ws(mode, query, world_state);
     stream
         .write_all(&req)
         .map_err(|_| "发送请求到本机桥接失败。".to_string())?;
@@ -675,5 +696,27 @@ mod tests {
         assert!(st.history.is_empty());
         assert!(st.output.is_empty());
         assert!(st.pending_question.is_none());
+    }
+
+    #[test]
+    fn builds_world_state_field_escapes_and_drops_oversized() {
+        let ws = r#"{"mouse_tile":[10,20],"hover_block":{"front":"dirt"}}"#;
+        let raw = build_http_request_with_ws(BridgeMode::AskAi, "这是\"什么\"\n", Some(ws));
+        let (hdr, body) = String::from_utf8(raw).unwrap().split_once("\r\n\r\n").map(|(h, b)| (h.to_string(), b.to_string())).unwrap();
+        assert!(hdr.contains(&format!("Content-Length: {}", body.len())));
+        assert!(body.contains(r#""question":"这是\"什么\"\n""#));
+        assert!(body.contains(&format!("\"world_state\":{ws}")));
+
+        let raw_scr = String::from_utf8(build_http_request_with_ws(BridgeMode::AskScreen, "看屏幕", Some(ws))).unwrap();
+        assert!(raw_scr.contains("\"capture_screen\":true,\"world_state\":"));
+
+        let huge = "a".repeat(32 * 1024 + 1);
+        let raw_drop = String::from_utf8(build_http_request_with_ws(BridgeMode::AskAi, "hi", Some(&huge))).unwrap();
+        assert!(!raw_drop.contains("world_state"));
+
+        let raw_none = String::from_utf8(build_http_request_with_ws(BridgeMode::AskAi, "hi", None)).unwrap();
+        assert!(!raw_none.contains("world_state"));
+
+        assert_eq!(truncate_chars("你好世界ABC", 4), "你好世界\n…（内容过长已截断）");
     }
 }

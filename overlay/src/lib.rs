@@ -4,6 +4,7 @@ mod guide;
 mod ime_fix;
 mod pdb;
 mod smart_ai;
+mod world_state;
 
 use std::ffi::{c_int, c_void};
 use std::fs::OpenOptions;
@@ -25,7 +26,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, V
 use crate::game_api::{
     add_exp, install_game_hooks, note_render_tick, read_daytime, read_game_speed,
     read_monsters_count, read_shelter_bounds, read_warehouse_summary, read_workers_hp_summary,
-    read_world_mouse_pos, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
+    read_world_mouse_pos, restore_all_monsters_hp, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
     set_all_workers_damage, set_all_workers_hp, set_all_workers_satiety, set_day_or_night,
     set_draw_houses_debug, set_game_speed, set_mana, set_single_item_count,
     spawn_monsters_near_shelter, ResourceItemRow, ShelterBounds, SpawnMode, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
@@ -326,7 +327,8 @@ impl OverlayApp {
                     self.last_v_tap = None;
                     self.ai_win_open = true;
                     let q = self.ai_bridge.query.clone();
-                    self.ai_bridge.trigger(BridgeMode::AskScreen, q);
+                    let ws = world_state::capture_snapshot_json();
+                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskScreen, q, ws);
                 } else {
                     self.last_v_tap = Some(now);
                 }
@@ -455,7 +457,8 @@ impl OverlayApp {
                 let main_w = (ui.content_region_avail()[0] - 10.0) * 0.62;
                 if ui.button_with_size(main_lbl, [main_w, 38.0]) {
                     let q = self.ai_bridge.query.clone();
-                    self.ai_bridge.trigger(BridgeMode::AskScreen, q);
+                    let ws = world_state::capture_snapshot_json();
+                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskScreen, q, ws);
                 }
                 drop(_cb);
                 ui.same_line();
@@ -472,7 +475,8 @@ impl OverlayApp {
                 let _cv = ui.push_style_color(imgui::StyleColor::Button, vcol);
                 if ui.button_with_size(voice_lbl, [-1.0, 38.0]) {
                     if self.ai_bridge.recording {
-                        self.ai_bridge.trigger(BridgeMode::VoiceStopAsk, String::new());
+                        let ws = world_state::capture_snapshot_json();
+                        self.ai_bridge.trigger_with_world_state(BridgeMode::VoiceStopAsk, String::new(), ws);
                     } else {
                         self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
                     }
@@ -553,7 +557,8 @@ impl OverlayApp {
                 }
                 if enter_send {
                     let q = self.ai_bridge.query.clone();
-                    self.ai_bridge.trigger(BridgeMode::AskAi, q);
+                    let ws = world_state::capture_snapshot_json();
+                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
                 }
                 let _v_bfp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 5.0]));
                 let _v_bis = ui.push_style_var(imgui::StyleVar::ItemSpacing([5.0, 6.0]));
@@ -565,7 +570,8 @@ impl OverlayApp {
                 };
                 if ui.button(send_lbl) {
                     let q = self.ai_bridge.query.clone();
-                    self.ai_bridge.trigger(BridgeMode::AskAi, q);
+                    let ws = world_state::capture_snapshot_json();
+                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
                 }
                 ui.same_line();
                 if ui.button("清空") {
@@ -1055,6 +1061,12 @@ impl ImguiRenderLoop for OverlayApp {
                 ));
                 if ui.button("安全版：非矮人生物全压 1 血") {
                     let r = set_all_monsters_hp_one();
+                    self.report(r);
+                    self.workers_hp_cache_frame = 0;
+                }
+                ui.same_line();
+                if ui.button("非矮人恢复满血") {
+                    let r = restore_all_monsters_hp();
                     self.report(r);
                     self.workers_hp_cache_frame = 0;
                 }

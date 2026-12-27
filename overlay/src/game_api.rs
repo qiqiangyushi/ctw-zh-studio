@@ -389,9 +389,9 @@ pub fn set_day_or_night(to_night: bool) -> Result<String, String> {
     let snap = read_daytime().ok_or_else(|| "DayTime 数据无效".to_string())?;
     let target = if to_night {
         let t = if snap.day_end > 1.0 && snap.day_end < snap.cycle {
-            snap.day_end + 1.0
+            snap.day_end + (snap.cycle - snap.day_end) * 0.5
         } else {
-            snap.cycle * 0.55
+            snap.cycle * 0.75
         };
         t.min((snap.cycle - 1.0).max(0.0))
     } else {
@@ -934,6 +934,44 @@ pub fn set_all_monsters_hp_one() -> Result<String, String> {
         }
     }
     Ok(format!("已将 {hit} 只存活野怪/非矮人生物压血至 1"))
+}
+
+/// Restore HP of all living non-worker creatures back to their untouched max HP.
+pub fn restore_all_monsters_hp() -> Result<String, String> {
+    let Some((cptr, ccnt)) = live_creatures_slice() else {
+        return Err("未找到 MonstersManager 生物列表（请先进入存档）".to_string());
+    };
+    let workers = live_workers_slice();
+    let mut hit = 0usize;
+    for i in 0..ccnt {
+        let c = unsafe { *cptr.add(i) };
+        if c.is_null() {
+            continue;
+        }
+        if let Some((wp, wc)) = workers {
+            let mut is_w = false;
+            for j in 0..wc {
+                if unsafe { *wp.add(j) } == c {
+                    is_w = true;
+                    break;
+                }
+            }
+            if is_w {
+                continue;
+            }
+        }
+        let be = (c as usize) + OFF_CREATURE_BATTLE_ENTITY;
+        unsafe {
+            let hp_p = (be + OFF_BE_HEALT) as *mut f32;
+            let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
+            let hp = *hp_p;
+            if hp.is_finite() && mx.is_finite() && hp > 0.0 && hp < mx && mx > 0.1 && mx < 100_000.0 {
+                *hp_p = mx;
+                hit += 1;
+            }
+        }
+    }
+    Ok(format!("已将 {hit} 只存活野怪/非矮人生物恢复满血"))
 }
 
 // Byte-verified RVAs & offsets for speed, shelter bounds, and debug house draw
