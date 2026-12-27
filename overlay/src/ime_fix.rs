@@ -152,10 +152,13 @@ fn update_candidates_from_himc(hwnd: isize) -> String {
                 let page_size = read_u32_le(&buf[..len], 20).unwrap_or(9) as usize;
                 let page_len = if page_size == 0 { 9 } else { page_size.min(9) };
                 let start = page_start.min(count);
-                let end = (start + page_len).min(count);
+                let end = start.saturating_add(page_len).min(count);
                 let mut items = Vec::with_capacity(end.saturating_sub(start));
                 for i in start..end {
-                    let Some(str_off) = read_u32_le(&buf[..len], 24 + i * 4) else {
+                    let Some(off_pos) = i.checked_mul(4).and_then(|v| 24usize.checked_add(v)) else {
+                        break;
+                    };
+                    let Some(str_off) = read_u32_le(&buf[..len], off_pos) else {
                         break;
                     };
                     let off = str_off as usize;
@@ -204,9 +207,9 @@ pub fn draw_candidate_overlay(ui: &hudhook::imgui::Ui, anchor_x: f32, anchor_y: 
         _ => return,
     };
     let line_h = ui.text_line_height_with_spacing();
-    let pad_x = 10.0f32;
-    let pad_y = 6.0f32;
-    let gap = 12.0f32;
+    let pad_x = 12.0f32;
+    let pad_y = 8.0f32;
+    let gap = 14.0f32;
     let labels: Vec<String> = snap
         .items
         .iter()
@@ -225,7 +228,7 @@ pub fn draw_candidate_overlay(ui: &hudhook::imgui::Ui, anchor_x: f32, anchor_y: 
     } else {
         ui.calc_text_size(&snap.comp)[0]
     };
-    let total_w = row_w.max(comp_w).max(120.0) + pad_x * 2.0;
+    let total_w = (row_w.max(comp_w).max(120.0) + pad_x * 2.0).min((ds_w(ui) - 16.0).max(120.0));
     let rows = (if snap.comp.is_empty() { 0 } else { 1 })
         + (if labels.is_empty() { 0 } else { 1 });
     let total_h = (rows as f32) * line_h + pad_y * 2.0;
@@ -234,19 +237,20 @@ pub fn draw_candidate_overlay(ui: &hudhook::imgui::Ui, anchor_x: f32, anchor_y: 
     let x0 = anchor_x.clamp(8.0, (ds[0] - total_w - 8.0).max(8.0));
     let mut y0 = anchor_y - total_h;
     if y0 < 8.0 {
-        y0 = anchor_y + 38.0;
+        y0 = anchor_y + 44.0;
     }
+    y0 = y0.clamp(8.0, (ds[1] - total_h - 8.0).max(8.0));
 
     let dl = ui.get_foreground_draw_list();
     let p_min = [x0, y0];
     let p_max = [x0 + total_w, y0 + total_h];
-    dl.add_rect(p_min, p_max, [0.09, 0.10, 0.13, 0.96])
+    dl.add_rect(p_min, p_max, [0.12, 0.09, 0.07, 0.96])
         .filled(true)
-        .rounding(6.0)
+        .rounding(8.0)
         .build();
     dl.add_rect(p_min, p_max, [0.85, 0.50, 0.18, 0.95])
-        .rounding(6.0)
-        .thickness(1.3)
+        .rounding(8.0)
+        .thickness(1.5)
         .build();
 
     let mut cy = y0 + pad_y;
@@ -256,14 +260,31 @@ pub fn draw_candidate_overlay(ui: &hudhook::imgui::Ui, anchor_x: f32, anchor_y: 
     }
     let mut cx = x0 + pad_x;
     for (i, lbl) in labels.iter().enumerate() {
+        let lw = ui.calc_text_size(lbl)[0];
+        if i > 0 && cx + lw > p_max[0] - pad_x {
+            break;
+        }
         let col = if i == snap.selection {
-            [1.0, 0.84, 0.30, 1.0]
+            dl.add_rect(
+                [cx - 4.0, cy - 1.0],
+                [cx + lw + 4.0, cy + line_h - 2.0],
+                [0.62, 0.34, 0.10, 0.92],
+            )
+            .filled(true)
+            .rounding(4.0)
+            .build();
+            [1.0, 0.97, 0.86, 1.0]
         } else {
             [0.93, 0.91, 0.87, 1.0]
         };
         dl.add_text([cx, cy], col, lbl);
-        cx += ui.calc_text_size(lbl)[0] + gap;
+        cx += lw + gap;
     }
+}
+
+#[inline]
+fn ds_w(ui: &hudhook::imgui::Ui) -> f32 {
+    ui.io().display_size[0]
 }
 
 fn ime_log(msg: String) {
@@ -510,13 +531,14 @@ unsafe extern "system" fn ime_wnd_proc(
                             std::ptr::null_mut(),
                             0,
                         );
-                        if clen > 0 && clen <= 1024 {
+                        if clen >= 2 && clen <= 1024 {
                             let mut cbuf = vec![0u16; (clen as usize) / 2];
+                            let byte_cap = (cbuf.len() * 2) as u32;
                             let cgot = ImmGetCompositionStringW(
                                 himc,
                                 GCS_COMPSTR as u32,
                                 cbuf.as_mut_ptr() as *mut c_void,
-                                clen as u32,
+                                byte_cap,
                             );
                             if cgot > 0 {
                                 let valid = (cgot as usize / 2).min(cbuf.len());
@@ -541,14 +563,15 @@ unsafe extern "system" fn ime_wnd_proc(
                             std::ptr::null_mut(),
                             0,
                         );
-                        if byte_len > 0 && byte_len <= 4096 {
+                        if byte_len >= 2 && byte_len <= 4096 {
                             let u16_len = (byte_len as usize) / 2;
                             let mut buf = vec![0u16; u16_len];
+                            let byte_cap = (buf.len() * 2) as u32;
                             let got = ImmGetCompositionStringW(
                                 himc,
                                 GCS_RESULTSTR as u32,
                                 buf.as_mut_ptr() as *mut c_void,
-                                byte_len as u32,
+                                byte_cap,
                             );
                             if got > 0 {
                                 let valid_len = (got as usize / 2).min(buf.len());
@@ -616,6 +639,9 @@ unsafe extern "system" fn ime_wnd_proc(
             }
             _ => {}
         }
+    }
+    if orig == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     CallWindowProcW(orig, hwnd, msg, wparam, lparam)
 }

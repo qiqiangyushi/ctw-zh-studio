@@ -430,10 +430,10 @@ impl OverlayApp {
             return;
         }
         let ds = ui.io().display_size;
-        let win_w = 530.0;
+        let win_w = 560.0;
         let win_h = 540.0;
-        let def_x = (ds[0] - win_w - 96.0).max(20.0);
-        let def_y = 90.0f32.min((ds[1] - win_h - 20.0).max(20.0));
+        let def_x = (ds[0] - win_w - 108.0).max(20.0);
+        let def_y = 108.0f32.min((ds[1] - win_h - 20.0).max(20.0));
 
         let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.11, 0.09, 0.07, 0.96]);
         let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.76, 0.50, 0.20, 0.95]);
@@ -447,7 +447,13 @@ impl OverlayApp {
             .size([win_w, win_h], Condition::FirstUseEver)
             .build(|| {
                 let _cb = ui.push_style_color(imgui::StyleColor::Button, [0.72, 0.36, 0.08, 1.0]);
-                if ui.button_with_size("看屏幕问 AI（或双击 V）", [310.0, 38.0]) {
+                let main_lbl = if self.ai_bridge.busy {
+                    "分析中…"
+                } else {
+                    "看屏幕问 AI（或双击 V）"
+                };
+                let main_w = (ui.content_region_avail()[0] - 10.0) * 0.62;
+                if ui.button_with_size(main_lbl, [main_w, 38.0]) {
                     let q = self.ai_bridge.query.clone();
                     self.ai_bridge.trigger(BridgeMode::AskScreen, q);
                 }
@@ -473,8 +479,10 @@ impl OverlayApp {
                 }
                 drop(_cv);
 
+                let _v_cfp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 5.0]));
+                let _v_cis = ui.push_style_var(imgui::StyleVar::ItemSpacing([6.0, 6.0]));
                 let mut quick_q: Option<&'static str> = None;
-                for (idx, q) in ["钓鱼竿", "喷气背包", "磁谐振器", "外星电池", "空间传送机"]
+                for (idx, q) in ["钓鱼竿", "喷气背包", "磁谐振器", "外星电池", "传送机"]
                     .iter()
                     .enumerate()
                 {
@@ -485,12 +493,14 @@ impl OverlayApp {
                         quick_q = Some(*q);
                     }
                 }
+                drop(_v_cis);
+                drop(_v_cfp);
                 if let Some(q) = quick_q {
                     self.ai_bridge.trigger(BridgeMode::Recipe, q.to_string());
                 }
 
                 ui.spacing();
-                let out_h = (ui.content_region_avail()[1] - 72.0).max(160.0);
+                let out_h = (ui.content_region_avail()[1] - 78.0).max(160.0);
                 ui.child_window("ai_chat_out")
                     .size([0.0, out_h])
                     .border(true)
@@ -499,7 +509,7 @@ impl OverlayApp {
                     });
 
                 ui.spacing();
-                let _wi = ui.push_item_width(-226.0);
+                let _wi = ui.push_item_width(-252.0);
                 let enter_send = ui
                     .input_text("##ai_chat_in", &mut self.ai_bridge.query)
                     .hint("继续追问，或输物品名...")
@@ -509,19 +519,26 @@ impl OverlayApp {
                 if ui.is_item_active() {
                     let rp = ui.item_rect_min();
                     ime_fix::set_composition_pos(rp[0], rp[1] - 4.0);
-                    ime_fix::draw_candidate_overlay(ui, rp[0], rp[1] - 6.0);
+                    ime_fix::draw_candidate_overlay(ui, rp[0], rp[1] - 8.0);
                 }
                 if enter_send {
                     let q = self.ai_bridge.query.clone();
                     self.ai_bridge.trigger(BridgeMode::AskAi, q);
                 }
+                let _v_bfp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 5.0]));
+                let _v_bis = ui.push_style_var(imgui::StyleVar::ItemSpacing([6.0, 6.0]));
                 ui.same_line();
                 if ui.button("查配方") {
                     let q = self.ai_bridge.query.clone();
                     self.ai_bridge.trigger(BridgeMode::Recipe, q);
                 }
                 ui.same_line();
-                if ui.button("发送") {
+                let send_lbl = if self.ai_bridge.busy {
+                    "发送中…"
+                } else {
+                    "发送"
+                };
+                if ui.button(send_lbl) {
                     let q = self.ai_bridge.query.clone();
                     self.ai_bridge.trigger(BridgeMode::AskAi, q);
                 }
@@ -529,6 +546,8 @@ impl OverlayApp {
                 if ui.button("清空") {
                     self.ai_bridge.trigger(BridgeMode::ChatClear, String::new());
                 }
+                drop(_v_bis);
+                drop(_v_bfp);
                 ui.text_disabled(&self.ai_bridge.status);
             });
         self.ai_win_open = open;
