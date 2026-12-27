@@ -447,6 +447,51 @@ impl OverlayApp {
         ui.spacing();
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
+
+    /// 科技树旁的暖铜可拖动「AI」悬浮小按钮（即使主面板隐藏也显示，点击直开/收起 AI 界面）。
+    fn draw_ai_fab(&mut self, ui: &Ui) {
+        let ds = ui.io().display_size;
+        let def_x = (ds[0] - 96.0).max(20.0);
+        let def_y = (ds[1] * 0.44).max(120.0);
+
+        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.16, 0.11, 0.07, 0.92]);
+        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.84, 0.56, 0.22, 0.96]);
+        let _c_bt = ui.push_style_color(imgui::StyleColor::Button, [0.56, 0.30, 0.09, 1.0]);
+        let _c_bh = ui.push_style_color(imgui::StyleColor::ButtonHovered, [0.88, 0.48, 0.10, 1.0]);
+        let _c_ba = ui.push_style_color(imgui::StyleColor::ButtonActive, [0.98, 0.58, 0.14, 1.0]);
+        let _c_tx = ui.push_style_color(imgui::StyleColor::Text, [1.0, 0.94, 0.78, 1.0]);
+        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
+        let _v_wb = ui.push_style_var(imgui::StyleVar::WindowBorderSize(2.0));
+        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([8.0, 7.0]));
+        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(8.0));
+
+        let mut clicked = false;
+        ui.window("##ctw_ai_fab")
+            .position([def_x, def_y], Condition::FirstUseEver)
+            .title_bar(false)
+            .resizable(false)
+            .scrollbar(false)
+            .always_auto_resize(true)
+            .movable(true)
+            .build(|| {
+                if ui.button_with_size("AI", [56.0, 42.0]) {
+                    clicked = true;
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text("AI 助手（点击开/关 · 拖动暖铜边框移到科技树旁）");
+                }
+            });
+
+        if clicked {
+            if self.visible && self.panel_tab == PanelTab::Ai {
+                self.visible = false;
+            } else {
+                self.visible = true;
+                self.panel_tab = PanelTab::Ai;
+                self.guide.back_to_console();
+            }
+        }
+    }
 }
 
 impl ImguiRenderLoop for OverlayApp {
@@ -502,6 +547,9 @@ impl ImguiRenderLoop for OverlayApp {
                 dl.add_text([sx + 26.0, sy - 10.0], col, tag);
             }
         }
+
+        // 常驻科技树旁的暖铜可拖动「AI」悬浮小按钮
+        self.draw_ai_fab(ui);
 
         if !self.visible {
             return;
