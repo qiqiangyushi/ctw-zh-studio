@@ -140,6 +140,8 @@ struct OverlayApp {
     ai_fab_pos: Option<[f32; 2]>,
     ai_fab_dragging: bool,
     ai_fab_drag_off: [f32; 2],
+    hover_bar_text: String,
+    last_hover_poll: Option<Instant>,
     pdb_report: PdbScanReport,
     filter_text: String,
     show_core_only: bool,
@@ -235,6 +237,8 @@ impl OverlayApp {
             ai_fab_pos: load_fab_pos(),
             ai_fab_dragging: false,
             ai_fab_drag_off: [0.0, 0.0],
+            hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
+            last_hover_poll: None,
             guide: GuideState::new(),
         }
     }
@@ -442,26 +446,20 @@ impl OverlayApp {
         let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
         let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([14.0, 12.0]));
 
+        if self.last_hover_poll.map(|t| t.elapsed().as_millis() >= 100).unwrap_or(true) {
+            self.last_hover_poll = Some(Instant::now());
+            if let Some(s) = world_state::capture_hover_summary() {
+                self.hover_bar_text = s;
+            } else {
+                self.hover_bar_text = "悬停：未进存档".to_string();
+            }
+        }
         let mut open = self.ai_win_open;
         ui.window("AI 助手##ctw_ai_chat")
             .opened(&mut open)
             .position([def_x, def_y], Condition::FirstUseEver)
             .size([win_w, win_h], Condition::FirstUseEver)
             .build(|| {
-                let _cb = ui.push_style_color(imgui::StyleColor::Button, [0.72, 0.36, 0.08, 1.0]);
-                let main_lbl = if self.ai_bridge.busy {
-                    "分析中…"
-                } else {
-                    "看屏幕问 AI（双击 V）"
-                };
-                let main_w = (ui.content_region_avail()[0] - 10.0) * 0.62;
-                if ui.button_with_size(main_lbl, [main_w, 38.0]) {
-                    let q = self.ai_bridge.query.clone();
-                    let ws = world_state::capture_snapshot_json();
-                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskScreen, q, ws);
-                }
-                drop(_cb);
-                ui.same_line();
                 let voice_lbl = if self.ai_bridge.recording {
                     "● 说完发送"
                 } else {
@@ -472,8 +470,9 @@ impl OverlayApp {
                 } else {
                     [0.24, 0.42, 0.28, 1.0]
                 };
+                let main_w = (ui.content_region_avail()[0] - 10.0) * 0.68;
                 let _cv = ui.push_style_color(imgui::StyleColor::Button, vcol);
-                if ui.button_with_size(voice_lbl, [-1.0, 38.0]) {
+                if ui.button_with_size(voice_lbl, [main_w, 38.0]) {
                     if self.ai_bridge.recording {
                         let ws = world_state::capture_snapshot_json();
                         self.ai_bridge.trigger_with_world_state(BridgeMode::VoiceStopAsk, String::new(), ws);
@@ -482,6 +481,23 @@ impl OverlayApp {
                     }
                 }
                 drop(_cv);
+                ui.same_line();
+                let _cb = ui.push_style_color(imgui::StyleColor::Button, [0.72, 0.36, 0.08, 1.0]);
+                let scr_lbl = if self.ai_bridge.busy {
+                    "分析中…"
+                } else {
+                    "截屏问"
+                };
+                if ui.button_with_size(scr_lbl, [-1.0, 38.0]) {
+                    let q = self.ai_bridge.query.clone();
+                    let ws = world_state::capture_snapshot_json();
+                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskScreen, q, ws);
+                }
+                drop(_cb);
+
+                let _th = ui.push_style_color(imgui::StyleColor::Text, [0.96, 0.80, 0.44, 1.0]);
+                ui.text_wrapped(&self.hover_bar_text);
+                drop(_th);
 
                 ui.spacing();
                 let out_h = (ui.content_region_avail()[1] - 78.0).max(160.0);

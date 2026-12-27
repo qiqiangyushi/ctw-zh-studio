@@ -1,8 +1,9 @@
 //! 按需只读 WorldState 采集器（严格只读，零内存写入，零新依赖，纯 i686 FFI）。
 //! 偏移依据：CraftWorld_steam.pdb (MSF 7.00 TPI+DBI) 与 CraftWorld.exe 字节核实。
-//! 仅在用户主动触发 AskAi / AskScreen / VoiceStopAsk 时于渲染线程抓一次紧凑 JSON（<=32KB）。
+//! 仅在用户主动触发 AskAi / AskScreen / VoiceStopAsk 时于渲染线程抓一次紧凑 JSON（<=32KB）；
+//! 顶部悬停条通过 capture_hover_summary() 以 100ms 间隔轻量刷新。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -15,6 +16,7 @@ const MAX_WORLD_STATE_BYTES: usize = 32 * 1024;
 const MAX_WORLD_DIM: i32 = 4096;
 const MAX_BLOCK_TYPES: usize = 8192;
 const MAX_ITEM_ENTITIES: usize = 4000;
+const MAX_VIEWPORT_ITEMS: usize = 48;
 const MAX_WORKERS: usize = 64;
 const MAX_CREATURES: usize = 256;
 const MAX_RESOURCES: usize = 4096;
@@ -37,8 +39,11 @@ const OFF_WORLD_ITEM_ENTITIES_END: usize = 0x198;
 const OFF_WORLD_MOUSE_X: usize = 0x240;
 const OFF_WORLD_MOUSE_Y: usize = 0x244;
 const OFF_WORLD_BLOCKS: usize = 0x468;
+const OFF_WORLD_VIEW_POS_X: usize = 0x46C;
+const OFF_WORLD_VIEW_POS_Y: usize = 0x470;
 const OFF_WORLD_SIZE_X: usize = 0x47C;
 const OFF_WORLD_SIZE_Y: usize = 0x480;
+const OFF_WORLD_BLOCK_SIZE_SCALED: usize = 0x48C;
 
 // Block (0x20 bytes) & BlockType
 const BLOCK_STRIDE: usize = 0x20;
@@ -51,6 +56,8 @@ const OFF_BLOCK_TYPE_NAME_STR: usize = 0x84; // iqHashStringBase<32>(+0x80) -> B
 const CRAFT_RES_STRIDE: usize = 0x298;
 const OFF_RES_FLAGS: usize = 0x40;
 const FLAG_RES_SKIP: u32 = 0x0200_0000;
+const OFF_RES_NAME_STR: usize = 0x5C; // PDB: CraftResource.Name(+0x58) -> BaseString(+0x04)
+const OFF_RES_NAME_STR_FALLBACK: usize = 0x04; // game_api.rs verified fallback
 
 // ItemEntity / Transform / Item
 const OFF_GO_TRANSFORM: usize = 0x28;
@@ -264,9 +271,164 @@ unsafe fn read_vec_slice(begin_addr: usize, end_addr: usize, stride: usize, max_
     Some((begin, count))
 }
 
+unsafe fn read_vec_raw_count(begin_addr: usize, end_addr: usize, stride: usize) -> isize {
+    let Some(begin) = read_ptr(begin_addr) else { return -1 };
+    let Some(end) = read_ptr(end_addr) else { return -1 };
+    if end < begin || stride == 0 {
+        return -2;
+    }
+    ((end - begin) / stride) as isize
+}
+
 #[inline]
 fn fmt_f1(v: f32) -> f32 {
     if v.is_finite() { (v * 10.0).round() / 10.0 } else { 0.0 }
+}
+
+unsafe fn read_hover_block(world: usize, w_x: i32, w_y: i32, tx: i32, ty: i32) -> (String, String, String, [i32; 3], usize) {
+    let bt_slice = read_vec_slice(
+        world + OFF_WORLD_BLOCK_TYPES_BEGIN,
+        world + OFF_WORLD_BLOCK_TYPES_END,
+        4,
+        MAX_BLOCK_TYPES,
+    );
+    let bt_cnt = bt_slice.map(|(_, c)| c).unwrap_or(0);
+    let mut front = String::new();
+    let mut back = String::new();
+    let mut bg = String::new();
+    let mut ids = [-1i32, -1i32, -1i32];
+    if tx >= 0 && ty >= 0 && tx < w_x && ty < w_y {
+        if let (Some(blocks_ptr), Some((bt_begin, _))) = (read_ptr(world + OFF_WORLD_BLOCKS), bt_slice) {
+            let idx = (ty as usize).checked_mul(w_x as usize).and_then(|v| v.checked_add(tx as usize));
+            if let Some(cell_off) = idx.and_then(|v| v.checked_mul(BLOCK_STRIDE)) {
+                let cell = blocks_ptr.checked_add(cell_off).unwrap_or(0);
+                if is_readable(cell, BLOCK_STRIDE) {
+                    if let Some(fid) = read_i16(cell + OFF_BLOCK_FRONT) {
+                        ids[0] = fid as i32;
+                        front = read_block_type_name(bt_begin, bt_cnt, fid);
+                    }
+                    if let Some(bid) = read_i16(cell + OFF_BLOCK_BACK) {
+                        ids[1] = bid as i32;
+                        back = read_block_type_name(bt_begin, bt_cnt, bid);
+                    }
+                    if let Some(gid) = read_i16(cell + OFF_BLOCK_BG) {
+                        ids[2] = gid as i32;
+                        bg = read_block_type_name(bt_begin, bt_cnt, gid);
+                    }
+                }
+            }
+        }
+    }
+    (front, back, bg, ids, bt_cnt)
+}
+
+/// 轻量只读悬停摘要（供 AI 助手顶部每 100ms 刷新一次）：返回 `悬停：<标签> | 坐标 (tx,ty)`。
+pub fn capture_hover_summary() -> Option<String> {
+    let base = unsafe { GetModuleHandleA(std::ptr::null()) as usize };
+    if base < 0x10000 {
+        return None;
+    }
+    unsafe {
+        let world = read_ptr(base + RVA_WORLD_PTR_GLOBAL)?;
+        let w_x = read_i32(world + OFF_WORLD_SIZE_X)?;
+        let w_y = read_i32(world + OFF_WORLD_SIZE_Y)?;
+        if w_x <= 0 || w_y <= 0 || w_x > MAX_WORLD_DIM || w_y > MAX_WORLD_DIM {
+            return None;
+        }
+        let mx = read_i32(world + OFF_WORLD_MOUSE_X).unwrap_or(0);
+        let my = read_i32(world + OFF_WORLD_MOUSE_Y).unwrap_or(0);
+        let tx = (mx as f32 / PX_PER_TILE).floor() as i32;
+        let ty = (my as f32 / PX_PER_TILE).floor() as i32;
+
+        // 1. Check creatures near mouse (<= 3 tiles)
+        if let Some(mm) = read_ptr(base + RVA_MONSTERS_PTR_GLOBAL) {
+            if let Some((cp_begin, cp_cnt)) = read_vec_slice(
+                mm + OFF_MM_CREATURES_BEGIN,
+                mm + OFF_MM_CREATURES_END,
+                4,
+                MAX_CREATURES,
+            ) {
+                let mut best: Option<(i32, String)> = None;
+                for i in 0..cp_cnt {
+                    let Some(c) = read_ptr(cp_begin + i * 4) else { continue };
+                    if read_u8(c + OFF_AI_IS_DEATH).unwrap_or(1) != 0 {
+                        continue;
+                    }
+                    let (ctx, cty) = match read_ptr(c + OFF_CREATURE_TRANSFORM) {
+                        Some(tr) => {
+                            let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
+                            let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
+                            ((px / PX_PER_TILE).floor() as i32, (py / PX_PER_TILE).floor() as i32)
+                        }
+                        None => continue,
+                    };
+                    let d = (ctx - tx).abs() + (cty - ty).abs();
+                    if d <= 3 {
+                        if let Some(nm) = read_msvc_string(c + OFF_AI_NAME_HASH_STR + 4)
+                            .or_else(|| read_msvc_string(c + OFF_AI_NAME_HASH_STR))
+                        {
+                            if best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                                best = Some((d, nm));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, nm)) = best {
+                    return Some(format!("悬停：{nm} | 坐标 ({tx},{ty})"));
+                }
+            }
+        }
+
+        // 2. Check hovered/selected/nearby item entities
+        if let Some((ie_begin, ie_cnt)) = read_vec_slice(
+            world + OFF_WORLD_ITEM_ENTITIES_BEGIN,
+            world + OFF_WORLD_ITEM_ENTITIES_END,
+            4,
+            MAX_ITEM_ENTITIES,
+        ) {
+            let mut near_item: Option<String> = None;
+            for i in 0..ie_cnt {
+                let Some(ie) = read_ptr(ie_begin + i * 4) else { continue };
+                if read_u8(ie + OFF_ENTITY_NEED_REMOVE).unwrap_or(1) != 0 {
+                    continue;
+                }
+                let is_hover = read_u8(ie + OFF_IE_IS_HOVER).unwrap_or(0) != 0;
+                let is_sel = read_u8(ie + OFF_IE_IS_SELECTED).unwrap_or(0) != 0;
+                if is_hover || is_sel {
+                    if let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) {
+                        if let Some(nm) = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR) {
+                            return Some(format!("悬停：{nm} | 坐标 ({tx},{ty})"));
+                        }
+                    }
+                }
+                if near_item.is_none() {
+                    if let Some(tr) = read_ptr(ie + OFF_GO_TRANSFORM) {
+                        let cx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-9999);
+                        let cy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-9999);
+                        if (cx - tx).abs() <= 1 && (cy - ty).abs() <= 1 {
+                            if let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) {
+                                near_item = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(nm) = near_item {
+                return Some(format!("悬停：{nm} | 坐标 ({tx},{ty})"));
+            }
+        }
+
+        // 3. Fallback to front / back block at mouse tile
+        let (front, back, _bg, _ids, _bt_cnt) = read_hover_block(world, w_x, w_y, tx, ty);
+        let label = if !front.is_empty() {
+            front
+        } else if !back.is_empty() {
+            back
+        } else {
+            "空".to_string()
+        };
+        Some(format!("悬停：{label} | 坐标 ({tx},{ty})"))
+    }
 }
 
 /// 按需抓一份严格只读的实时世界状态 JSON（<=32KB）；主菜单或异常指针安全返回 None。
@@ -289,94 +451,28 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     let my = read_i32(world + OFF_WORLD_MOUSE_Y).unwrap_or(0);
     let tx = (mx as f32 / PX_PER_TILE).floor() as i32;
     let ty = (my as f32 / PX_PER_TILE).floor() as i32;
+    let view_x = read_f32(world + OFF_WORLD_VIEW_POS_X).unwrap_or(0.0);
+    let view_y = read_f32(world + OFF_WORLD_VIEW_POS_Y).unwrap_or(0.0);
+    let block_sz_scaled = read_f32(world + OFF_WORLD_BLOCK_SIZE_SCALED).unwrap_or(0.0);
 
     let (day_state, day_time, cycle) = match read_daytime() {
         Some(d) => (d.state, fmt_f1(d.current), fmt_f1(d.cycle)),
         None => (-1, 0.0, 0.0),
     };
 
-    // 1. Hover block (front / back / bg)
-    let mut front = String::new();
-    let mut back = String::new();
-    let mut bg = String::new();
-    if tx >= 0 && ty >= 0 && tx < w_x && ty < w_y {
-        if let (Some(blocks_ptr), Some((bt_begin, bt_cnt))) = (
-            read_ptr(world + OFF_WORLD_BLOCKS),
-            read_vec_slice(world + OFF_WORLD_BLOCK_TYPES_BEGIN, world + OFF_WORLD_BLOCK_TYPES_END, 4, MAX_BLOCK_TYPES),
-        ) {
-            let idx = (ty as usize).checked_mul(w_x as usize).and_then(|v| v.checked_add(tx as usize));
-            if let Some(cell_off) = idx.and_then(|v| v.checked_mul(BLOCK_STRIDE)) {
-                let cell = blocks_ptr.checked_add(cell_off).unwrap_or(0);
-                if is_readable(cell, BLOCK_STRIDE) {
-                    if let Some(fid) = read_i16(cell + OFF_BLOCK_FRONT) {
-                        front = read_block_type_name(bt_begin, bt_cnt, fid);
-                    }
-                    if let Some(bid) = read_i16(cell + OFF_BLOCK_BACK) {
-                        back = read_block_type_name(bt_begin, bt_cnt, bid);
-                    }
-                    if let Some(gid) = read_i16(cell + OFF_BLOCK_BG) {
-                        bg = read_block_type_name(bt_begin, bt_cnt, gid);
-                    }
-                }
-            }
-        }
-    }
+    // 1. Hover block (front / back / bg) + block debug ids
+    let (front, back, bg, hover_block_ids, bt_cnt) = read_hover_block(world, w_x, w_y, tx, ty);
 
-    // 2. Hover items & viewport items (m_itemEntities)
-    let mut hover_items = Vec::new();
-    let mut viewport_items = Vec::new();
-    let mut seen_vp = HashSet::new();
-    if let Some((ie_begin, ie_cnt)) = read_vec_slice(
-        world + OFF_WORLD_ITEM_ENTITIES_BEGIN,
-        world + OFF_WORLD_ITEM_ENTITIES_END,
-        4,
-        MAX_ITEM_ENTITIES,
-    ) {
-        for i in 0..ie_cnt {
-            let Some(ie) = read_ptr(ie_begin + i * 4) else { continue };
-            if read_u8(ie + OFF_ENTITY_NEED_REMOVE).unwrap_or(1) != 0 {
-                continue;
-            }
-            let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) else { continue };
-            let Some(name) = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR) else { continue };
-            let (ix, iy) = match read_ptr(ie + OFF_GO_TRANSFORM) {
-                Some(tr) => {
-                    let cx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-9999);
-                    let cy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-9999);
-                    if cx >= 0 && cy >= 0 && cx < MAX_WORLD_DIM && cy < MAX_WORLD_DIM {
-                        (cx, cy)
-                    } else {
-                        let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
-                        let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
-                        ((px / PX_PER_TILE).floor() as i32, (py / PX_PER_TILE).floor() as i32)
-                    }
-                }
-                None => continue,
-            };
-            let dx = (ix - tx).abs();
-            let dy = (iy - ty).abs();
-            let is_hover = read_u8(ie + OFF_IE_IS_HOVER).unwrap_or(0) != 0;
-            let is_sel = read_u8(ie + OFF_IE_IS_SELECTED).unwrap_or(0) != 0;
-            if (is_hover || is_sel || (dx <= 3 && dy <= 3)) && hover_items.len() < 16 {
-                hover_items.push(format!(
-                    "{{\"name\":\"{}\",\"tx\":{},\"ty\":{},\"hover\":{},\"selected\":{}}}",
-                    json_escape(&name), ix, iy, is_hover, is_sel
-                ));
-            }
-            if dx <= 18 && dy <= 18 && viewport_items.len() < 24 && seen_vp.insert(name.clone()) {
-                viewport_items.push(format!(
-                    "{{\"name\":\"{}\",\"tx\":{},\"ty\":{}}}",
-                    json_escape(&name), ix, iy
-                ));
-            }
-        }
-    }
-
-    // 3. Workers (AIManager)
+    // 2. Workers (AIManager) — collected before viewport_items so we can sort by dwarf centroid
     let mut worker_ptrs = HashSet::new();
     let mut workers = Vec::new();
+    let mut wx_sum = 0i64;
+    let mut wy_sum = 0i64;
+    let mut w_pos_cnt = 0i64;
+    let mut workers_raw_total: isize = -1;
     let get_crypt: CryptedGetF32Fn = std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
     if let Some(ai_mgr) = read_ptr(base + RVA_AI_MANAGER_PTR_GLOBAL) {
+        workers_raw_total = read_vec_raw_count(ai_mgr + OFF_AI_WORKERS_BEGIN, ai_mgr + OFF_AI_WORKERS_END, 4);
         if let Some((wp_begin, wp_cnt)) = read_vec_slice(
             ai_mgr + OFF_AI_WORKERS_BEGIN,
             ai_mgr + OFF_AI_WORKERS_END,
@@ -415,6 +511,11 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                 };
                 let wtx = read_i32(w + OFF_AI_CELL_X).unwrap_or(0);
                 let wty = read_i32(w + OFF_AI_CELL_Y).unwrap_or(0);
+                if wtx >= 0 && wty >= 0 && wtx < MAX_WORLD_DIM && wty < MAX_WORLD_DIM {
+                    wx_sum += wtx as i64;
+                    wy_sum += wty as i64;
+                    w_pos_cnt += 1;
+                }
                 workers.push(format!(
                     "{{\"name\":\"{}\",\"hp\":{},\"max_hp\":{},\"satiety\":{},\"state\":{},\"cur_task_type\":{},\"next_task_type\":{},\"tx\":{},\"ty\":{}}}",
                     json_escape(&name), hp, max_hp, sat, state, cur_task, next_task, wtx, wty
@@ -422,11 +523,118 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
             }
         }
     }
+    let (anchor_x, anchor_y) = if w_pos_cnt > 0 {
+        ((wx_sum / w_pos_cnt) as i32, (wy_sum / w_pos_cnt) as i32)
+    } else {
+        (tx, ty)
+    };
+
+    // 3. Item entities (full map deduped top 48 nearest to anchor + debug sample)
+    let mut hover_items = Vec::new();
+    let mut items_sample_first5 = Vec::new();
+    let mut all_items: Vec<(i64, String, i32, i32)> = Vec::new();
+    let items_vec_total = read_vec_raw_count(
+        world + OFF_WORLD_ITEM_ENTITIES_BEGIN,
+        world + OFF_WORLD_ITEM_ENTITIES_END,
+        4,
+    );
+    let mut items_valid_total = 0usize;
+    if let Some((ie_begin, ie_cnt)) = read_vec_slice(
+        world + OFF_WORLD_ITEM_ENTITIES_BEGIN,
+        world + OFF_WORLD_ITEM_ENTITIES_END,
+        4,
+        MAX_ITEM_ENTITIES,
+    ) {
+        for i in 0..ie_cnt {
+            let Some(ie) = read_ptr(ie_begin + i * 4) else { continue };
+            if read_u8(ie + OFF_ENTITY_NEED_REMOVE).unwrap_or(1) != 0 {
+                continue;
+            }
+            let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) else { continue };
+            let Some(name) = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR) else { continue };
+            let (ix, iy) = match read_ptr(ie + OFF_GO_TRANSFORM) {
+                Some(tr) => {
+                    let cx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-9999);
+                    let cy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-9999);
+                    if cx >= 0 && cy >= 0 && cx < MAX_WORLD_DIM && cy < MAX_WORLD_DIM {
+                        (cx, cy)
+                    } else {
+                        let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
+                        let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
+                        ((px / PX_PER_TILE).floor() as i32, (py / PX_PER_TILE).floor() as i32)
+                    }
+                }
+                None => continue,
+            };
+            items_valid_total += 1;
+            if items_sample_first5.len() < 5 {
+                items_sample_first5.push(format!(
+                    "{{\"name\":\"{}\",\"tx\":{},\"ty\":{}}}",
+                    json_escape(&name), ix, iy
+                ));
+            }
+            let is_hover = read_u8(ie + OFF_IE_IS_HOVER).unwrap_or(0) != 0;
+            let is_sel = read_u8(ie + OFF_IE_IS_SELECTED).unwrap_or(0) != 0;
+            let dx_m = (ix - tx).abs();
+            let dy_m = (iy - ty).abs();
+            if (is_hover || is_sel || (dx_m <= 3 && dy_m <= 3)) && hover_items.len() < 16 {
+                hover_items.push(format!(
+                    "{{\"name\":\"{}\",\"tx\":{},\"ty\":{},\"hover\":{},\"selected\":{}}}",
+                    json_escape(&name), ix, iy, is_hover, is_sel
+                ));
+            }
+            let ddx = (ix - anchor_x) as i64;
+            let ddy = (iy - anchor_y) as i64;
+            all_items.push((ddx * ddx + ddy * ddy, name, ix, iy));
+        }
+    }
+    all_items.sort_by_key(|t| t.0);
+    let mut viewport_items = Vec::new();
+    let mut seen_vp = HashSet::new();
+    let mut map_items_acc: HashMap<String, (usize, i64, Vec<[i32; 2]>)> = HashMap::new();
+    for (d2, name, ix, iy) in all_items {
+        if viewport_items.len() < MAX_VIEWPORT_ITEMS && seen_vp.insert(name.clone()) {
+            viewport_items.push(format!(
+                "{{\"name\":\"{}\",\"tx\":{},\"ty\":{}}}",
+                json_escape(&name), ix, iy
+            ));
+        }
+        let entry = map_items_acc.entry(name).or_insert((0, d2, Vec::with_capacity(3)));
+        entry.0 += 1;
+        if d2 < entry.1 {
+            entry.1 = d2;
+        }
+        if entry.2.len() < 3 {
+            entry.2.push([ix, iy]);
+        }
+    }
+    let mut map_items_vec: Vec<(i64, String, usize, Vec<[i32; 2]>)> = map_items_acc
+        .into_iter()
+        .map(|(nm, (cnt, min_d2, coords))| (min_d2, nm, cnt, coords))
+        .collect();
+    map_items_vec.sort_by_key(|t| t.0);
+    let map_items: Vec<String> = map_items_vec
+        .into_iter()
+        .take(48)
+        .map(|(_d2, nm, cnt, coords)| {
+            let cs: Vec<String> = coords.iter().map(|c| format!("[{},{}]", c[0], c[1])).collect();
+            format!(
+                "{{\"name\":\"{}\",\"count\":{},\"coords\":[{}]}}",
+                json_escape(&nm), cnt, cs.join(",")
+            )
+        })
+        .collect();
 
     // 4. Creatures / enemies (MonstersManager)
     let mut hover_creatures = Vec::new();
     let mut enemies = Vec::new();
+    let mut map_creatures_acc: HashMap<String, (usize, i64, [i32; 2])> = HashMap::new();
+    let mut creatures_raw_total: isize = -1;
+    let mut creatures_non_worker = 0usize;
+    let mut creatures_skip_death = 0usize;
+    let mut creatures_alive_valid = 0usize;
     if let Some(mm) = read_ptr(base + RVA_MONSTERS_PTR_GLOBAL) {
+        creatures_raw_total = read_vec_raw_count(mm + OFF_MM_CREATURES_BEGIN, mm + OFF_MM_CREATURES_END, 4);
         if let Some((cp_begin, cp_cnt)) = read_vec_slice(
             mm + OFF_MM_CREATURES_BEGIN,
             mm + OFF_MM_CREATURES_END,
@@ -438,7 +646,9 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                 if worker_ptrs.contains(&c) {
                     continue;
                 }
+                creatures_non_worker += 1;
                 if !is_readable(c + OFF_AI_IS_DEATH, 1) || read_u8(c + OFF_AI_IS_DEATH).unwrap_or(1) != 0 {
+                    creatures_skip_death += 1;
                     continue;
                 }
                 let be = c + OFF_CREATURE_BATTLE_ENTITY;
@@ -447,6 +657,7 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                 if hp <= 0.0 || max_hp <= 0.1 || max_hp >= 100_000.0 {
                     continue;
                 }
+                creatures_alive_valid += 1;
                 let name = read_msvc_string(c + OFF_AI_NAME_HASH_STR + 4)
                     .or_else(|| read_msvc_string(c + OFF_AI_NAME_HASH_STR))
                     .unwrap_or_default();
@@ -472,12 +683,39 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                 if enemies.len() < 24 {
                     enemies.push(row);
                 }
+                if !name.is_empty() {
+                    let cdx = (ctx - anchor_x) as i64;
+                    let cdy = (cty - anchor_y) as i64;
+                    let cd2 = cdx * cdx + cdy * cdy;
+                    let entry = map_creatures_acc.entry(name).or_insert((0, cd2, [ctx, cty]));
+                    entry.0 += 1;
+                    if cd2 < entry.1 {
+                        entry.1 = cd2;
+                        entry.2 = [ctx, cty];
+                    }
+                }
             }
         }
     }
+    let mut map_creatures_vec: Vec<(i64, String, usize, [i32; 2])> = map_creatures_acc
+        .into_iter()
+        .map(|(nm, (cnt, d2, pos))| (d2, nm, cnt, pos))
+        .collect();
+    map_creatures_vec.sort_by_key(|t| t.0);
+    let map_creatures: Vec<String> = map_creatures_vec
+        .into_iter()
+        .take(48)
+        .map(|(_d2, nm, cnt, pos)| {
+            format!(
+                "{{\"name\":\"{}\",\"count\":{},\"nearest\":[{},{}]}}",
+                json_escape(&nm), cnt, pos[0], pos[1]
+            )
+        })
+        .collect();
 
-    // 5. Non-zero stock items
+    // 5. Non-zero stock items (with string name)
     let mut stock = Vec::new();
+    let resources_raw_total = read_vec_raw_count(world + OFF_WORLD_RES_BEGIN, world + OFF_WORLD_RES_END, CRAFT_RES_STRIDE);
     if let Some((res_begin, res_cnt)) = read_vec_slice(
         world + OFF_WORLD_RES_BEGIN,
         world + OFF_WORLD_RES_END,
@@ -495,32 +733,51 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
             }
             let cnt = get_cnt(world as *const c_void, id as i32);
             if cnt > 0 {
-                stock.push(format!("{{\"id\":{},\"count\":{}}}", id, cnt));
+                let rname = read_msvc_string(pa + OFF_RES_NAME_STR)
+                    .or_else(|| read_msvc_string(pa + OFF_RES_NAME_STR_FALLBACK))
+                    .unwrap_or_default();
+                stock.push(format!(
+                    "{{\"id\":{},\"name\":\"{}\",\"count\":{}}}",
+                    id, json_escape(&rname), cnt
+                ));
             }
         }
     }
 
-    let build_json = |stock_s: &[String], vp_s: &[String], en_s: &[String], wk_s: &[String]| {
+    let debug_counts = format!(
+        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"view_pos\":[{},{}],\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_alive_valid\":{},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{}}}",
+        w_x, w_y, mx, my, fmt_f1(view_x), fmt_f1(view_y), fmt_f1(block_sz_scaled),
+        anchor_x, anchor_y, bt_cnt, hover_block_ids[0], hover_block_ids[1], hover_block_ids[2],
+        items_vec_total, items_valid_total,
+        creatures_raw_total, creatures_non_worker, creatures_skip_death, creatures_alive_valid,
+        workers_raw_total, workers.len(), resources_raw_total
+    );
+
+    let build_json = |stock_s: &[String], vp_s: &[String], mi_s: &[String], mc_s: &[String], en_s: &[String], wk_s: &[String]| {
         format!(
-            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"viewport_items\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}]}}",
+            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"items_total\":{},\"items_sample_first5\":[{}],\"viewport_items\":[{}],\"map_items\":[{}],\"map_creatures\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}],\"debug_counts\":{}}}",
             tx, ty, day_state, day_time, cycle,
             json_escape(&front), json_escape(&back), json_escape(&bg),
-            hover_items.join(","), vp_s.join(","), hover_creatures.join(","),
+            hover_items.join(","), items_valid_total, items_sample_first5.join(","),
+            vp_s.join(","), mi_s.join(","), mc_s.join(","), hover_creatures.join(","),
             wk_s.join(","), en_s.join(","), stock_s.join(","),
+            debug_counts,
         )
     };
 
-    let mut out = build_json(&stock, &viewport_items, &enemies, &workers);
+    let mut out = build_json(&stock, &viewport_items, &map_items, &map_creatures, &enemies, &workers);
     if out.len() > MAX_WORLD_STATE_BYTES {
-        out = build_json(&[], &viewport_items, &enemies, &workers);
+        out = build_json(&[], &viewport_items, &map_items, &map_creatures, &enemies, &workers);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
-        out = build_json(&[], &[], &enemies, &workers);
+        out = build_json(&[], &[], &map_items, &map_creatures, &enemies, &workers);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
+        let mi_trim = &map_items[..map_items.len().min(24)];
+        let mc_trim = &map_creatures[..map_creatures.len().min(24)];
         let wk_trim = &workers[..workers.len().min(8)];
         let en_trim = &enemies[..enemies.len().min(8)];
-        out = build_json(&[], &[], en_trim, wk_trim);
+        out = build_json(&[], &[], mi_trim, mc_trim, en_trim, wk_trim);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
         return None;

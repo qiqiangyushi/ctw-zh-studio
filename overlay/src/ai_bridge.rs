@@ -45,7 +45,7 @@ impl BridgeState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            output: "点上方「看屏幕问 AI」（双击 V）免打字识图；\n点「语音提问」对着麦克风说话自动问屏幕；\n底部输入问题回车或点「发送」，滚轮可翻看历史。".to_string(),
+            output: "点「语音提问」或底部输入问题回车/点「发送」（默认带实时世界状态，不截屏）；\n右上「截屏问」可选附带屏幕截图辅助识图；\n滚轮可翻看多轮历史，点「清空」重置。".to_string(),
             status: "就绪".to_string(),
             busy: false,
             recording: false,
@@ -218,17 +218,16 @@ impl BridgeState {
             }
             BridgeMode::VoiceStopAsk => {
                 self.recording = false;
-                self.pending_question = Some("语音问屏幕".to_string());
-                self.last_req = Some((mode, "语音问屏幕".to_string()));
+                self.pending_question = Some("语音提问".to_string());
+                self.last_req = Some((mode, "语音提问".to_string()));
                 self.auto_scroll = true;
-                self.hide_until = Some(Instant::now() + Duration::from_millis(CAPTURE_HIDE_MS));
-                self.output = "正在识别语音并识图分析…".to_string();
-                "识别语音并识图中…".to_string()
+                self.output = "正在识别语音并结合实时世界分析…".to_string();
+                "识别语音中…".to_string()
             }
         };
         let slot = Arc::clone(&self.pending);
         thread::spawn(move || {
-            if matches!(mode, BridgeMode::AskScreen | BridgeMode::VoiceStopAsk) {
+            if matches!(mode, BridgeMode::AskScreen) {
                 thread::sleep(Duration::from_millis(CAPTURE_DELAY_MS));
             }
             let res = perform_request(mode, &req_q, world_state.as_deref());
@@ -321,7 +320,7 @@ fn build_http_request_with_ws(
         )
         .into_bytes(),
         BridgeMode::VoiceStopAsk => {
-            let body = format!("{{\"capture_screen\":true{ws_suffix}}}");
+            let body = format!("{{\"capture_screen\":false{ws_suffix}}}");
             format!(
                 "POST /voice/stop_ask HTTP/1.1\r\nHost: {BRIDGE_ADDR}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -700,15 +699,25 @@ mod tests {
 
     #[test]
     fn builds_world_state_field_escapes_and_drops_oversized() {
-        let ws = r#"{"mouse_tile":[10,20],"hover_block":{"front":"dirt"}}"#;
+        let ws = r#"{"mouse_tile":[10,20],"hover_block":{"front":"dirt"},"map_items":[{"name":"shop_goblin","count":1,"coords":[[90,43]]}],"map_creatures":[{"name":"skeleton","count":2,"nearest":[102,44]}],"stock_nonzero":[{"id":8,"name":"stone","count":176}],"items_total":3,"items_sample_first5":[{"name":"shop_goblin","tx":90,"ty":43}],"debug_counts":{"creatures_vec_total":0}}"#;
         let raw = build_http_request_with_ws(BridgeMode::AskAi, "这是\"什么\"\n", Some(ws));
         let (hdr, body) = String::from_utf8(raw).unwrap().split_once("\r\n\r\n").map(|(h, b)| (h.to_string(), b.to_string())).unwrap();
         assert!(hdr.contains(&format!("Content-Length: {}", body.len())));
         assert!(body.contains(r#""question":"这是\"什么\"\n""#));
         assert!(body.contains(&format!("\"world_state\":{ws}")));
+        assert!(body.contains("\"map_items\":[{\"name\":\"shop_goblin\",\"count\":1,\"coords\":[[90,43]]}]"));
+        assert!(body.contains("\"map_creatures\":[{\"name\":\"skeleton\",\"count\":2,\"nearest\":[102,44]}]"));
+        assert!(body.contains("\"stock_nonzero\":[{\"id\":8,\"name\":\"stone\",\"count\":176}]"));
+        assert!(body.contains("\"debug_counts\":"));
 
         let raw_scr = String::from_utf8(build_http_request_with_ws(BridgeMode::AskScreen, "看屏幕", Some(ws))).unwrap();
         assert!(raw_scr.contains("\"capture_screen\":true,\"world_state\":"));
+
+        let raw_voice = String::from_utf8(build_http_request_with_ws(BridgeMode::VoiceStopAsk, "", Some(ws))).unwrap();
+        assert!(raw_voice.contains("\"capture_screen\":false,\"world_state\":"));
+        let raw_voice_none = String::from_utf8(build_http_request_with_ws(BridgeMode::VoiceStopAsk, "", None)).unwrap();
+        assert!(raw_voice_none.contains("\"capture_screen\":false}"));
+        assert!(!raw_voice_none.contains("world_state"));
 
         let huge = "a".repeat(32 * 1024 + 1);
         let raw_drop = String::from_utf8(build_http_request_with_ws(BridgeMode::AskAi, "hi", Some(&huge))).unwrap();
