@@ -86,6 +86,25 @@ fn save_toggles(fd: bool, lp: bool, gm: bool, ohk: bool, fdm: bool) {
     let _ = std::fs::write(cfg_path(), body);
 }
 
+fn load_fab_pos() -> Option<[f32; 2]> {
+    let txt = std::fs::read_to_string(cfg_path().with_file_name("ai_fab_pos.txt")).ok()?;
+    let (xs, ys) = txt.trim().split_once(',')?;
+    let x = xs.trim().parse::<f32>().ok()?;
+    let y = ys.trim().parse::<f32>().ok()?;
+    if x.is_finite() && y.is_finite() {
+        Some([x, y])
+    } else {
+        None
+    }
+}
+
+fn save_fab_pos(pos: [f32; 2]) {
+    let _ = std::fs::write(
+        cfg_path().with_file_name("ai_fab_pos.txt"),
+        format!("{:.1},{:.1}\n", pos[0], pos[1]),
+    );
+}
+
 fn log_line(msg: &str) {
     let _g = LOG_LOCK.lock();
     if let Ok(mut f) = OpenOptions::new()
@@ -112,6 +131,9 @@ struct OverlayApp {
     frame_count: u64,
     panel_tab: PanelTab,
     ai_bridge: BridgeState,
+    ai_fab_pos: Option<[f32; 2]>,
+    ai_fab_dragging: bool,
+    ai_fab_drag_off: [f32; 2],
     pdb_report: PdbScanReport,
     filter_text: String,
     show_core_only: bool,
@@ -201,6 +223,9 @@ impl OverlayApp {
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
+            ai_fab_pos: load_fab_pos(),
+            ai_fab_dragging: false,
+            ai_fab_drag_off: [0.0, 0.0],
             guide: GuideState::new(),
         }
     }
@@ -456,11 +481,28 @@ impl OverlayApp {
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
 
-    /// 科技树旁的暖铜可拖动「AI」悬浮小按钮（即使主面板隐藏也显示，点击直开/收起 AI 界面）。
+    /// 科技树旁的暖铜「AI」悬浮小按钮（左键开/关 AI 界面，长按鼠标中键任意拖动并自动记住位置）。
     fn draw_ai_fab(&mut self, ui: &Ui) {
         let ds = ui.io().display_size;
-        let def_x = (ds[0] - 96.0).max(20.0);
-        let def_y = (ds[1] * 0.44).max(120.0);
+        let max_x = (ds[0] - 78.0).max(4.0);
+        let max_y = (ds[1] - 62.0).max(4.0);
+        let mut pos = self
+            .ai_fab_pos
+            .unwrap_or([(ds[0] - 88.0).max(20.0), 320.0f32.min(max_y)]);
+        pos[0] = pos[0].clamp(4.0, max_x);
+        pos[1] = pos[1].clamp(4.0, max_y);
+
+        if self.ai_fab_dragging {
+            if ui.is_mouse_down(imgui::MouseButton::Middle) {
+                let mp = ui.io().mouse_pos;
+                pos[0] = (mp[0] - self.ai_fab_drag_off[0]).clamp(4.0, max_x);
+                pos[1] = (mp[1] - self.ai_fab_drag_off[1]).clamp(4.0, max_y);
+                self.ai_fab_pos = Some(pos);
+            } else {
+                self.ai_fab_dragging = false;
+                save_fab_pos(pos);
+            }
+        }
 
         let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.16, 0.11, 0.07, 0.92]);
         let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.84, 0.56, 0.22, 0.96]);
@@ -474,23 +516,31 @@ impl OverlayApp {
         let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(8.0));
 
         let mut clicked = false;
+        let mut hovered = false;
         ui.window("##ctw_ai_fab")
-            .position([def_x, def_y], Condition::FirstUseEver)
+            .position(pos, Condition::Always)
             .title_bar(false)
             .resizable(false)
             .scroll_bar(false)
             .always_auto_resize(true)
-            .movable(true)
+            .movable(false)
             .build(|| {
                 if ui.button_with_size("AI", [56.0, 42.0]) {
                     clicked = true;
                 }
                 if ui.is_item_hovered() {
-                    ui.tooltip_text("AI 助手（点击开/关 · 拖动暖铜边框移到科技树旁）");
+                    hovered = true;
+                    ui.tooltip_text("AI 助手（左键开/关 · 按住鼠标中键拖动并记住位置）");
                 }
             });
 
-        if clicked {
+        if hovered && ui.is_mouse_clicked(imgui::MouseButton::Middle) {
+            let mp = ui.io().mouse_pos;
+            self.ai_fab_dragging = true;
+            self.ai_fab_drag_off = [mp[0] - pos[0], mp[1] - pos[1]];
+        }
+
+        if clicked && !self.ai_fab_dragging {
             if self.visible && self.panel_tab == PanelTab::Ai {
                 self.visible = false;
             } else {
