@@ -88,6 +88,12 @@ extern "system" {
         lp_buf: *mut c_void,
         dw_buf_len: u32,
     ) -> i32;
+    fn ImmGetCandidateListW(
+        himc: isize,
+        de_index: u32,
+        lp_cand_list: *mut c_void,
+        dw_buf_len: u32,
+    ) -> u32;
     fn ImmSetCompositionWindow(himc: isize, lp_comp_form: *const COMPOSITIONFORM) -> i32;
     fn ImmSetCandidateWindow(himc: isize, lp_candidate: *const CANDIDATEFORM) -> i32;
 }
@@ -98,6 +104,8 @@ static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GOT_COMP_RESULT: AtomicBool = AtomicBool::new(false);
 static LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_COMP_X: AtomicIsize = AtomicIsize::new(-10000);
+static LAST_COMP_Y: AtomicIsize = AtomicIsize::new(-10000);
 static PENDING_CHARS: Mutex<Vec<char>> = Mutex::new(Vec::new());
 
 fn ime_log(msg: String) {
@@ -176,6 +184,8 @@ pub fn set_input_active(active: bool) {
     let prev = INPUT_ACTIVE.swap(active, Ordering::Relaxed);
     if !active {
         GOT_COMP_RESULT.store(false, Ordering::Relaxed);
+        LAST_COMP_X.store(-10000, Ordering::Relaxed);
+        LAST_COMP_Y.store(-10000, Ordering::Relaxed);
     }
     if active != prev {
         let hwnd = TARGET_HWND.load(Ordering::Acquire);
@@ -201,7 +211,7 @@ pub fn set_input_active(active: bool) {
     }
 }
 
-/// 将拼音候选框跟随移动到输入框附近。
+/// 将拼音组合框与候选框定位到输入框附近（仅坐标变化 >=2px 时调用一次，避免每帧触发 IMN_SETCANDIDATEPOS 打断候选框）。
 pub fn set_composition_pos(x: f32, y: f32) {
     if !INSTALLED.load(Ordering::Relaxed) {
         return;
@@ -210,21 +220,29 @@ pub fn set_composition_pos(x: f32, y: f32) {
     if hwnd == 0 {
         return;
     }
+    let ix = x.max(0.0) as isize;
+    let iy = y.max(0.0) as isize;
+    let lx = LAST_COMP_X.load(Ordering::Relaxed);
+    let ly = LAST_COMP_Y.load(Ordering::Relaxed);
+    if (ix - lx).abs() < 2 && (iy - ly).abs() < 2 {
+        return;
+    }
+    LAST_COMP_X.store(ix, Ordering::Relaxed);
+    LAST_COMP_Y.store(iy, Ordering::Relaxed);
     unsafe {
         let himc = ImmGetContext(hwnd);
         if himc != 0 {
-            let pt = POINT { x: x.max(0.0) as i32, y: y.max(0.0) as i32 };
             let rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             let cf = COMPOSITIONFORM {
                 dw_style: CFS_POINT,
-                pt_current_pos: POINT { x: pt.x, y: pt.y },
+                pt_current_pos: POINT { x: ix as i32, y: iy as i32 },
                 rc_area: RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom },
             };
             ImmSetCompositionWindow(himc, &cf);
             let cand = CANDIDATEFORM {
                 dw_index: 0,
                 dw_style: CFS_CANDIDATEPOS,
-                pt_current_pos: pt,
+                pt_current_pos: POINT { x: ix as i32, y: (iy + 32) as i32 },
                 rc_area: rc,
             };
             ImmSetCandidateWindow(himc, &cand);
@@ -304,8 +322,36 @@ unsafe extern "system" fn ime_wnd_proc(
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_IME_NOTIFY => {
-                if matches!(wparam, 0x0001..=0x000B) {
-                    ime_log(format!("WM_IME_NOTIFY cmd=0x{:X} ->DefWindowProcW", wparam));
+                // 跳过高频的 0x9 (IMN_SETCANDIDATEPOS) / 0xB (IMN_SETCOMPOSITIONWINDOW) 刷屏，
+                // 重点记录候选框打开/变化/关闭（0x3/0x4/0x5）与候选词数量，判断是否为游戏遮挡还是 TSF 空列表。
+                if matches!(wparam, 0x0003 | 0x0004 | 0x0005 | 0x0008) {
+                    let mut cand_info = String::new();
+                    if matches!(wparam, 0x0004 | 0x0005) {
+                        let himc = ImmGetContext(hwnd);
+                        if himc != 0 {
+                            let need = ImmGetCandidateListW(himc, 0, std::ptr::null_mut(), 0);
+                            if need >= 24 && need <= 16384 {
+                                let mut buf = vec![0u8; need as usize];
+                                let got = ImmGetCandidateListW(
+                                    himc,
+                                    0,
+                                    buf.as_mut_ptr() as *mut c_void,
+                                    need,
+                                );
+                                if got >= 24 {
+                                    let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                                    let sel = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                                    cand_info = format!(" cand_bytes={} count={} sel={}", got, count, sel);
+                                } else {
+                                    cand_info = format!(" cand_got={}", got);
+                                }
+                            } else {
+                                cand_info = format!(" cand_need={}", need);
+                            }
+                            ImmReleaseContext(hwnd, himc);
+                        }
+                    }
+                    ime_log(format!("WM_IME_NOTIFY cmd=0x{:X}{} ->DefWindowProcW", wparam, cand_info));
                 }
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
