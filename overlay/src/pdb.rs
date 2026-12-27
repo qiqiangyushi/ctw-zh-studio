@@ -279,6 +279,7 @@ static RESOLVE_TARGETS: &[&str] = &[
     "MPortal::Close",
     "Worker::OnAttack",
     "BattleEntity::OnAttack",
+    "Creature::OnAttack",
     "DigMachineEntity::UpdateBuild",
     "DigMachineEntity::UseMana",
     "World::GetResourceCount",

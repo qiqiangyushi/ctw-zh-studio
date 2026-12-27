@@ -14,6 +14,17 @@ const RVA_DAYTIME_SET_TIME: usize = 0x0037_EB30;
 const RVA_MPORTAL_CLOSE: usize = 0x005E_B1E0;
 const RVA_WORKER_ON_ATTACK: usize = 0x0085_7960;
 const RVA_BATTLE_ON_ATTACK: usize = 0x002C_4F30;
+// Creature::OnAttack：生物伤害唯一汇聚点（Beholder/BaseMob/Animal 等子类 OnAttack 全部汇入，
+// dbghelp 双通道枚举 + 反汇编核实 RVA 0x36BBB0）；基类 BattleEntity::OnAttack 仅建筑/营地/塔走。
+const RVA_CREATURE_ON_ATTACK: usize = 0x0036_BBB0;
+const RVA_IENEMY_CHECK_ID: usize = 0x003E_9730; // bool __thiscall(IEnemyBase*, u32)
+// ID 位标志来自 StringToIdentifier (0x00671160)，与 smart_ai.rs / flight_tech 同款判定
+const ID_DWARF_ALLY: u32 = 0x0000_0040;
+const ID_WORKERS_ENEMIES: u32 = 0x0000_0800;
+const ID_FISH: u32 = 0x0000_2000;
+const ID_ANIMAL: u32 = 0x0000_4000;
+const ID_MONSTER: u32 = 0x0000_8000;
+const OFF_AI_NAME_HASH_STR: usize = 0x158; // AI::m_name iqHashStringBase<32> -> std::string +0x15C
 const RVA_DIG_UPDATE_BUILD: usize = 0x0039_7090;
 const RVA_DIG_USE_MANA: usize = 0x0039_7490;
 const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650; // WorldInstance::m_world (World*)
@@ -49,12 +60,12 @@ const OFF_WORKER_SATIETY_ENC: usize = 0x1A4;   // CryptedVariable<float>
 const OFF_WORKER_HEALT_MAX_ENC: usize = 0x1C0; // CryptedVariable<float>
 const OFF_WORKER_BASE_DAMAGE: usize = 0x804;   // f32 (from Worker::GetDamage)
 
-// Verified offsets inside MonstersManager & Creature (from MonstersManager::GetCreaturesCount / BattleEntity::OnAttack)
+// Verified offsets inside MonstersManager & Creature. Byte-verified via Battle::GetHealt/GetHealtMax
+// (0x271DF0/0x271E00) thunks: live HP/MaxHP are the CryptedVariable<f32> at Creature+0x190/+0x1C0
+// (AI 共用偏移，与 Worker 一致)；旧的 +0x568+0x68/+0x6C(+0x5D0/+0x5D4) 明文偏移不是真实血量字段。
 const OFF_MM_CREATURES_BEGIN: usize = 0x0C;
 const OFF_MM_CREATURES_END: usize = 0x10;
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
-const OFF_BE_HEALT: usize = 0x68;
-const OFF_BE_HEALT_MAX: usize = 0x6C;
 
 // Verified offsets inside DayTime (from DayTime::Update / SetCurrentDayTime)
 const OFF_DT_DAY_COUNT: usize = 0xBC;
@@ -83,6 +94,7 @@ type GetResPtrFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void;
 type ChangeResCountFn = unsafe extern "thiscall" fn(*mut c_void, i32, i32, u32, u32) -> u8;
 type CryptedGetF32Fn = unsafe extern "thiscall" fn(*const c_void) -> f32;
 type CryptedSetF32Fn = unsafe extern "thiscall" fn(*mut c_void, f32);
+type CheckIdFn = unsafe extern "thiscall" fn(*const c_void, u32) -> bool;
 
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_OK: AtomicBool = AtomicBool::new(false);
@@ -106,6 +118,7 @@ static mut ORIG_DAYTIME_UPDATE: Option<DayTimeUpdateFn> = None;
 static mut ORIG_MPORTAL_CLOSE: Option<MPortalCloseFn> = None;
 static mut ORIG_WORKER_ON_ATTACK: Option<OnAttackFn> = None;
 static mut ORIG_BATTLE_ON_ATTACK: Option<OnAttackFn> = None;
+static mut ORIG_CREATURE_ON_ATTACK: Option<OnAttackFn> = None;
 static mut ORIG_DIG_UPDATE_BUILD: Option<DigUpdateBuildFn> = None;
 static mut ORIG_DIG_USE_MANA: Option<DigUseManaFn> = None;
 
@@ -180,6 +193,84 @@ unsafe extern "thiscall" fn hk_battle_on_attack(
     }
 }
 
+/// 读取 MSVC std::string（24B：inline/ptr、len +0x10、cap +0x14），失败返回 None。
+unsafe fn read_entity_string(addr: usize) -> Option<String> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let len = *((addr + 0x10) as *const usize);
+    let cap = *((addr + 0x14) as *const usize);
+    if len == 0 || len > 96 || cap < len || cap > 4096 {
+        return None;
+    }
+    let ptr = if cap > 0x0F {
+        *(addr as *const usize)
+    } else {
+        addr
+    };
+    if ptr < 0x10000 {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr as *const u8, len);
+    let s = std::str::from_utf8(slice).ok()?;
+    if s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+/// One-Hit Kill 受害者过滤（与 smart_ai.rs / flight_tech 同款判定）：
+/// 仅当受击者是敌对怪物（ID_MONSTER+ID_WORKERS_ENEMIES，且非矮人友方/动物/鱼，
+/// 排除两种飞行守卫等）才放大伤害。调用传入的 this 为 BattleEntity 子对象（Creature+0x568）。
+unsafe fn ohk_victim_is_hostile(this: usize) -> bool {
+    if this < 0x10000 {
+        return false;
+    }
+    let creature = match this.checked_sub(OFF_CREATURE_BATTLE_ENTITY) {
+        Some(v) if v >= 0x10000 => v,
+        _ => return false,
+    };
+    // 用名字校验派生出的 Creature 指针有效性；失败一律不放大（宁可少杀不可误伤/崩溃）。
+    let cname = read_entity_string(creature + OFF_AI_NAME_HASH_STR + 4)
+        .or_else(|| read_entity_string(creature + OFF_AI_NAME_HASH_STR));
+    let Some(ref nm) = cname else {
+        return false;
+    };
+    if matches!(
+        nm.as_str(),
+        "flying_turret_drone" | "flying_tesla_drone" | "slug" | "elven_mage"
+    ) {
+        return false;
+    }
+    let f: CheckIdFn = std::mem::transmute((exe_base() + RVA_IENEMY_CHECK_ID) as *const c_void);
+    let be = this as *const c_void;
+    if f(be, ID_DWARF_ALLY) || f(be, ID_ANIMAL) || f(be, ID_FISH) {
+        return false;
+    }
+    f(be, ID_MONSTER) && f(be, ID_WORKERS_ENEMIES)
+}
+
+unsafe extern "thiscall" fn hk_creature_on_attack(
+    this: *mut c_void,
+    attacker: *mut c_void,
+    damage: f32,
+    flags: u32,
+) {
+    let dmg = if ONE_HIT_KILL.load(Ordering::Relaxed)
+        && damage > 0.0
+        && ohk_victim_is_hostile(this as usize)
+    {
+        OHK_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        99_999.0
+    } else {
+        damage
+    };
+    if let Some(orig) = ORIG_CREATURE_ON_ATTACK {
+        orig(this, attacker, dmg, flags);
+    }
+}
+
 unsafe fn refill_dig_stock(this: *mut c_void) {
     if this.is_null() {
         return;
@@ -249,6 +340,7 @@ pub fn install_game_hooks() -> Result<String, String> {
     let rva_mp_close = pick("MPortal::Close", RVA_MPORTAL_CLOSE);
     let rva_wo_attack = pick("Worker::OnAttack", RVA_WORKER_ON_ATTACK);
     let rva_bo_attack = pick("BattleEntity::OnAttack", RVA_BATTLE_ON_ATTACK);
+    let rva_co_attack = pick("Creature::OnAttack", RVA_CREATURE_ON_ATTACK);
     let rva_dig_mana = pick("DigMachineEntity::UseMana", RVA_DIG_USE_MANA);
     let rva_dig_build = pick("DigMachineEntity::UpdateBuild", RVA_DIG_UPDATE_BUILD);
     if let Some((_, rva)) = resolved.iter().find(|(k, _)| *k == "Cheat::DrawHouses") {
@@ -309,6 +401,21 @@ pub fn install_game_hooks() -> Result<String, String> {
         let e4 = MH_EnableHook(bo_target);
         if e4 != MH_STATUS::MH_OK && e4 != MH_STATUS::MH_ERROR_ENABLED {
             return Err(format!("启用 BattleEntity::OnAttack Hook 失败: {e4:?}"));
+        }
+
+        // One-Hit Kill 真正生效点：怪物/动物伤害全部汇聚在 Creature::OnAttack
+        let co_target = (base + rva_co_attack) as *mut c_void;
+        let mut co_orig: *mut c_void = std::ptr::null_mut();
+        let s4b = MH_CreateHook(co_target, hk_creature_on_attack as *mut c_void, &mut co_orig);
+        if s4b != MH_STATUS::MH_OK && s4b != MH_STATUS::MH_ERROR_ALREADY_CREATED {
+            return Err(format!("Creature::OnAttack Hook 失败: {s4b:?}"));
+        }
+        if !co_orig.is_null() {
+            ORIG_CREATURE_ON_ATTACK = Some(std::mem::transmute::<*mut c_void, OnAttackFn>(co_orig));
+        }
+        let e4b = MH_EnableHook(co_target);
+        if e4b != MH_STATUS::MH_OK && e4b != MH_STATUS::MH_ERROR_ENABLED {
+            return Err(format!("启用 Creature::OnAttack Hook 失败: {e4b:?}"));
         }
 
         let dm_target = (base + rva_dig_mana) as *mut c_void;
@@ -900,6 +1007,9 @@ fn live_creatures_slice() -> Option<(*const *mut c_void, usize)> {
 pub fn read_monsters_count() -> Option<usize> {
     let (cptr, ccnt) = live_creatures_slice()?;
     let workers = live_workers_slice();
+    let base = exe_base();
+    let cget: CryptedGetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void) };
     let mut alive = 0usize;
     for i in 0..ccnt {
         let c = unsafe { *cptr.add(i) };
@@ -918,9 +1028,9 @@ pub fn read_monsters_count() -> Option<usize> {
                 continue;
             }
         }
-        let be = (c as usize) + OFF_CREATURE_BATTLE_ENTITY;
-        let hp = unsafe { *((be + OFF_BE_HEALT) as *const f32) };
-        let mx = unsafe { *((be + OFF_BE_HEALT_MAX) as *const f32) };
+        let ca = c as usize;
+        let hp = unsafe { cget((ca + OFF_WORKER_HEALT_ENC) as *const c_void) };
+        let mx = unsafe { cget((ca + OFF_WORKER_HEALT_MAX_ENC) as *const c_void) };
         if hp.is_finite() && mx.is_finite() && hp > 0.0 && mx > 0.1 && mx < 100_000.0 {
             alive += 1;
         }
@@ -934,6 +1044,11 @@ pub fn set_all_monsters_hp_one() -> Result<String, String> {
         return Err("未找到 MonstersManager 生物列表（请先进入存档）".to_string());
     };
     let workers = live_workers_slice();
+    let base = exe_base();
+    let cget: CryptedGetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void) };
+    let cset: CryptedSetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void) };
     let mut hit = 0usize;
     for i in 0..ccnt {
         let c = unsafe { *cptr.add(i) };
@@ -952,13 +1067,12 @@ pub fn set_all_monsters_hp_one() -> Result<String, String> {
                 continue;
             }
         }
-        let be = (c as usize) + OFF_CREATURE_BATTLE_ENTITY;
+        let ca = c as usize;
         unsafe {
-            let hp_p = (be + OFF_BE_HEALT) as *mut f32;
-            let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
-            let hp = *hp_p;
+            let mx = cget((ca + OFF_WORKER_HEALT_MAX_ENC) as *const c_void);
+            let hp = cget((ca + OFF_WORKER_HEALT_ENC) as *const c_void);
             if hp.is_finite() && mx.is_finite() && hp > 1.0 && mx > 0.1 && mx < 100_000.0 {
-                *hp_p = 1.0;
+                cset((ca + OFF_WORKER_HEALT_ENC) as *mut c_void, 1.0);
                 hit += 1;
             }
         }
@@ -972,6 +1086,11 @@ pub fn restore_all_monsters_hp() -> Result<String, String> {
         return Err("未找到 MonstersManager 生物列表（请先进入存档）".to_string());
     };
     let workers = live_workers_slice();
+    let base = exe_base();
+    let cget: CryptedGetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void) };
+    let cset: CryptedSetF32Fn =
+        unsafe { std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void) };
     let mut hit = 0usize;
     for i in 0..ccnt {
         let c = unsafe { *cptr.add(i) };
@@ -990,13 +1109,12 @@ pub fn restore_all_monsters_hp() -> Result<String, String> {
                 continue;
             }
         }
-        let be = (c as usize) + OFF_CREATURE_BATTLE_ENTITY;
+        let ca = c as usize;
         unsafe {
-            let hp_p = (be + OFF_BE_HEALT) as *mut f32;
-            let mx = *((be + OFF_BE_HEALT_MAX) as *const f32);
-            let hp = *hp_p;
+            let mx = cget((ca + OFF_WORKER_HEALT_MAX_ENC) as *const c_void);
+            let hp = cget((ca + OFF_WORKER_HEALT_ENC) as *const c_void);
             if hp.is_finite() && mx.is_finite() && hp > 0.0 && hp < mx && mx > 0.1 && mx < 100_000.0 {
-                *hp_p = mx;
+                cset((ca + OFF_WORKER_HEALT_ENC) as *mut c_void, mx);
                 hit += 1;
             }
         }
