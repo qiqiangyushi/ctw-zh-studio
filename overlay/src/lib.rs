@@ -1,4 +1,5 @@
 mod game_api;
+mod guide;
 mod pdb;
 mod smart_ai;
 
@@ -28,6 +29,7 @@ use crate::game_api::{
     GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
     PORTAL_BLOCK_COUNT,
 };
+use crate::guide::{GuideState, Page, SECTION_TITLES};
 use crate::pdb::{check_pdb_files, scan_game_symbols, write_m2_targets_file, PdbScanReport};
 use crate::smart_ai::{
     install_smart_ai_hook, note_frame_dt, read_stats as read_smart_ai_stats, SMART_AI_ENABLED,
@@ -129,6 +131,7 @@ struct OverlayApp {
     free_dig_machine: bool,
     status_line: String,
     hook_status: String,
+    guide: GuideState,
 }
 
 impl OverlayApp {
@@ -183,6 +186,7 @@ impl OverlayApp {
             free_dig_machine: fdm,
             status_line: "v0.2.15 就绪（智能寻敌回退原版 + 任务防拉黑短冷却 1.5s）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
+            guide: GuideState::new(),
         }
     }
 
@@ -279,6 +283,72 @@ impl OverlayApp {
             }
         }
     }
+
+    /// 攻略页：仅首次打开和点击“刷新/重试”时读取 guide.txt；失败保留上次成功内容与页签。
+    fn guide_process_pending(&mut self) {
+        if self.guide.needs_load {
+            let path = guide::default_guide_path();
+            let ok = self.guide.reload(path.as_deref());
+            match (&self.guide.last_error, ok) {
+                (Some(e), false) => log_line(&format!("Guide load failed: {}", e.message())),
+                _ => log_line("Guide loaded from guide.txt."),
+            }
+        }
+    }
+
+    /// 攻略页主体（同一 ImGui 窗口内，与控制台内容互斥）。正文只经 ui.text_wrapped 绘制，
+    /// 外部文本不会作为 printf 格式串；错误与状态消息均为本程序内置的中文文案。
+    fn draw_guide(&mut self, ui: &Ui) {
+        let mut pick_section: Option<usize> = None;
+        let mut retry_clicked = false;
+        ui.child_window("guide_tabs")
+            .size([340.0, 0.0])
+            .border(false)
+            .build(|| {
+                for (i, title) in SECTION_TITLES.iter().enumerate() {
+                    let lbl = if self.guide.section == i {
+                        format!("【{}】##g_tab{}", title, i)
+                    } else {
+                        format!("{}##g_tab{}", title, i)
+                    };
+                    if ui.button(lbl) {
+                        pick_section = Some(i);
+                    }
+                }
+                if self.guide.can_retry() && ui.button("重试") {
+                    retry_clicked = true;
+                }
+            });
+        ui.same_line();
+        ui.child_window("guide_text")
+            .size([0.0, 0.0])
+            .border(true)
+            .build(|| {
+                ui.text_disabled(format!(
+                    "来源：{}（首次打开或点“刷新”时读取）",
+                    guide::GUIDE_REL_PATH
+                ));
+                if let Some(text) = self.guide.current_text() {
+                    ui.separator();
+                    ui.text_wrapped(text);
+                } else if self.guide.cache.is_none() {
+                    ui.text_colored([0.98, 0.55, 0.35, 1.0], "尚未载入有效攻略内容。");
+                    ui.text_disabled(format!("请将攻略放在游戏目录下：{}", guide::GUIDE_REL_PATH));
+                    ui.text_disabled("文件内容修正后点“刷新”或“重试”即可重新读取。");
+                }
+                if self.guide.scroll_reset {
+                    // 子窗口内复位到顶部，并在绘制阶段消费标志（本帧滚动后下一帧按此位置显示）。
+                    ui.set_scroll_y(0.0);
+                    self.guide.scroll_reset = false;
+                }
+            });
+        if let Some(i) = pick_section {
+            self.guide.select_section(i);
+        }
+        if retry_clicked {
+            self.guide.request_refresh();
+        }
+    }
 }
 
 impl ImguiRenderLoop for OverlayApp {
@@ -346,6 +416,31 @@ impl ImguiRenderLoop for OverlayApp {
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
             .build(|| {
+                let mut switch_to_guide = false;
+                let mut switch_to_console = false;
+                let mut reload_clicked = false;
+                if self.guide.page == Page::Console {
+                    if ui.button("攻略速查") {
+                        switch_to_guide = true;
+                    }
+                    ui.separator();
+                } else {
+                    if ui.button("返回控制台") {
+                        switch_to_console = true;
+                    }
+                    ui.same_line();
+                    if ui.button("刷新") {
+                        reload_clicked = true;
+                    }
+                    ui.same_line();
+                    if let Some(msg) = self.guide.status_message() {
+                        ui.text_colored([0.98, 0.55, 0.35, 1.0], &msg);
+                    }
+                    ui.separator();
+                }
+                if self.guide.page == Page::Guide {
+                    self.draw_guide(ui);
+                } else {
                 ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
                 if self.workers_hp_cache_frame == 0
                     || self.frame_count.saturating_sub(self.workers_hp_cache_frame) >= 60
@@ -850,7 +945,20 @@ impl ImguiRenderLoop for OverlayApp {
                 if ui.button("隐藏面板 (F8)") {
                     hide_clicked = true;
                 }
+                }
+                if switch_to_guide {
+                    self.guide.open_guide();
+                }
+                if switch_to_console {
+                    self.guide.back_to_console();
+                }
+                if reload_clicked {
+                    self.guide.request_refresh();
+                }
             });
+        if self.guide.needs_load {
+            self.guide_process_pending();
+        }
         self.visible = open && !hide_clicked;
     }
 

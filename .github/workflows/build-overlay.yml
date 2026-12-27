@@ -23,6 +23,16 @@ jobs:
         with:
           workspaces: overlay
 
+      - name: Test guide parser and cached reload (i686)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/ctw-f8-guide-009'
+        shell: pwsh
+        run: |
+          $testExe = Join-Path $env:RUNNER_TEMP "ctw-guide-tests.exe"
+          rustc --edition=2021 --test overlay/src/guide.rs --target i686-pc-windows-msvc -o $testExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $testExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build 32-bit x86 D3D11 overlay DLL
         run: cargo build --release --target i686-pc-windows-msvc --manifest-path overlay/Cargo.toml
 
