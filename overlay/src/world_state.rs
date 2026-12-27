@@ -20,7 +20,6 @@ const MAX_VIEWPORT_ITEMS: usize = 48;
 const MAX_WORKERS: usize = 64;
 const MAX_CREATURES: usize = 256;
 const MAX_RESOURCES: usize = 4096;
-const PX_PER_TILE: f32 = 60.0;
 
 // Byte-verified RVAs (CraftWorld.exe PE32 x86)
 const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;
@@ -63,19 +62,21 @@ const OFF_RES_NAME_STR: usize = 0x5C; // PDB: CraftResource.Name(+0x58) -> BaseS
 const OFF_RES_NAME_STR_FALLBACK: usize = 0x04; // game_api.rs verified fallback
 
 // ItemEntity / Transform / Item
+// Byte-verified (CraftWorld.exe): Transform::SetPositionCell (0x7C9E80) writes the int tile to
+// positionCell +0x24/+0x28 and localPosition=(cell+0.5)*blockSize to +0x1C/+0x20, and never
+// touches +0x14/+0x18 (the old wrong "cell" offsets). Transform::GetPosition (0x7C9770) only
+// maintains world-pixel position +0x0C/+0x10 while parentDep(+0x08)!=0:
+// position = parent.position(+0x0C) + parent.scale(+0x2C/+0x30) * local(+0x1C/+0x20).
 const OFF_GO_TRANSFORM: usize = 0x28;
 const OFF_GO_BBOX_POS_X: usize = 0x38;
 const OFF_GO_BBOX_POS_Y: usize = 0x3C;
 const OFF_TRANSFORM_PARENT_DEP: usize = 0x08;
 const OFF_TRANSFORM_POS_X: usize = 0x0C;
 const OFF_TRANSFORM_POS_Y: usize = 0x10;
-const OFF_TRANSFORM_CELL_X: usize = 0x14;
-const OFF_TRANSFORM_CELL_Y: usize = 0x18;
+const OFF_TRANSFORM_CELL_X: usize = 0x24;
+const OFF_TRANSFORM_CELL_Y: usize = 0x28;
 const OFF_TRANSFORM_LOCAL_POS_X: usize = 0x1C;
 const OFF_TRANSFORM_LOCAL_POS_Y: usize = 0x20;
-const OFF_TRANSFORM_LOCAL_CELL_X: usize = 0x24;
-const OFF_TRANSFORM_LOCAL_CELL_Y: usize = 0x28;
-const OFF_TRANSFORM_PARENT: usize = 0x6C;
 const OFF_ENTITY_PREV_POS_X: usize = 0xCC;
 const OFF_ENTITY_PREV_POS_Y: usize = 0xD0;
 const OFF_ENTITY_NEED_REMOVE: usize = 0xDC;
@@ -332,7 +333,9 @@ unsafe fn read_hover_block(world: usize, w_x: i32, w_y: i32, tx: i32, ty: i32) -
 }
 
 /// Byte-verified from World::FromViewToWorld (RVA 0x00896ED0):
-/// world_px = screen_pos / scale - m_viewPosition, tile = floor(world_px / m_blockSize).
+/// world_px = screen_pos / f - m_viewPosition(+0x46C/+0x470); the divisor constant is 1.0f and
+/// the zoom factor f equals m_blockSizeScaled(+0x48C) / m_blockSize(+0x488) because the writer
+/// at RVA 0x0089A4F2 stores +0x48C = (float)m_blockSize * f. Tile = floor(world_px / m_blockSize).
 unsafe fn read_mouse_world_tile(world: usize) -> (i32, i32, i32, i32, f32, f32, f32, f32, f32, f32) {
     let mx = read_i32(world + OFF_WORLD_MOUSE_X).unwrap_or(0);
     let my = read_i32(world + OFF_WORLD_MOUSE_Y).unwrap_or(0);
@@ -348,31 +351,13 @@ unsafe fn read_mouse_world_tile(world: usize) -> (i32, i32, i32, i32, f32, f32, 
     (tx, ty, mx, my, view_x, view_y, bs, bss, world_px_x, world_px_y)
 }
 
-/// Byte-verified from Transform::SetPositionCell (0x7c9e80) & GetPosition (0x7c9770):
-/// static ItemEntity stores tile coords in localPositionCell (+0x24/+0x28) and pixel coords in localPosition (+0x1C/+0x20).
+/// Byte-verified from Transform::SetPositionCell (0x7C9E80) & GetPosition (0x7C9770):
+/// static ItemEntity (placed via SetPositionCell) keeps its exact tile in positionCell (+0x24/+0x28)
+/// and world pixels in localPosition (+0x1C/+0x20) = (cell+0.5)*blockSize while position (+0x0C)
+/// stays zero; moving / parented entities keep live world pixels in position (+0x0C).
 unsafe fn read_item_entity_tile(ie: usize, bs: f32, w_x: i32, w_y: i32) -> Option<(i32, i32)> {
     let in_world = |cx: i32, cy: i32| cx >= 0 && cy >= 0 && cx < w_x && cy < w_y;
     if let Some(tr) = read_ptr(ie + OFF_GO_TRANSFORM) {
-        let lcx = read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_X).unwrap_or(-1);
-        let lcy = read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_Y).unwrap_or(-1);
-        let mut lpx = read_f32(tr + OFF_TRANSFORM_LOCAL_POS_X).unwrap_or(0.0);
-        let mut lpy = read_f32(tr + OFF_TRANSFORM_LOCAL_POS_Y).unwrap_or(0.0);
-        if read_u8(tr + OFF_TRANSFORM_PARENT_DEP).unwrap_or(0) != 0 {
-            if let Some(parent) = read_ptr(tr + OFF_TRANSFORM_PARENT) {
-                lpx += read_f32(parent + OFF_TRANSFORM_LOCAL_POS_X).unwrap_or(0.0);
-                lpy += read_f32(parent + OFF_TRANSFORM_LOCAL_POS_Y).unwrap_or(0.0);
-            }
-        }
-        if (lcx != 0 || lcy != 0) && in_world(lcx, lcy) {
-            return Some((lcx, lcy));
-        }
-        if lpx.abs() > 1.0 || lpy.abs() > 1.0 {
-            let cx = (lpx / bs).floor() as i32;
-            let cy = (lpy / bs).floor() as i32;
-            if in_world(cx, cy) {
-                return Some((cx, cy));
-            }
-        }
         let px = read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0);
         let py = read_f32(tr + OFF_TRANSFORM_POS_Y).unwrap_or(0.0);
         if px.abs() > 1.0 || py.abs() > 1.0 {
@@ -382,10 +367,21 @@ unsafe fn read_item_entity_tile(ie: usize, bs: f32, w_x: i32, w_y: i32) -> Optio
                 return Some((cx, cy));
             }
         }
-        let pcx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-1);
-        let pcy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-1);
-        if (pcx != 0 || pcy != 0) && in_world(pcx, pcy) {
-            return Some((pcx, pcy));
+        if read_u8(tr + OFF_TRANSFORM_PARENT_DEP).unwrap_or(0) == 0 {
+            let ccx = read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-1);
+            let ccy = read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-1);
+            if (ccx != 0 || ccy != 0) && in_world(ccx, ccy) {
+                return Some((ccx, ccy));
+            }
+            let lpx = read_f32(tr + OFF_TRANSFORM_LOCAL_POS_X).unwrap_or(0.0);
+            let lpy = read_f32(tr + OFF_TRANSFORM_LOCAL_POS_Y).unwrap_or(0.0);
+            if lpx.abs() > 1.0 || lpy.abs() > 1.0 {
+                let cx = (lpx / bs).floor() as i32;
+                let cy = (lpy / bs).floor() as i32;
+                if in_world(cx, cy) {
+                    return Some((cx, cy));
+                }
+            }
         }
     }
     let prev_x = read_f32(ie + OFF_ENTITY_PREV_POS_X).unwrap_or(0.0);
@@ -406,7 +402,7 @@ unsafe fn read_item_entity_tile(ie: usize, bs: f32, w_x: i32, w_y: i32) -> Optio
             return Some((cx, cy));
         }
     }
-    Some((0, 0))
+    None
 }
 
 /// 轻量只读悬停摘要（供 AI 助手顶部每 100ms 刷新一次或按 V 锁定瞬间抓取）。
@@ -634,8 +630,8 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
             if items_valid_total == 0 {
                 let (lcx, lcy, lpx, lpy, px, py) = match read_ptr(ie + OFF_GO_TRANSFORM) {
                     Some(tr) => (
-                        read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_X).unwrap_or(-99),
-                        read_i32(tr + OFF_TRANSFORM_LOCAL_CELL_Y).unwrap_or(-99),
+                        read_i32(tr + OFF_TRANSFORM_CELL_X).unwrap_or(-99),
+                        read_i32(tr + OFF_TRANSFORM_CELL_Y).unwrap_or(-99),
                         fmt_f1(read_f32(tr + OFF_TRANSFORM_LOCAL_POS_X).unwrap_or(0.0)),
                         fmt_f1(read_f32(tr + OFF_TRANSFORM_LOCAL_POS_Y).unwrap_or(0.0)),
                         fmt_f1(read_f32(tr + OFF_TRANSFORM_POS_X).unwrap_or(0.0)),
@@ -648,7 +644,7 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                 let bbx = fmt_f1(read_f32(ie + OFF_GO_BBOX_POS_X).unwrap_or(0.0));
                 let bby = fmt_f1(read_f32(ie + OFF_GO_BBOX_POS_Y).unwrap_or(0.0));
                 first_item_debug = format!(
-                    "{{\"lcell\":[{},{}],\"lpos\":[{},{}],\"pos\":[{},{}],\"prev\":[{},{}],\"bb\":[{},{}]}}",
+                    "{{\"cell\":[{},{}],\"local\":[{},{}],\"pos\":[{},{}],\"prev\":[{},{}],\"bb\":[{},{}]}}",
                     lcx, lcy, lpx, lpy, px, py, pvx, pvy, bbx, bby
                 );
             }
@@ -720,6 +716,7 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     let mut creatures_non_worker = 0usize;
     let mut creatures_skip_death = 0usize;
     let mut creatures_fail_hp = 0usize;
+    let mut creatures_fail_ptr = 0usize;
     let mut creatures_alive_valid = 0usize;
     if let Some(mm) = read_ptr(base + RVA_MONSTERS_PTR_GLOBAL) {
         creatures_raw_total = read_vec_raw_count(mm + OFF_MM_CREATURES_BEGIN, mm + OFF_MM_CREATURES_END, 4);
@@ -730,7 +727,10 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
             MAX_CREATURES,
         ) {
             for i in 0..cp_cnt {
-                let Some(c) = read_ptr(cp_begin + i * 4) else { continue };
+                let Some(c) = read_ptr(cp_begin + i * 4) else {
+                    creatures_fail_ptr += 1;
+                    continue;
+                };
                 if worker_ptrs.contains(&c) {
                     continue;
                 }
@@ -739,8 +739,10 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                     creatures_skip_death += 1;
                     continue;
                 }
-                // Byte-verified from Battle::GetHealt (0x271df0) & GetHealtMax (0x271e00):
-                // Creature inherits AI::m_healt (+0x190) and AI::m_healtMax (+0x1C0) as CryptedVariable<float>.
+                // Byte-verified from Battle::GetHealt (0x271DF0) & GetHealtMax (0x271E00): they are
+                // `add ecx,-0x3D8/-0x3A8; jmp CryptedVariable<f32>::Get(0x21A580)` thunks, so with the
+                // BattleEntity subobject at Creature+0x568 the live HP/MaxHP are the CryptedVariable<f32>
+                // at Creature+0x190 / Creature+0x1C0 (AI::m_healt / m_healtMax), NOT plain floats at +0x5D0.
                 let hp = if is_readable(c + OFF_WORKER_HEALT_ENC, 0x14) {
                     get_crypt((c + OFF_WORKER_HEALT_ENC) as *const c_void)
                 } else { 0.0 };
@@ -835,12 +837,13 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     }
 
     let debug_counts = format!(
-        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"world_mouse_px\":[{},{}],\"view_pos\":[{},{}],\"view_size_scaled\":[{},{}],\"block_size\":{},\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"first_item_debug\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_fail_hp\":{},\"creatures_alive_valid\":{},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{}}}",
+        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"world_mouse_px\":[{},{}],\"view_pos\":[{},{}],\"view_size_scaled\":[{},{}],\"block_size\":{},\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"first_item_debug\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_fail_hp\":{},\"creatures_alive_valid\":{},\"creature_filter_fail\":{{\"ptr\":{},\"death\":{},\"hp\":{}}},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{}}}",
         w_x, w_y, mx, my, fmt_f1(world_px_x), fmt_f1(world_px_y), fmt_f1(view_x), fmt_f1(view_y),
         fmt_f1(view_sz_x), fmt_f1(view_sz_y), bs as i32, fmt_f1(block_sz_scaled),
         anchor_x, anchor_y, bt_cnt, hover_block_ids[0], hover_block_ids[1], hover_block_ids[2],
         items_vec_total, items_valid_total, first_item_debug,
         creatures_raw_total, creatures_non_worker, creatures_skip_death, creatures_fail_hp, creatures_alive_valid,
+        creatures_fail_ptr, creatures_skip_death, creatures_fail_hp,
         workers_raw_total, workers.len(), resources_raw_total
     );
 

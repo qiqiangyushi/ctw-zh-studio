@@ -495,7 +495,7 @@ impl OverlayApp {
                 let (voice_lbl, vcol) = if self.ai_bridge.recording {
                     ("● 停止识别(B)", [0.78, 0.18, 0.16, 1.0])
                 } else if has_draft {
-                    ("发?再按B或回车", [0.72, 0.44, 0.10, 1.0])
+                    ("发送(B/回车)", [0.72, 0.44, 0.10, 1.0])
                 } else {
                     ("录音(B)", [0.24, 0.42, 0.28, 1.0])
                 };
