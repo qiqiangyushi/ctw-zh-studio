@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.510.
+//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.520.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -84,6 +84,13 @@ const OFF_CREATURE_TRANSFORM: usize = 0x74;
 const OFF_CREATURE_NAME_SSO: usize = 0x158;
 const OFF_BASEMOB_RADIUS: usize = 0x1F4;
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
+// AI::UpdatePosition (0x00227C00) syncs the transform from these fields every frame,
+// so writing the transform alone is overwritten; the AI position is authoritative.
+const OFF_CREATURE_AI_POS_X: usize = 0x428;
+const OFF_CREATURE_AI_POS_Y: usize = 0x42C;
+// Native flying movement (FlyAgentPathBehaviour::FixedUpdate 0x00427BE0) steers toward this cell.
+const OFF_CREATURE_TARGET_CELL_X: usize = 0x360;
+const OFF_CREATURE_TARGET_CELL_Y: usize = 0x364;
 
 const OFF_DRONE_GET_ENEMY_SUB: usize = 0x148;
 const OFF_DRONE_OWNER_MOB: usize = 0x168;
@@ -133,7 +140,8 @@ const PORTAL_WARP_DIST_PX: f32 = 22.0 * PX_PER_TILE;
 const PORTAL_ENTER_RADIUS_PX: f32 = 12.0 * PX_PER_TILE;
 const PORTAL_EXIT_MATCH_PX: f32 = 12.0 * PX_PER_TILE;
 const PORTAL_ARRIVE_PX: f32 = 0.6 * PX_PER_TILE;
-const PORTAL_GLIDE_SPEED: f32 = 260.0;
+const PORTAL_GLIDE_SPEED: f32 = 300.0;
+const GLIDE_SPEED: f32 = 240.0;
 const PORTAL_COOLDOWN_SEC: f32 = 5.0;
 const RALLY_OUTSIDE_MIN_PX: f32 = 20.0 * PX_PER_TILE;
 const CROWD_PENALTY_SQ: f32 = (18.0 * PX_PER_TILE) * (18.0 * PX_PER_TILE);
@@ -436,6 +444,36 @@ unsafe fn set_transform_pos(tf: usize, x: f32, y: f32) {
     f(tf as *mut c_void, x, y);
 }
 
+unsafe fn get_creature_pos(c: usize, tf: usize) -> Option<(f32, f32)> {
+    if c >= 0x10000 {
+        let px = *((c + OFF_CREATURE_AI_POS_X) as *const f32);
+        let py = *((c + OFF_CREATURE_AI_POS_Y) as *const f32);
+        if px.is_finite() && py.is_finite() && (px.abs() > 1.0 || py.abs() > 1.0) {
+            return Some((px, py));
+        }
+    }
+    get_transform_pos(tf)
+}
+
+unsafe fn set_creature_pos(c: usize, tf: usize, x: f32, y: f32) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    if c >= 0x10000 {
+        *((c + OFF_CREATURE_AI_POS_X) as *mut f32) = x;
+        *((c + OFF_CREATURE_AI_POS_Y) as *mut f32) = y;
+    }
+    set_transform_pos(tf, x, y);
+}
+
+unsafe fn set_creature_target_cell(c: usize, x: f32, y: f32) {
+    if c < 0x10000 || !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    *((c + OFF_CREATURE_TARGET_CELL_X) as *mut i32) = (x / PX_PER_TILE).floor() as i32;
+    *((c + OFF_CREATURE_TARGET_CELL_Y) as *mut i32) = (y / PX_PER_TILE).floor() as i32;
+}
+
 unsafe fn creature_has_id(creature: usize, id: u32) -> bool {
     let base = exe_base();
     if base == 0 || creature < 0x10000 {
@@ -666,9 +704,11 @@ fn assign_portal_transits(st: &mut State) {
         };
         let d_dest = (dest.0 - g.x).hypot(dest.1 - g.y);
         if let Some(tr) = st.portal_transit.get(&g.ptr) {
-            if d_dest <= PORTAL_WARP_DIST_PX {
-                cancel.push(g.ptr);
-            } else if (tr.src_x - g.x).hypot(tr.src_y - g.y) > PORTAL_ENTER_RADIUS_PX * 1.5 {
+            let dst_ok = (tr.dst_x - dest.0).hypot(tr.dst_y - dest.1) <= PORTAL_EXIT_MATCH_PX;
+            if d_dest <= PORTAL_WARP_DIST_PX
+                || !dst_ok
+                || (tr.src_x - g.x).hypot(tr.src_y - g.y) > PORTAL_ENTER_RADIUS_PX * 1.5
+            {
                 cancel.push(g.ptr);
             }
             continue;
@@ -743,7 +783,8 @@ unsafe fn warp_squad_via_portal(base: usize, targets: &[(usize, f32, f32)], dest
         let oy = (((idx as i32 / 5) % 3) - 1) as f32 * 44.0 - 30.0;
         let nx = (dest_x + ox).max(60.0);
         let ny = (dest_y + oy).max(60.0);
-        set_transform_pos(tf, nx, ny);
+        set_creature_pos(c, tf, nx, ny);
+        set_creature_target_cell(c, dest_x, dest_y);
         warped += 1;
     }
     if warped > 0 {
@@ -1066,19 +1107,20 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
             continue;
         }
         let c_tf = *((c + OFF_CREATURE_TRANSFORM) as *const usize);
-        let Some((cx, cy)) = get_transform_pos(c_tf) else { continue };
         let cname = read_creature_name(c);
 
         if let Some(ref nm) = cname {
-            if nm == "flying_turret_drone" {
-                st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: DMG_TURRET, name: "flying_turret_drone" });
-                continue;
-            }
-            if nm == "flying_tesla_drone" {
-                st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: DMG_TESLA, name: "flying_tesla_drone" });
+            if nm == "flying_turret_drone" || nm == "flying_tesla_drone" {
+                let Some((cx, cy)) = get_creature_pos(c, c_tf) else { continue };
+                if nm == "flying_turret_drone" {
+                    st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: DMG_TURRET, name: "flying_turret_drone" });
+                } else {
+                    st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: DMG_TESLA, name: "flying_tesla_drone" });
+                }
                 continue;
             }
         }
+        let Some((cx, cy)) = get_transform_pos(c_tf) else { continue };
 
         if !is_hostile_monster(c, cname.as_deref()) {
             continue;
@@ -1093,8 +1135,8 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
         st.enemies.push(EnemySnap { ptr: c, x: cx, y: cy, hp, in_shelter, is_boss, name: nm });
     }
 
-    // Auto front-line follow: when no manual rally is active, detect >=2 dwarves fighting outside shelter
-    if st.rally.as_ref().map(|r| !r.manual).unwrap_or(true) && !st.enemies.is_empty() && wc >= 2 {
+    // Auto front-line follow: when no manual rally is active, detect dwarves fighting outside shelter
+    if st.rally.as_ref().map(|r| !r.manual).unwrap_or(true) && !st.enemies.is_empty() && wc >= 1 {
         if let Some((sx, sy)) = shelter_center_px(st.shelter_bbox) {
             let mut sum_x = 0.0f32;
             let mut sum_y = 0.0f32;
@@ -1112,14 +1154,14 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
                 let near_enemy = st
                     .enemies
                     .iter()
-                    .any(|e| (e.x - wx).hypot(e.y - wy) <= 15.0 * PX_PER_TILE);
+                    .any(|e| !e.in_shelter && (e.x - wx).hypot(e.y - wy) <= 15.0 * PX_PER_TILE);
                 if near_enemy {
                     sum_x += wx;
                     sum_y += wy;
                     fighters += 1;
                 }
             }
-            if fighters >= 2 {
+            if fighters >= 1 {
                 let fx = sum_x / fighters as f32;
                 let fy = sum_y / fighters as f32;
                 let update_auto = st
@@ -1193,15 +1235,26 @@ fn score_enemy(gx: f32, gy: f32, e: &EnemySnap, assigned: u32, is_current: bool)
     s
 }
 
+fn clear_drone_target(st: &mut State, drone_key: usize) {
+    if let Some(old) = st.drone_target.remove(&drone_key) {
+        if let Some(cnt) = st.enemy_assigned.get_mut(&old) {
+            *cnt = cnt.saturating_sub(1);
+        }
+    }
+}
+
 fn pick_smart_target(
     st: &mut State,
     drone_key: usize,
     gx: f32,
     gy: f32,
+    ax: f32,
+    ay: f32,
     radius_px: f32,
     skip_lethal: bool,
 ) -> Option<(usize, f32, f32, f32, String)> {
     if st.enemies.is_empty() {
+        clear_drone_target(st, drone_key);
         return None;
     }
     let max_d2 = radius_px * radius_px;
@@ -1213,10 +1266,9 @@ fn pick_smart_target(
         if skip_lethal && e.hp <= 0.0 {
             continue;
         }
-        let dx = e.x - gx;
-        let dy = e.y - gy;
-        let d2 = dx * dx + dy * dy;
-        if d2 > max_d2 {
+        let adx = e.x - ax;
+        let ady = e.y - ay;
+        if adx * adx + ady * ady > max_d2 {
             continue;
         }
         let is_cur = prev == Some(e.ptr);
@@ -1230,7 +1282,10 @@ fn pick_smart_target(
         }
     }
 
-    let (mut chosen_ptr, mut cx, mut cy, mut chp, mut cname, chosen_score) = best?;
+    let Some((mut chosen_ptr, mut cx, mut cy, mut chp, mut cname, chosen_score)) = best else {
+        clear_drone_target(st, drone_key);
+        return None;
+    };
 
     if let (Some(p), Some(ps)) = (prev, prev_score) {
         if p != chosen_ptr && chosen_score >= ps * HYSTERESIS_RATIO {
@@ -1265,11 +1320,27 @@ unsafe fn run_through_wall_defense(base: usize) {
             return;
         }
         let radius_px = st.active_radius as f32 * PX_PER_TILE;
+        let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
+        let home_pos = shelter_center_px(st.shelter_bbox);
         let guards = st.guards.clone();
         let mut hits: Vec<(usize, f32)> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
-            if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, radius_px, true) {
+            let (ax, ay, ar) = if st.rally_squad.contains(&g.ptr) {
+                match rally_pos {
+                    Some((rx, ry)) => (rx, ry, RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE),
+                    None => (g.x, g.y, radius_px),
+                }
+            } else {
+                match home_pos {
+                    Some((hx, hy)) => (hx, hy, radius_px),
+                    None => (g.x, g.y, radius_px),
+                }
+            };
+            if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, ax, ay, ar, true) {
+                if (ex - g.x).hypot(ey - g.y) > radius_px {
+                    continue;
+                }
                 let mut should_hit = false;
                 if let Some(en) = st.enemies.iter_mut().find(|e| e.ptr == ec) {
                     if en.hp > 0.0 {
@@ -1351,7 +1422,7 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
                 return std::ptr::null_mut();
             }
             let c_tf = *((mob + OFF_CREATURE_TRANSFORM) as *const usize);
-            let Some((gx, gy)) = get_transform_pos(c_tf) else {
+            let Some((gx, gy)) = get_creature_pos(mob, c_tf) else {
                 return std::ptr::null_mut();
             };
 
@@ -1363,7 +1434,18 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
                     return std::ptr::null_mut();
                 };
                 let radius_px = st.active_radius as f32 * PX_PER_TILE;
-                let res = pick_smart_target(st, mob, gx, gy, radius_px, true);
+                let (ax, ay, ar) = if st.rally_squad.contains(&mob) {
+                    match st.rally.as_ref().map(|r| (r.x, r.y)) {
+                        Some((rx, ry)) => (rx, ry, RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE),
+                        None => (gx, gy, radius_px),
+                    }
+                } else {
+                    match shelter_center_px(st.shelter_bbox) {
+                        Some((hx, hy)) => (hx, hy, radius_px),
+                        None => (gx, gy, radius_px),
+                    }
+                };
+                let res = pick_smart_target(st, mob, gx, gy, ax, ay, ar, true);
                 let log_msg = if st.lock_log_count < 16 {
                     res.as_ref().map(|(_, ex, ey, _, en)| {
                         st.lock_log_count += 1;
@@ -1401,11 +1483,11 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
 }
 
 unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
-    let mut glide_goal: Option<(usize, f32, f32, f32, f32)> = None;
+    let mut glide_goal: Option<(usize, usize, f32, f32, f32, f32)> = None;
     let mut transit_goal: Option<(usize, usize, f32, f32, f32, f32)> = None;
     if !this.is_null() {
         let key = this as usize;
-        let (is_ours, radius, target_pos, rally_pos, shelter_top_px, transit) = {
+        let (is_ours, radius, target_pos, rally_pos, home_pos, in_rally, shelter_top_px, transit) = {
             if let Ok(mut guard) = STATE.try_lock() {
                 let st = guard.get_or_insert_with(default_state);
                 let ours = if st.tracked.contains(&key) {
@@ -1422,27 +1504,40 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         false
                     }
                 };
-                let (tpos, rpos, tr) = if ours {
+                let (tpos, rpos, hpos, in_rally, tr) = if ours {
                     let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
-                    let tp = st
-                        .drone_target
-                        .get(&mob)
-                        .and_then(|&ec| st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0))
-                        .map(|e| (e.x, e.y));
-                    let rp = if st.rally_squad.contains(&mob) {
-                        st.rally.as_ref().map(|r| (r.x, r.y))
+                    let in_rally = st.rally_squad.contains(&mob);
+                    let rpos = st.rally.as_ref().map(|r| (r.x, r.y));
+                    let hpos = shelter_center_px(st.shelter_bbox);
+                    let (ax, ay, ar) = if in_rally {
+                        match rpos {
+                            Some((rx, ry)) => (rx, ry, RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE),
+                            None => (0.0, 0.0, -1.0),
+                        }
                     } else {
-                        None
+                        match hpos {
+                            Some((hx, hy)) => (hx, hy, st.active_radius as f32 * PX_PER_TILE),
+                            None => (0.0, 0.0, -1.0),
+                        }
                     };
+                    let tp = st.drone_target.get(&mob).and_then(|&ec| {
+                        st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0).and_then(|e| {
+                            if ar < 0.0 || (e.x - ax).hypot(e.y - ay) <= ar {
+                                Some((e.x, e.y))
+                            } else {
+                                None
+                            }
+                        })
+                    });
                     let tr = st.portal_transit.get(&mob).copied();
-                    (tp, rp, tr)
+                    (tp, rpos, hpos, in_rally, tr)
                 } else {
-                    (None, None, None)
+                    (None, None, None, false, None)
                 };
                 let stop = st.shelter_bbox.map(|(_, y0, _, y1, _)| y0.min(y1) * PX_PER_TILE);
-                (ours, st.active_radius, tpos, rpos, stop, tr)
+                (ours, st.active_radius, tpos, rpos, hpos, in_rally, stop, tr)
             } else {
-                (false, 24, None, None, None, None)
+                (false, 24, None, None, None, false, None, None)
             }
         };
         if is_ours {
@@ -1463,16 +1558,26 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                 let tf = *((mob + OFF_CREATURE_TRANSFORM) as *const usize);
                 if let Some(tr) = transit {
                     transit_goal = Some((mob, tf, tr.src_x, tr.src_y, tr.dst_x, tr.dst_y));
-                    glide_goal = Some((tf, tr.src_x, tr.src_y, PORTAL_GLIDE_SPEED, 0.15 * PX_PER_TILE));
+                    glide_goal = Some((mob, tf, tr.src_x, tr.src_y, PORTAL_GLIDE_SPEED, 0.15 * PX_PER_TILE));
                 } else if let Some((tx, ty)) = target_pos {
-                    glide_goal = Some((tf, tx, ty, 180.0, 2.8 * PX_PER_TILE));
-                } else if let Some((rx, ry)) = rally_pos {
-                    glide_goal = Some((tf, rx, ry, 180.0, 2.8 * PX_PER_TILE));
-                } else if let Some(top_y) = shelter_top_px {
-                    let max_sky_y = top_y - 10.0 * PX_PER_TILE;
-                    if let Some((gx, gy)) = get_transform_pos(tf) {
-                        if gy < max_sky_y {
-                            glide_goal = Some((tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0, 0.5 * PX_PER_TILE));
+                    glide_goal = Some((mob, tf, tx, ty, GLIDE_SPEED, 2.8 * PX_PER_TILE));
+                } else if in_rally {
+                    if let Some((rx, ry)) = rally_pos {
+                        glide_goal = Some((mob, tf, rx, ry, GLIDE_SPEED, 2.8 * PX_PER_TILE));
+                    }
+                } else if let Some((hx, hy)) = home_pos {
+                    let cur = get_creature_pos(mob, tf);
+                    let far_home = cur
+                        .map(|(gx, gy)| (gx - hx).hypot(gy - hy) > 8.0 * PX_PER_TILE)
+                        .unwrap_or(false);
+                    if far_home {
+                        glide_goal = Some((mob, tf, hx, hy, GLIDE_SPEED, 3.0 * PX_PER_TILE));
+                    } else if let Some(top_y) = shelter_top_px {
+                        let max_sky_y = top_y - 10.0 * PX_PER_TILE;
+                        if let Some((gx, gy)) = cur {
+                            if gy < max_sky_y {
+                                glide_goal = Some((mob, tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0, 0.5 * PX_PER_TILE));
+                            }
                         }
                     }
                 }
@@ -1484,28 +1589,40 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         orig(this, dt);
     }
 
-    if let Some((tf, tx, ty, speed, stop_ring)) = glide_goal {
+    if let Some((mob, tf, tx, ty, speed, stop_ring)) = glide_goal {
         let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.08 { dt } else { 0.016 };
-        if let Some((gx, gy)) = get_transform_pos(tf) {
+        if let Some((gx, gy)) = get_creature_pos(mob, tf) {
             let dx = tx - gx;
             let dy = ty - gy;
             let dist = dx.hypot(dy);
-            if dist > stop_ring && dist < 48.0 * PX_PER_TILE {
-                let step = (speed * clamped_dt).min(dist - stop_ring);
-                let nx = (gx + dx / dist * step).max(60.0);
-                let ny = (gy + dy / dist * step).max(60.0);
-                set_transform_pos(tf, nx, ny);
+            if dist < 400.0 * PX_PER_TILE {
+                if dist > stop_ring {
+                    set_creature_target_cell(mob, tx, ty);
+                    let step = (speed * clamped_dt).min(dist - stop_ring);
+                    let nx = (gx + dx / dist * step).max(60.0);
+                    let ny = (gy + dy / dist * step).max(60.0);
+                    set_creature_pos(mob, tf, nx, ny);
+                } else if dist > 1.0 {
+                    let hx = tx + (gx - tx) / dist * stop_ring;
+                    let hy = ty + (gy - ty) / dist * stop_ring;
+                    set_creature_target_cell(mob, hx, hy);
+                    set_creature_pos(mob, tf, hx, hy);
+                } else {
+                    set_creature_target_cell(mob, tx, ty);
+                    set_creature_pos(mob, tf, tx, ty);
+                }
             }
         }
     }
 
     if let Some((mob, tf, sx, sy, dx, dy)) = transit_goal {
-        if let Some((gx, gy)) = get_transform_pos(tf) {
+        if let Some((gx, gy)) = get_creature_pos(mob, tf) {
             if (sx - gx).hypot(sy - gy) <= PORTAL_ARRIVE_PX {
                 let ox = (((mob as i32 / 4) % 5) - 2) as f32 * 40.0;
                 let ex = (dx + ox).max(60.0);
                 let ey = (dy - 40.0).max(60.0);
-                set_transform_pos(tf, ex, ey);
+                set_creature_pos(mob, tf, ex, ey);
+                set_creature_target_cell(mob, dx, dy);
                 if let Ok(mut guard) = STATE.try_lock() {
                     if let Some(st) = guard.as_mut() {
                         st.portal_transit.remove(&mob);
@@ -1836,14 +1953,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.510 installed (base=0x{base:08X}, RTS dynamic reserve + portal transit + horn/portal/F10/dwarfs rally + +dmg fix)."
+            "Flight Tech v0.520 installed (base=0x{base:08X}, AI-position glide + anchor targeting + portal transit + horn/portal/F10/dwarfs rally)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.510).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.520).");
     install_hook_once();
     0
 }
