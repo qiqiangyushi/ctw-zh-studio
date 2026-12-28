@@ -29,6 +29,28 @@ const RVA_MONSTERS_PTR_GLOBAL: usize = 0x00E9_0D18;
 const RVA_WORLD_GET_RES_COUNT: usize = 0x0089_98E0;
 const RVA_CRYPTED_F32_GET: usize = 0x0021_A580;
 
+// MonstersWaves（尸潮/怪物波次管理器，PDB: IInstance<MonstersWaves>::m_SelfInstance）
+// 符号 RVA 0xE95980（= CraftWorld.exe 内绝对址 0x1295980，与构造/析构引用一致）存指针。
+// 字段（PDB TPI size 0x80 类布局，SaveState 0x5E6750 / LoadState 0x5E5210 / RefreshWaveTimer
+// 0x5E6660 / GetTimer 0x5E4660 / ChangeTime 0x5E3320 多处字节核实）：
+//   +0x1C u8   m_enabled       本轮尸潮是否启用
+//   +0x20 i32  m_state         WaveState 枚举：0=WS_WAIT 1=WS_ACTION 2=WS_FALLBACK 3=WS_PORTALING
+//   +0x24 f32  m_waveTime      当前倒计时剩余秒数（RefreshWaveTimer 用 [esi+0x24] 直接当秒显示；
+//                              GetTimer 返回下一次 wave 的完整秒数并写入 +0x24/+0x28）
+//   +0x28 f32  m_waveTimeMax   本轮/下次倒计时总秒数（Begin 把 GetTimer 结果同时写 +0x24 与 +0x28）
+//   +0x2C i32  m_spawnTasks.begin 等（与 m_oldTimer 0x60 / m_lastWaveMonstersCount 0x64 等无关）
+// PDB 中该类的 m_timer(0x24 旧名) 就是 m_waveTime，并没有单独的「第 N 波」整数：波次序号
+// 在别处（TMP_MonstersWaves 子类 / 任务计数），本采集器不猜。
+const RVA_MONSTERS_WAVES_PTR_GLOBAL: usize = 0x00E9_5980;
+const OFF_MW_ENABLED: usize = 0x1C;
+const OFF_MW_STATE: usize = 0x20;
+const OFF_MW_WAVE_TIME: usize = 0x24;
+const OFF_MW_WAVE_TIME_MAX: usize = 0x28;
+const MW_STATE_WAIT: i32 = 0;
+const MW_STATE_ACTION: i32 = 1;
+const MW_STATE_FALLBACK: i32 = 2;
+const MW_STATE_PORTALING: i32 = 3;
+
 // World offsets
 const OFF_WORLD_RES_BEGIN: usize = 0x1C;
 const OFF_WORLD_RES_END: usize = 0x20;
@@ -305,6 +327,17 @@ fn fmt_f1(v: f32) -> f32 {
     if v.is_finite() { (v * 10.0).round() / 10.0 } else { 0.0 }
 }
 
+/// 判断掉落条目是否只是「水」：water / Water / 水 / water_dirty 之类。水在游戏里长期
+/// 以 DynamicEntity 留在 m_dynamicEntities，不应占 map_drops 槽位，也不应刷屏。
+fn is_water_drop_name(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() {
+        return false;
+    }
+    let lower = n.to_ascii_lowercase();
+    lower == "water" || lower.starts_with("water") || n == "水" || n.starts_with("水")
+}
+
 unsafe fn read_hover_block(world: usize, w_x: i32, w_y: i32, tx: i32, ty: i32) -> (String, String, String, [i32; 3], usize) {
     let bt_slice = read_vec_slice(
         world + OFF_WORLD_BLOCK_TYPES_BEGIN,
@@ -415,7 +448,67 @@ unsafe fn read_item_entity_tile(ie: usize, bs: f32, w_x: i32, w_y: i32) -> Optio
     None
 }
 
+/// 顶部悬停栏单段。`layers` 按层序拼起来：地标 → 方块 → 掉落 → 生物 → 矮人。
+#[derive(Clone, Debug, Default)]
+pub struct HoverLayers {
+    /// 鼠标格方块名（front 优先，空则 back）
+    pub block: Option<String>,
+    /// 地标名（alien_capsule_broken 之类，来自方块类型名里带 landmark 语义的标识）
+    pub landmark: Option<String>,
+    /// 同格掉落物（非 water），按数量倒序，最多 4 种：("brains", 2)
+    pub drops: Vec<(String, usize)>,
+    /// 同格生物（非 worker），最多 3 种：("skeleton", 2)
+    pub creatures: Vec<(String, usize)>,
+    /// 同格矮人数
+    pub workers: usize,
+}
+
+/// 把多层悬停信息拼成一行（纯函数，便于单测）。截断到 MAX_HOVER_CHARS 防撑破窗口。
+pub fn build_hover_bar(layers: &HoverLayers, tx: i32, ty: i32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(b) = layers.block.as_ref().filter(|s| !s.is_empty()) {
+        parts.push(format!("方块:{}", b));
+    }
+    if let Some(l) = layers.landmark.as_ref().filter(|s| !s.is_empty()) {
+        parts.push(format!("地标:{}", l));
+    }
+    if !layers.drops.is_empty() {
+        let ds: Vec<String> = layers
+            .drops
+            .iter()
+            .take(4)
+            .map(|(n, c)| format!("{}×{}", n, c))
+            .collect();
+        parts.push(format!("掉落:{}", ds.join(",")));
+    }
+    if !layers.creatures.is_empty() {
+        let cs: Vec<String> = layers
+            .creatures
+            .iter()
+            .take(3)
+            .map(|(n, c)| format!("{}×{}", n, c))
+            .collect();
+        parts.push(format!("生物:{}", cs.join(",")));
+    }
+    if layers.workers > 0 {
+        parts.push(format!("矮人:{}", layers.workers));
+    }
+    if parts.is_empty() {
+        parts.push("空".to_string());
+    }
+    let body = parts.join(" · ");
+    let mut line = format!("悬停：{body} | 坐标 ({tx},{ty})");
+    if line.chars().count() > MAX_HOVER_CHARS {
+        let cut: String = line.chars().take(MAX_HOVER_CHARS - 1).collect();
+        line = format!("{cut}…");
+    }
+    line
+}
+
+const MAX_HOVER_CHARS: usize = 160;
+
 /// 轻量只读悬停摘要（供 AI 助手顶部每 100ms 刷新一次或按 V 锁定瞬间抓取）。
+/// Phase 5：同格多层叠加（方块/地标/掉落/生物/矮人）而非单层最接近者。
 pub fn capture_hover_summary() -> Option<String> {
     let base = unsafe { GetModuleHandleA(std::ptr::null()) as usize };
     if base < 0x10000 {
@@ -430,7 +523,141 @@ pub fn capture_hover_summary() -> Option<String> {
         }
         let (tx, ty, _mx, _my, _vx, _vy, bs, _bss, _wpx, _wpy) = read_mouse_world_tile(world);
 
-        // 1. Check creatures near mouse (<= 3 tiles)
+        let mut layers = HoverLayers::default();
+
+        // 1. 鼠标格方块层：front / back（地标识别：名字里带 landmark/capsule 语义的另记）
+        let (front, back, _bg, _ids, _bt_cnt) = read_hover_block(world, w_x, w_y, tx, ty);
+        let block_label = if !front.is_empty() {
+            front.clone()
+        } else if !back.is_empty() {
+            back.clone()
+        } else {
+            String::new()
+        };
+        if !block_label.is_empty() {
+            if looks_like_landmark(&block_label) {
+                layers.landmark = Some(block_label);
+            } else {
+                layers.block = Some(block_label);
+            }
+        }
+
+        // 2. 同格掉落物（非 water），最多 4 种，按数量倒序
+        if let Some((res_begin, res_cnt)) = read_vec_slice(
+            world + OFF_WORLD_RES_BEGIN,
+            world + OFF_WORLD_RES_END,
+            CRAFT_RES_STRIDE,
+            MAX_RESOURCES,
+        ) {
+            if let Some((dp_begin, dp_cnt)) = read_vec_slice(
+                world + OFF_WORLD_DYNAMIC_BEGIN,
+                world + OFF_WORLD_DYNAMIC_END,
+                4,
+                MAX_DROPS,
+            ) {
+                let mut drop_map: HashMap<String, usize> = HashMap::new();
+                for i in 0..dp_cnt {
+                    let Some(de) = read_ptr(dp_begin + i * 4) else { continue };
+                    if read_u8(de + OFF_DE_ACTIVE).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    if read_i32(de + OFF_DE_BUSY).unwrap_or(1) != 0 {
+                        continue;
+                    }
+                    let Some(res_id) = read_i32(de + OFF_DE_RES_ID) else { continue };
+                    if res_id < 0 || res_id as usize >= res_cnt {
+                        continue;
+                    }
+                    let res_row = res_begin + res_id as usize * CRAFT_RES_STRIDE;
+                    let Some(name) = read_msvc_string(res_row + OFF_RES_NAME_STR)
+                        .or_else(|| read_msvc_string(res_row + OFF_RES_NAME_STR_FALLBACK))
+                    else {
+                        continue;
+                    };
+                    if name.is_empty() || is_water_drop_name(&name) {
+                        continue;
+                    }
+                    let Some((cx, cy)) = read_item_entity_tile(de, bs, w_x, w_y) else { continue };
+                    if (cx - tx).abs() <= 1 && (cy - ty).abs() <= 1 {
+                        *drop_map.entry(name).or_insert(0) += 1;
+                    }
+                }
+                let mut dv: Vec<(String, usize)> = drop_map.into_iter().collect();
+                dv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                dv.truncate(4);
+                layers.drops = dv;
+            }
+        }
+
+        // 3. 同格物品实体（hovered/selected 或 ±1 格内）也算一层
+        if let Some((ie_begin, ie_cnt)) = read_vec_slice(
+            world + OFF_WORLD_ITEM_ENTITIES_BEGIN,
+            world + OFF_WORLD_ITEM_ENTITIES_END,
+            4,
+            MAX_ITEM_ENTITIES,
+        ) {
+            let mut item_map: HashMap<String, usize> = HashMap::new();
+            for i in 0..ie_cnt {
+                let Some(ie) = read_ptr(ie_begin + i * 4) else { continue };
+                if read_u8(ie + OFF_ENTITY_NEED_REMOVE).unwrap_or(1) != 0 {
+                    continue;
+                }
+                let is_hover = read_u8(ie + OFF_IE_IS_HOVER).unwrap_or(0) != 0;
+                let is_sel = read_u8(ie + OFF_IE_IS_SELECTED).unwrap_or(0) != 0;
+                let same_tile = read_item_entity_tile(ie, bs, w_x, w_y)
+                    .map(|(cx, cy)| (cx - tx).abs() <= 1 && (cy - ty).abs() <= 1 && (cx != 0 || cy != 0))
+                    .unwrap_or(false);
+                if is_hover || is_sel || same_tile {
+                    if let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) {
+                        if let Some(nm) = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR) {
+                            if !nm.is_empty() && !is_water_drop_name(&nm) {
+                                *item_map.entry(nm).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            for (nm, cnt) in item_map {
+                // 若掉落层已有同名，合并计数
+                if let Some(e) = layers.drops.iter_mut().find(|(n, _)| *n == nm) {
+                    e.1 += cnt;
+                } else if layers.drops.len() < 4 {
+                    layers.drops.push((nm, cnt));
+                }
+            }
+            layers.drops.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            layers.drops.truncate(4);
+        }
+
+        // 4. 同格生物（Creature，按 AIManager+0x40 worker_ptrs 指针区分矮人与生物）+ 矮人
+        let mut hover_worker_ptrs: HashSet<usize> = HashSet::new();
+        if let Some(ai_mgr) = read_ptr(base + RVA_AI_MANAGER_PTR_GLOBAL) {
+            if let Some((wp_begin, wp_cnt)) = read_vec_slice(
+                ai_mgr + OFF_AI_WORKERS_BEGIN,
+                ai_mgr + OFF_AI_WORKERS_END,
+                4,
+                MAX_WORKERS,
+            ) {
+                for i in 0..wp_cnt {
+                    let Some(w) = read_ptr(wp_begin + i * 4) else { continue };
+                    hover_worker_ptrs.insert(w);
+                    if read_u8(w + OFF_AI_IS_DEATH).unwrap_or(1) != 0 {
+                        continue;
+                    }
+                    let mut wtx = read_i32(w + OFF_AI_CELL_X).unwrap_or(-1);
+                    let mut wty = read_i32(w + OFF_AI_CELL_Y).unwrap_or(-1);
+                    if wtx < 0 || wty < 0 || wtx >= w_x || wty >= w_y {
+                        let px = read_f32(w + OFF_AI_POS_X).unwrap_or(0.0);
+                        let py = read_f32(w + OFF_AI_POS_Y).unwrap_or(0.0);
+                        wtx = (px / bs).floor() as i32;
+                        wty = (py / bs).floor() as i32;
+                    }
+                    if (wtx - tx).abs() <= 1 && (wty - ty).abs() <= 1 {
+                        layers.workers += 1;
+                    }
+                }
+            }
+        }
         if let Some(mm) = read_ptr(base + RVA_MONSTERS_PTR_GLOBAL) {
             if let Some((cp_begin, cp_cnt)) = read_vec_slice(
                 mm + OFF_MM_CREATURES_BEGIN,
@@ -438,9 +665,12 @@ pub fn capture_hover_summary() -> Option<String> {
                 4,
                 MAX_CREATURES,
             ) {
-                let mut best: Option<(i32, String)> = None;
+                let mut creat_map: HashMap<String, usize> = HashMap::new();
                 for i in 0..cp_cnt {
                     let Some(c) = read_ptr(cp_begin + i * 4) else { continue };
+                    if hover_worker_ptrs.contains(&c) {
+                        continue;
+                    }
                     if read_u8(c + OFF_AI_IS_DEATH).unwrap_or(1) != 0 {
                         continue;
                     }
@@ -452,70 +682,151 @@ pub fn capture_hover_summary() -> Option<String> {
                         ctx = (px / bs).floor() as i32;
                         cty = (py / bs).floor() as i32;
                     }
-                    let d = (ctx - tx).abs() + (cty - ty).abs();
-                    if d <= 3 {
-                        if let Some(nm) = read_msvc_string(c + OFF_AI_NAME_HASH_STR + 4)
+                    if (ctx - tx).abs() <= 1 && (cty - ty).abs() <= 1 {
+                        let nm = read_msvc_string(c + OFF_AI_NAME_HASH_STR + 4)
                             .or_else(|| read_msvc_string(c + OFF_AI_NAME_HASH_STR))
-                        {
-                            if best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
-                                best = Some((d, nm));
-                            }
+                            .unwrap_or_default();
+                        if !nm.is_empty() {
+                            *creat_map.entry(nm).or_insert(0) += 1;
                         }
                     }
                 }
-                if let Some((_, nm)) = best {
-                    return Some(format!("悬停：{nm} | 坐标 ({tx},{ty})"));
-                }
+                let mut cv: Vec<(String, usize)> = creat_map.into_iter().collect();
+                cv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                cv.truncate(3);
+                layers.creatures = cv;
             }
         }
 
-        // 2. Check hovered/selected/nearby item entities
-        if let Some((ie_begin, ie_cnt)) = read_vec_slice(
-            world + OFF_WORLD_ITEM_ENTITIES_BEGIN,
-            world + OFF_WORLD_ITEM_ENTITIES_END,
-            4,
-            MAX_ITEM_ENTITIES,
-        ) {
-            let mut near_item: Option<String> = None;
-            for i in 0..ie_cnt {
-                let Some(ie) = read_ptr(ie_begin + i * 4) else { continue };
-                if read_u8(ie + OFF_ENTITY_NEED_REMOVE).unwrap_or(1) != 0 {
-                    continue;
-                }
-                let is_hover = read_u8(ie + OFF_IE_IS_HOVER).unwrap_or(0) != 0;
-                let is_sel = read_u8(ie + OFF_IE_IS_SELECTED).unwrap_or(0) != 0;
-                if is_hover || is_sel {
-                    if let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) {
-                        if let Some(nm) = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR) {
-                            return Some(format!("悬停：{nm} | 坐标 ({tx},{ty})"));
-                        }
-                    }
-                }
-                if near_item.is_none() {
-                    if let Some((cx, cy)) = read_item_entity_tile(ie, bs, w_x, w_y) {
-                        if (cx - tx).abs() <= 1 && (cy - ty).abs() <= 1 && (cx != 0 || cy != 0) {
-                            if let Some(item_ptr) = read_ptr(ie + OFF_IE_ITEM_PTR) {
-                                near_item = read_msvc_string(item_ptr + OFF_ITEM_NAME_STR);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(nm) = near_item {
-                return Some(format!("悬停：{nm} | 坐标 ({tx},{ty})"));
-            }
+        let mut bar = build_hover_bar(&layers, tx, ty);
+        if let Some(wt) = wave_timer_hover_text() {
+            bar.push_str(&format!(" | {wt}"));
         }
+        Some(bar)
+    }
+}
 
-        // 3. Fallback to front / back block at mouse tile
-        let (front, back, _bg, _ids, _bt_cnt) = read_hover_block(world, w_x, w_y, tx, ty);
-        let label = if !front.is_empty() {
-            front
-        } else if !back.is_empty() {
-            back
-        } else {
-            "空".to_string()
-        };
-        Some(format!("悬停：{label} | 坐标 ({tx},{ty})"))
+/// 名字是否像地标（alien_capsule_broken / capsule / landmark / monument 等）。
+fn looks_like_landmark(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.contains("capsule") || l.contains("landmark") || l.contains("monument") || l.contains("portal")
+}
+
+/// 下一次尸潮倒计时（只读、严格按字节核实偏移）。`wave_number` 在该类布局里没有对应的
+/// 整数字段（PDB 显示只有 m_state/m_waveTime 等），因此保持 None 不猜。
+#[derive(Clone, Debug, Default)]
+pub struct WaveTimer {
+    /// 下轮倒计时剩余秒数（MonstersWaves.m_waveTime, +0x24）；读不到则 None
+    pub seconds_left: Option<f32>,
+    /// 倒计时总秒数（MonstersWaves.m_waveTimeMax, +0x28）
+    pub seconds_total: Option<f32>,
+    /// WaveState 枚举值：0=WS_WAIT 1=WS_ACTION 2=WS_FALLBACK 3=WS_PORTALING；读不到则 None
+    pub state: Option<i32>,
+    /// m_enabled (+0x1C)
+    pub enabled: Option<bool>,
+    /// 波次序号：PDB 布局中无此字段，诚实留 None
+    pub wave_number: Option<i32>,
+}
+
+/// 解析已读到的 MonstersWaves 原始字段，纯函数（便于单测，不碰内存）。
+/// `raw_state` 为 None 表示没读到/未启用。seconds_left 仅在有限、>=0 且 <= max 时保留。
+pub fn wave_timer_from_raw(
+    enabled: Option<bool>,
+    state: Option<i32>,
+    wave_time: Option<f32>,
+    wave_time_max: Option<f32>,
+) -> WaveTimer {
+    let mut out = WaveTimer::default();
+    out.enabled = enabled;
+    out.state = state;
+    let max_ok = wave_time_max.filter(|v| v.is_finite() && *v > 0.0 && *v < 100_000.0);
+    let left_ok = wave_time.filter(|v| {
+        v.is_finite()
+            && *v >= 0.0
+            && *v < 100_000.0
+            && max_ok.map(|m| *v <= m + 0.05).unwrap_or(true)
+    });
+    out.seconds_total = max_ok;
+    out.seconds_left = left_ok;
+    // wave_number: 该类没有对应整数字段，不猜。
+    out.wave_number = None;
+    out
+}
+
+/// 只读读取当前 MonstersWaves 实例；主菜单/无存档/未启用（m_enabled=0）或指针不可读时返回 None。
+pub fn read_wave_timer() -> Option<WaveTimer> {
+    let base = unsafe { GetModuleHandleA(std::ptr::null()) as usize };
+    if base < 0x10000 {
+        return None;
+    }
+    unsafe {
+        let inst = read_ptr(base + RVA_MONSTERS_WAVES_PTR_GLOBAL)?;
+        if !is_readable(inst + OFF_MW_ENABLED, 0x10) {
+            return None;
+        }
+        let enabled = read_u8(inst + OFF_MW_ENABLED).map(|v| v != 0);
+        let state = read_i32(inst + OFF_MW_STATE);
+        let wave_time = read_f32(inst + OFF_MW_WAVE_TIME);
+        let wave_time_max = read_f32(inst + OFF_MW_WAVE_TIME_MAX);
+        // 未启用时不把垃圾数当倒计时
+        if enabled == Some(false) {
+            return Some(wave_timer_from_raw(enabled, state, None, None));
+        }
+        Some(wave_timer_from_raw(enabled, state, wave_time, wave_time_max))
+    }
+}
+
+/// 把 WaveTimer 格式化成 JSON 片段（不含外括号，供世界状态 JSON 内嵌）。
+/// 缺失字段写 null，不猜。
+pub fn wave_timer_json(w: &WaveTimer) -> String {
+    fn opt_f(v: Option<f32>) -> String {
+        match v {
+            Some(x) => format!("{}", fmt_f1(x)),
+            None => "null".to_string(),
+        }
+    }
+    fn opt_i(v: Option<i32>) -> String {
+        match v {
+            Some(x) => format!("{x}"),
+            None => "null".to_string(),
+        }
+    }
+    let en = match w.enabled {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
+    format!(
+        "\"wave_seconds_left\":{},\"wave_number\":{},\"wave_state\":{},\"wave_seconds_total\":{},\"wave_enabled\":{}",
+        opt_f(w.seconds_left),
+        opt_i(w.wave_number),
+        opt_i(w.state),
+        opt_f(w.seconds_total),
+        en
+    )
+}
+
+/// 顶部悬停栏里的一小段倒计时摘要，读不到或无倒计时返回 None。
+pub fn wave_timer_hover_text() -> Option<String> {
+    let w = read_wave_timer()?;
+    let s = w.seconds_left?;
+    let secs = s.max(0.0).round() as i64;
+    let t = if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    };
+    let state_txt = match w.state {
+        Some(MW_STATE_ACTION) => "尸潮进行中",
+        Some(MW_STATE_FALLBACK) => "尸潮散去中",
+        Some(MW_STATE_PORTALING) => "传送门开启中",
+        Some(MW_STATE_WAIT) => "下一波",
+        _ => "下一波",
+    };
+    if matches!(w.state, Some(MW_STATE_ACTION) | Some(MW_STATE_FALLBACK) | Some(MW_STATE_PORTALING)) {
+        Some(format!("{state_txt} {t}"))
+    } else {
+        Some(format!("下一波 {t}"))
     }
 }
 
@@ -857,6 +1168,7 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     let mut drops_fail_res = 0usize;
     let mut drops_fail_name = 0usize;
     let mut drops_fail_pos = 0usize;
+    let mut drops_skip_water = 0usize;
     let drops_raw_total = read_vec_raw_count(
         world + OFF_WORLD_DYNAMIC_BEGIN,
         world + OFF_WORLD_DYNAMIC_END,
@@ -898,6 +1210,13 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
                     drops_fail_name += 1;
                     continue;
                 }
+                // 水（water）不是真正的掉落物：游戏里水面/水流会长期以 DynamicEntity 形式留在
+                // m_dynamicEntities 里，若不剔除会占满 48 个 map_drops 槽位并让 AI 每轮都看到
+                // 「掉落 water×N」刷屏。这里按资源名过滤掉，不计数也不进槽位。
+                if is_water_drop_name(&name) {
+                    drops_skip_water += 1;
+                    continue;
+                }
                 let Some((cx, cy)) = read_item_entity_tile(de, bs, w_x, w_y) else {
                     drops_fail_pos += 1;
                     continue;
@@ -923,7 +1242,7 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
     let map_drops = map_drops_json_rows(&mut drops_vec, 48);
 
     let debug_counts = format!(
-        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"world_mouse_px\":[{},{}],\"view_pos\":[{},{}],\"view_size_scaled\":[{},{}],\"block_size\":{},\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"first_item_debug\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_fail_hp\":{},\"creatures_alive_valid\":{},\"creature_filter_fail\":{{\"ptr\":{},\"death\":{},\"hp\":{}}},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{},\"drops_vec_total\":{},\"drops_kinds\":{},\"drops_valid\":{},\"drops_fail\":{{\"ptr\":{},\"inactive\":{},\"busy\":{},\"res\":{},\"name\":{},\"pos\":{}}}}}",
+        "{{\"world_size\":[{},{}],\"mouse_raw\":[{},{}],\"world_mouse_px\":[{},{}],\"view_pos\":[{},{}],\"view_size_scaled\":[{},{}],\"block_size\":{},\"block_sz_scaled\":{},\"anchor_tile\":[{},{}],\"block_types_total\":{},\"hover_block_ids\":[{},{},{}],\"items_vec_total\":{},\"items_total\":{},\"first_item_debug\":{},\"creatures_vec_total\":{},\"creatures_non_worker\":{},\"creatures_skip_death\":{},\"creatures_fail_hp\":{},\"creatures_alive_valid\":{},\"creature_filter_fail\":{{\"ptr\":{},\"death\":{},\"hp\":{}}},\"workers_vec_total\":{},\"workers_alive\":{},\"resources_total\":{},\"drops_vec_total\":{},\"drops_kinds\":{},\"drops_valid\":{},\"drops_fail\":{{\"ptr\":{},\"inactive\":{},\"busy\":{},\"res\":{},\"name\":{},\"pos\":{}}},\"drops_skip_water\":{}}}",
         w_x, w_y, mx, my, fmt_f1(world_px_x), fmt_f1(world_px_y), fmt_f1(view_x), fmt_f1(view_y),
         fmt_f1(view_sz_x), fmt_f1(view_sz_y), bs as i32, fmt_f1(block_sz_scaled),
         anchor_x, anchor_y, bt_cnt, hover_block_ids[0], hover_block_ids[1], hover_block_ids[2],
@@ -932,17 +1251,25 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
         creatures_fail_ptr, creatures_skip_death, creatures_fail_hp,
         workers_raw_total, workers.len(), resources_raw_total,
         drops_raw_total, drops_kinds, drops_valid,
-        drops_fail_ptr, drops_skip_inactive, drops_skip_busy, drops_fail_res, drops_fail_name, drops_fail_pos
+        drops_fail_ptr, drops_skip_inactive, drops_skip_busy, drops_fail_res, drops_fail_name, drops_fail_pos,
+        drops_skip_water
     );
+
+    // 6. 下一波尸潮倒计时（只读 MonstersWaves；读不到字段就 null，不猜）
+    let wave_json = match read_wave_timer() {
+        Some(w) => wave_timer_json(&w),
+        None => "\"wave_seconds_left\":null,\"wave_number\":null,\"wave_state\":null,\"wave_seconds_total\":null,\"wave_enabled\":null".to_string(),
+    };
 
     let build_json = |stock_s: &[String], vp_s: &[String], mi_s: &[String], md_s: &[String], mc_s: &[String], en_s: &[String], wk_s: &[String]| {
         format!(
-            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"items_total\":{},\"items_sample_first5\":[{}],\"viewport_items\":[{}],\"map_items\":[{}],\"map_drops\":[{}],\"map_creatures\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}],\"debug_counts\":{}}}",
+            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"items_total\":{},\"items_sample_first5\":[{}],\"viewport_items\":[{}],\"map_items\":[{}],\"map_drops\":[{}],\"map_creatures\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}],{},\"debug_counts\":{}}}",
             tx, ty, day_state, day_time, cycle,
             json_escape(&front), json_escape(&back), json_escape(&bg),
             hover_items.join(","), items_valid_total, items_sample_first5.join(","),
             vp_s.join(","), mi_s.join(","), md_s.join(","), mc_s.join(","), hover_creatures.join(","),
             wk_s.join(","), en_s.join(","), stock_s.join(","),
+            wave_json,
             debug_counts,
         )
     };
@@ -966,4 +1293,106 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
         return None;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn water_drop_names_filtered() {
+        assert!(is_water_drop_name("water"));
+        assert!(is_water_drop_name("Water"));
+        assert!(is_water_drop_name("water_dirty"));
+        assert!(is_water_drop_name("水"));
+        assert!(!is_water_drop_name("brains"));
+        assert!(!is_water_drop_name("stone"));
+        assert!(!is_water_drop_name(""));
+    }
+
+    #[test]
+    fn wave_timer_from_raw_keeps_sane_values() {
+        let w = wave_timer_from_raw(Some(true), Some(0), Some(12.0), Some(60.0));
+        assert_eq!(w.enabled, Some(true));
+        assert_eq!(w.state, Some(0));
+        assert_eq!(w.seconds_left, Some(12.0));
+        assert_eq!(w.seconds_total, Some(60.0));
+        assert_eq!(w.wave_number, None, "wave_number must stay None (no such field in layout)");
+    }
+
+    #[test]
+    fn wave_timer_from_raw_drops_garbage() {
+        let w = wave_timer_from_raw(Some(true), Some(1), Some(f32::NAN), Some(60.0));
+        assert_eq!(w.seconds_left, None);
+        let w2 = wave_timer_from_raw(Some(false), None, Some(9999.0), Some(60.0));
+        assert_eq!(w2.enabled, Some(false));
+        let w3 = wave_timer_from_raw(Some(true), Some(0), Some(-5.0), Some(60.0));
+        assert_eq!(w3.seconds_left, None);
+        let w4 = wave_timer_from_raw(Some(true), Some(0), Some(120.0), Some(60.0));
+        assert_eq!(w4.seconds_left, None, "left > max is inconsistent");
+    }
+
+    #[test]
+    fn wave_timer_json_renders_nulls_honestly() {
+        let w = wave_timer_json(&WaveTimer::default());
+        assert!(w.contains("\"wave_seconds_left\":null"));
+        assert!(w.contains("\"wave_number\":null"));
+        let w2 = wave_timer_json(&wave_timer_from_raw(Some(true), Some(0), Some(12.0), Some(60.0)));
+        assert!(w2.contains("\"wave_seconds_left\":12.0"));
+        assert!(w2.contains("\"wave_number\":null"));
+        assert!(w2.contains("\"wave_enabled\":true"));
+    }
+
+    #[test]
+    fn hover_bar_stacks_layers_in_order() {
+        let l = HoverLayers {
+            block: None,
+            landmark: Some("alien_capsule_broken".to_string()),
+            drops: vec![("brains".to_string(), 2)],
+            creatures: vec![],
+            workers: 1,
+        };
+        let s = build_hover_bar(&l, 50, 40);
+        assert_eq!(s, "悬停：地标:alien_capsule_broken · 掉落:brains×2 · 矮人:1 | 坐标 (50,40)");
+    }
+
+    #[test]
+    fn hover_bar_block_and_creature_layers() {
+        let l = HoverLayers {
+            block: Some("stone".to_string()),
+            landmark: None,
+            drops: vec![],
+            creatures: vec![("skeleton".to_string(), 2)],
+            workers: 0,
+        };
+        let s = build_hover_bar(&l, 1, 2);
+        assert!(s.contains("方块:stone"));
+        assert!(s.contains("生物:skeleton×2"));
+        assert!(s.ends_with("| 坐标 (1,2)"));
+    }
+
+    #[test]
+    fn hover_bar_empty_falls_back_to_kong() {
+        let s = build_hover_bar(&HoverLayers::default(), 3, 4);
+        assert!(s.starts_with("悬停：空"));
+        assert!(s.ends_with("| 坐标 (3,4)"));
+    }
+
+    #[test]
+    fn hover_bar_truncates_long_line() {
+        let l = HoverLayers {
+            block: Some("x".repeat(400)),
+            ..Default::default()
+        };
+        let s = build_hover_bar(&l, 0, 0);
+        assert!(s.chars().count() <= MAX_HOVER_CHARS, "len={}", s.chars().count());
+        assert!(s.ends_with('…'));
+    }
+
+    #[test]
+    fn landmark_name_heuristic() {
+        assert!(looks_like_landmark("alien_capsule_broken"));
+        assert!(looks_like_landmark("monument_1"));
+        assert!(!looks_like_landmark("stone"));
+    }
 }

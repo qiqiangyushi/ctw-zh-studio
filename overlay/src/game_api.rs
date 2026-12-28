@@ -1334,6 +1334,14 @@ pub fn spawn_monsters_near_shelter(
         read_world_mouse_tile().map(|(tx, ty)| (tx.max(1), ty.max(1)))
     });
 
+    // Roof / RandomPerimeter 一定要有封闭庇护所（World::m_houses 非空）。没有时不再静默退回
+    // mouse_tile（那会让「随机外围/屋顶」实际变成鼠标处生成，用户以为模式没生效），而是明确报错。
+    if matches!(mode, SpawnMode::Roof | SpawnMode::RandomPerimeter) && sb_opt.is_none() {
+        return Err(
+            "当前无封闭庇护所，未按屋顶/外围生成；请先建封闭屋子或切到「鼠标处」模式".to_string(),
+        );
+    }
+
     let add_fn: AddCreatureFn =
         unsafe { std::mem::transmute((base + RVA_MONSTERS_ADD_CREATURE) as *const c_void) };
 
@@ -1352,8 +1360,8 @@ pub fn spawn_monsters_near_shelter(
                 unsafe { add_fn(mm, name_arg, &cell, 1, 0); }
             }
         }
-        SpawnMode::RandomPerimeter if sb_opt.is_some() => {
-            let sb = sb_opt.unwrap();
+        SpawnMode::RandomPerimeter => {
+            let sb = sb_opt.expect("checked above: RandomPerimeter requires shelter");
             let pad = 10.0f32;
             let x0 = (sb.min_x.min(sb.max_x) - pad).max(2.0);
             let x1 = sb.min_x.max(sb.max_x) + pad;
@@ -1379,17 +1387,11 @@ pub fn spawn_monsters_near_shelter(
                 unsafe { add_fn(mm, name_arg, &cell, 1, 0); }
             }
         }
-        _ => {
-            let (bx, by, lbl) = if let Some(sb) = sb_opt {
-                let cx = ((sb.min_x + sb.max_x) * 0.5).round() as i32;
-                let cy = (sb.min_y.min(sb.max_y) - 1.0).round().max(1.0) as i32;
-                (cx, cy, "屋顶")
-            } else if let Some((mx, my)) = mouse_tile {
-                (mx, my, "鼠标")
-            } else {
-                return Err("无法定位刷怪坐标（未找到庇护所或鼠标）".to_string());
-            };
-            src_label = lbl;
+        SpawnMode::Roof => {
+            let sb = sb_opt.expect("checked above: Roof requires shelter");
+            let bx = ((sb.min_x + sb.max_x) * 0.5).round() as i32;
+            let by = (sb.min_y.min(sb.max_y) - 1.0).round().max(1.0) as i32;
+            src_label = "屋顶";
             first_cell = (bx, by);
             for i in 0..count {
                 let ox = (i as i32 - (count as i32) / 2) * 2;
