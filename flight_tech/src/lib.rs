@@ -144,6 +144,7 @@ const PORTAL_GLIDE_SPEED: f32 = 300.0;
 const GLIDE_SPEED: f32 = 240.0;
 const PORTAL_COOLDOWN_SEC: f32 = 5.0;
 const RALLY_OUTSIDE_MIN_PX: f32 = 20.0 * PX_PER_TILE;
+const AUTO_RALLY_MIN_PX: f32 = 14.0 * PX_PER_TILE;
 const CROWD_PENALTY_SQ: f32 = (18.0 * PX_PER_TILE) * (18.0 * PX_PER_TILE);
 const HYSTERESIS_RATIO: f32 = 0.80;
 
@@ -1148,7 +1149,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
                 }
                 let wtf = *((w + OFF_CREATURE_TRANSFORM) as *const usize);
                 let Some((wx, wy)) = get_transform_pos(wtf) else { continue };
-                if (wx - sx).hypot(wy - sy) < RALLY_OUTSIDE_MIN_PX {
+                if (wx - sx).hypot(wy - sy) < AUTO_RALLY_MIN_PX {
                     continue;
                 }
                 let near_enemy = st
