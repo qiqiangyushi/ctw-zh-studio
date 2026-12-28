@@ -686,11 +686,11 @@ fn assign_portal_transits(st: &mut State) {
                 continue;
             }
             for q in &st.portals {
-                if q.kind == p.kind {
-                    continue;
-                }
                 let d_dst = (q.x - dest.0).hypot(q.y - dest.1);
                 if d_dst > PORTAL_EXIT_MATCH_PX {
+                    continue;
+                }
+                if (q.x - p.x).hypot(q.y - p.y) < PX_PER_TILE * 0.5 {
                     continue;
                 }
                 let score = d_src + d_dst;
