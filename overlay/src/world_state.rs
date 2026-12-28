@@ -21,6 +21,8 @@ const MAX_WORKERS: usize = 64;
 const MAX_CREATURES: usize = 256;
 const MAX_RESOURCES: usize = 4096;
 const MAX_DROPS: usize = 8192;
+const MAX_BLOCK_SCAN_CELLS: usize = 1_000_000;
+const MAX_PLACED_DOOR_KINDS: usize = 16;
 
 // Byte-verified RVAs (CraftWorld.exe PE32 x86)
 const RVA_WORLD_PTR_GLOBAL: usize = 0x00EB_2650;
@@ -373,6 +375,100 @@ unsafe fn read_hover_block(world: usize, w_x: i32, w_y: i32, tx: i32, ty: i32) -
         }
     }
     (front, back, bg, ids, bt_cnt)
+}
+
+fn is_door_block_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    n.contains("door") || n.contains("hatch")
+}
+
+/// 只读扫描整张方块网格，统计已放置的门/舱门方块（front/back/bg 三层，同格同 id 去重）。
+/// 返回 (JSON 行数组, 是否完成扫描)。世界过大或网格不可读时返回空并标记 false。
+unsafe fn scan_placed_doors(
+    world: usize,
+    w_x: i32,
+    w_y: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+) -> (Vec<String>, bool) {
+    let bt_slice = read_vec_slice(
+        world + OFF_WORLD_BLOCK_TYPES_BEGIN,
+        world + OFF_WORLD_BLOCK_TYPES_END,
+        4,
+        MAX_BLOCK_TYPES,
+    );
+    let Some((bt_begin, bt_cnt)) = bt_slice else {
+        return (Vec::new(), false);
+    };
+    let Some(blocks_ptr) = read_ptr(world + OFF_WORLD_BLOCKS) else {
+        return (Vec::new(), false);
+    };
+    let cells = match (w_x as usize).checked_mul(w_y as usize) {
+        Some(c) if c > 0 && c <= MAX_BLOCK_SCAN_CELLS => c,
+        _ => return (Vec::new(), false),
+    };
+    let total_bytes = match cells.checked_mul(BLOCK_STRIDE) {
+        Some(b) => b,
+        None => return (Vec::new(), false),
+    };
+    if !is_readable(blocks_ptr, total_bytes) {
+        return (Vec::new(), false);
+    }
+    let mut counts: HashMap<i16, (usize, i64, Vec<[i32; 2]>)> = HashMap::new();
+    for y in 0..w_y {
+        for x in 0..w_x {
+            let idx = (y as usize) * (w_x as usize) + (x as usize);
+            let cell = blocks_ptr + idx * BLOCK_STRIDE;
+            let ids = [
+                *((cell + OFF_BLOCK_FRONT) as *const i16),
+                *((cell + OFF_BLOCK_BACK) as *const i16),
+                *((cell + OFF_BLOCK_BG) as *const i16),
+            ];
+            let mut seen: [i16; 3] = [-1, -1, -1];
+            let mut seen_n = 0usize;
+            for id in ids {
+                if id < 0 || seen[..seen_n].contains(&id) {
+                    continue;
+                }
+                seen[seen_n] = id;
+                seen_n += 1;
+                let dx = (x - anchor_x) as i64;
+                let dy = (y - anchor_y) as i64;
+                let d2 = dx * dx + dy * dy;
+                let entry = counts.entry(id).or_insert((0, i64::MAX, Vec::with_capacity(3)));
+                entry.0 += 1;
+                if d2 < entry.1 {
+                    entry.1 = d2;
+                }
+                if entry.2.len() < 3 {
+                    entry.2.push([x, y]);
+                }
+            }
+        }
+    }
+    let mut doors: Vec<(i64, String, usize, Vec<[i32; 2]>)> = Vec::new();
+    for (id, (cnt, d2, coords)) in counts {
+        let name = read_block_type_name(bt_begin, bt_cnt, id);
+        if is_door_block_name(&name) {
+            doors.push((d2, name, cnt, coords));
+        }
+    }
+    doors.sort_by_key(|t| t.0);
+    let rows: Vec<String> = doors
+        .into_iter()
+        .take(MAX_PLACED_DOOR_KINDS)
+        .map(|(_d2, nm, cnt, coords)| {
+            let cs: Vec<String> = coords.iter().map(|c| format!("[{},{}]", c[0], c[1])).collect();
+            format!(
+                "{{\"name\":\"{}\",\"count\":{},\"coords\":[{}]}}",
+                json_escape(&nm), cnt, cs.join(",")
+            )
+        })
+        .collect();
+    (rows, true)
 }
 
 /// Byte-verified from World::FromViewToWorld (RVA 0x00896ED0):
@@ -924,6 +1020,9 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
         (tx, ty)
     };
 
+    // 2.5 Placed door blocks (front/back/bg layers) — read-only grid scan
+    let (placed_doors, placed_doors_scanned) = scan_placed_doors(world, w_x, w_y, anchor_x, anchor_y);
+
     // 3. Item entities (full map deduped top 48 nearest to anchor + debug sample)
     let mut hover_items = Vec::new();
     let mut items_sample_first5 = Vec::new();
@@ -1261,25 +1360,26 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
         None => "\"wave_seconds_left\":null,\"wave_number\":null,\"wave_state\":null,\"wave_seconds_total\":null,\"wave_enabled\":null".to_string(),
     };
 
-    let build_json = |stock_s: &[String], vp_s: &[String], mi_s: &[String], md_s: &[String], mc_s: &[String], en_s: &[String], wk_s: &[String]| {
+    let build_json = |stock_s: &[String], vp_s: &[String], mi_s: &[String], md_s: &[String], mc_s: &[String], en_s: &[String], wk_s: &[String], pd_s: &[String], pd_scanned: bool| {
         format!(
-            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"items_total\":{},\"items_sample_first5\":[{}],\"viewport_items\":[{}],\"map_items\":[{}],\"map_drops\":[{}],\"map_creatures\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}],{},\"debug_counts\":{}}}",
+            "{{\"mouse_tile\":[{},{}],\"day_state\":{},\"day_time\":{},\"cycle\":{},\"hover_block\":{{\"front\":\"{}\",\"back\":\"{}\",\"bg\":\"{}\"}},\"hover_items\":[{}],\"items_total\":{},\"items_sample_first5\":[{}],\"viewport_items\":[{}],\"map_items\":[{}],\"map_drops\":[{}],\"map_creatures\":[{}],\"hover_creatures\":[{}],\"workers\":[{}],\"enemies\":[{}],\"stock_nonzero\":[{}],\"placed_doors\":[{}],\"placed_doors_scanned\":{},{},\"debug_counts\":{}}}",
             tx, ty, day_state, day_time, cycle,
             json_escape(&front), json_escape(&back), json_escape(&bg),
             hover_items.join(","), items_valid_total, items_sample_first5.join(","),
             vp_s.join(","), mi_s.join(","), md_s.join(","), mc_s.join(","), hover_creatures.join(","),
             wk_s.join(","), en_s.join(","), stock_s.join(","),
+            pd_s.join(","), pd_scanned,
             wave_json,
             debug_counts,
         )
     };
 
-    let mut out = build_json(&stock, &viewport_items, &map_items, &map_drops, &map_creatures, &enemies, &workers);
+    let mut out = build_json(&stock, &viewport_items, &map_items, &map_drops, &map_creatures, &enemies, &workers, &placed_doors, placed_doors_scanned);
     if out.len() > MAX_WORLD_STATE_BYTES {
-        out = build_json(&[], &viewport_items, &map_items, &map_drops, &map_creatures, &enemies, &workers);
+        out = build_json(&[], &viewport_items, &map_items, &map_drops, &map_creatures, &enemies, &workers, &placed_doors, placed_doors_scanned);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
-        out = build_json(&[], &[], &map_items, &map_drops, &map_creatures, &enemies, &workers);
+        out = build_json(&[], &[], &map_items, &map_drops, &map_creatures, &enemies, &workers, &placed_doors, placed_doors_scanned);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
         let mi_trim = &map_items[..map_items.len().min(24)];
@@ -1287,7 +1387,8 @@ unsafe fn capture_inner(base: usize) -> Option<String> {
         let mc_trim = &map_creatures[..map_creatures.len().min(24)];
         let wk_trim = &workers[..workers.len().min(8)];
         let en_trim = &enemies[..enemies.len().min(8)];
-        out = build_json(&[], &[], mi_trim, md_trim, mc_trim, en_trim, wk_trim);
+        let pd_trim = &placed_doors[..placed_doors.len().min(8)];
+        out = build_json(&[], &[], mi_trim, md_trim, mc_trim, en_trim, wk_trim, pd_trim, placed_doors_scanned);
     }
     if out.len() > MAX_WORLD_STATE_BYTES {
         return None;
@@ -1308,6 +1409,19 @@ mod tests {
         assert!(!is_water_drop_name("brains"));
         assert!(!is_water_drop_name("stone"));
         assert!(!is_water_drop_name(""));
+    }
+
+    #[test]
+    fn door_block_names_detected() {
+        assert!(is_door_block_name("door_wooden"));
+        assert!(is_door_block_name("door_room"));
+        assert!(is_door_block_name("door_iron"));
+        assert!(is_door_block_name("door_steel"));
+        assert!(is_door_block_name("hatch_wooden"));
+        assert!(is_door_block_name("hatch_iron"));
+        assert!(is_door_block_name("Door_Iron"));
+        assert!(!is_door_block_name("stone"));
+        assert!(!is_door_block_name(""));
     }
 
     #[test]
