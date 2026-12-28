@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.500.
+//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.510.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -14,8 +14,11 @@
 //!       - `F10` hotkey: point anywhere in the world (e.g., after using a Portal Building) to rally;
 //!         press `F10` again near the rally point or inside shelter to recall home.
 //!       - Auto front-line follow: when >=2 dwarves fight monsters >20t outside shelter.
-//!   * **Instant Portal Transit**: when transitioning HOME <-> RALLY across >22 tiles,
-//!     drones warp directly through to the target perimeter (+/-2t spread) instead of slogging.
+//!   * **Portal Entry Transit**: scans world item entities for `mportal` (portal spell) and
+//!     `home` (warehouse portal). When a drone must cross >22 tiles and a portal pair links its
+//!     side to the destination side, it glides into the portal center and emerges from the linked
+//!     portal (+/-2t spread) instead of being teleported in place. Falls back to the direct warp
+//!     when no portal route exists.
 //!   * **Smart low-end-friendly targeting**: shared throttled snapshot, zero `LineView`,
 //!     360-deg origin radius, anti-overkill spreading, hysteresis, FPS governor (`HIGH/MID/LOW`).
 //!   * **`叉号` (`flight_dismiss`)** exact `CastMagic` `+0x5C` clear + **`F9`** whole-map clear.
@@ -95,6 +98,21 @@ const OFF_DRONE_WEIGHT_TREE: usize = 0x188;
 const OFF_DRONE_PATROL_MIN: usize = 0x190;
 const OFF_DRONE_PATROL_MAX: usize = 0x194;
 
+const OFF_WORLD_ITEM_ENTITIES_BEGIN: usize = 0x194;
+const OFF_WORLD_ITEM_ENTITIES_END: usize = 0x198;
+const OFF_ENTITY_NEED_REMOVE: usize = 0xDC;
+const OFF_IE_ITEM_PTR: usize = 0x164;
+const OFF_ITEM_NAME_STR: usize = 0x64;
+const OFF_GO_TRANSFORM: usize = 0x28;
+const OFF_TRANSFORM_POS_X: usize = 0x0C;
+const OFF_TRANSFORM_POS_Y: usize = 0x10;
+const OFF_TRANSFORM_LOCAL_POS_X: usize = 0x1C;
+const OFF_TRANSFORM_LOCAL_POS_Y: usize = 0x20;
+const OFF_TRANSFORM_CELL_X: usize = 0x24;
+const OFF_TRANSFORM_CELL_Y: usize = 0x28;
+const OFF_GO_BBOX_POS_X: usize = 0x38;
+const OFF_GO_BBOX_POS_Y: usize = 0x3C;
+
 // Verified from StringToIdentifier (0x00671160)
 const ID_MONSTER: u32 = 0x0000_8000;
 const ID_WORKERS_ENEMIES: u32 = 0x0000_0800;
@@ -112,6 +130,11 @@ const DMG_TESLA: f32 = 8.0;
 const DISMISS_RADIUS_TILES: f32 = 14.0;
 const RALLY_ENGAGE_RADIUS_TILES: f32 = 28.0;
 const PORTAL_WARP_DIST_PX: f32 = 22.0 * PX_PER_TILE;
+const PORTAL_ENTER_RADIUS_PX: f32 = 12.0 * PX_PER_TILE;
+const PORTAL_EXIT_MATCH_PX: f32 = 12.0 * PX_PER_TILE;
+const PORTAL_ARRIVE_PX: f32 = 0.6 * PX_PER_TILE;
+const PORTAL_GLIDE_SPEED: f32 = 260.0;
+const PORTAL_COOLDOWN_SEC: f32 = 5.0;
 const RALLY_OUTSIDE_MIN_PX: f32 = 20.0 * PX_PER_TILE;
 const CROWD_PENALTY_SQ: f32 = (18.0 * PX_PER_TILE) * (18.0 * PX_PER_TILE);
 const HYSTERESIS_RATIO: f32 = 0.80;
@@ -190,6 +213,21 @@ struct RallyPoint {
     source: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct PortalSnap {
+    kind: u8,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PortalTransit {
+    src_x: f32,
+    src_y: f32,
+    dst_x: f32,
+    dst_y: f32,
+}
+
 struct State {
     tracked: HashSet<usize>,
     ignored: HashSet<usize>,
@@ -199,6 +237,9 @@ struct State {
     enemy_assigned: HashMap<usize, u32>,
     rally_squad: HashSet<usize>,
     rally: Option<RallyPoint>,
+    portals: Vec<PortalSnap>,
+    portal_transit: HashMap<usize, PortalTransit>,
+    portal_cooldown: HashMap<usize, f32>,
     shelter_bbox: Option<(f32, f32, f32, f32, usize)>,
     active_radius: i32,
     ema_dt: f32,
@@ -212,6 +253,7 @@ struct State {
     lock_log_count: u32,
     mm_frames: u32,
     last_logged_bbox: Option<(i32, i32, i32, i32, i32)>,
+    last_logged_portals: Option<Vec<(u8, i32, i32)>>,
 }
 
 static EXE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -241,6 +283,9 @@ fn default_state() -> State {
         enemy_assigned: HashMap::with_capacity(64),
         rally_squad: HashSet::with_capacity(64),
         rally: None,
+        portals: Vec::new(),
+        portal_transit: HashMap::new(),
+        portal_cooldown: HashMap::new(),
         shelter_bbox: None,
         active_radius: 40,
         ema_dt: 1.0 / 60.0,
@@ -254,6 +299,7 @@ fn default_state() -> State {
         lock_log_count: 0,
         mm_frames: 0,
         last_logged_bbox: None,
+        last_logged_portals: None,
     }
 }
 
@@ -524,11 +570,169 @@ fn shelter_center_px(bbox: Option<(f32, f32, f32, f32, usize)>) -> Option<(f32, 
     bbox.map(|(x0, y0, x1, y1, _)| ((x0 + x1) * 0.5 * PX_PER_TILE, (y0 + y1) * 0.5 * PX_PER_TILE))
 }
 
+unsafe fn read_item_entity_pos(ie: usize) -> Option<(f32, f32)> {
+    let tf = *((ie + OFF_GO_TRANSFORM) as *const usize);
+    if tf >= 0x10000 {
+        let px = *((tf + OFF_TRANSFORM_POS_X) as *const f32);
+        let py = *((tf + OFF_TRANSFORM_POS_Y) as *const f32);
+        if px.is_finite() && py.is_finite() && (px.abs() > 1.0 || py.abs() > 1.0) {
+            return Some((px, py));
+        }
+        let cx = *((tf + OFF_TRANSFORM_CELL_X) as *const i32);
+        let cy = *((tf + OFF_TRANSFORM_CELL_Y) as *const i32);
+        if cx > 0 && cy > 0 && cx < 2000 && cy < 2000 {
+            return Some((
+                cx as f32 * PX_PER_TILE + PX_PER_TILE * 0.5,
+                cy as f32 * PX_PER_TILE + PX_PER_TILE * 0.5,
+            ));
+        }
+        let lx = *((tf + OFF_TRANSFORM_LOCAL_POS_X) as *const f32);
+        let ly = *((tf + OFF_TRANSFORM_LOCAL_POS_Y) as *const f32);
+        if lx.is_finite() && ly.is_finite() && (lx.abs() > 1.0 || ly.abs() > 1.0) {
+            return Some((lx, ly));
+        }
+    }
+    let bx = *((ie + OFF_GO_BBOX_POS_X) as *const f32);
+    let by = *((ie + OFF_GO_BBOX_POS_Y) as *const f32);
+    if bx.is_finite() && by.is_finite() && (bx.abs() > 1.0 || by.abs() > 1.0) {
+        return Some((bx, by));
+    }
+    None
+}
+
+unsafe fn scan_portals(base: usize) -> Vec<PortalSnap> {
+    let mut out = Vec::new();
+    let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
+    if world < 0x10000 {
+        return out;
+    }
+    let begin = *((world + OFF_WORLD_ITEM_ENTITIES_BEGIN) as *const usize);
+    let end = *((world + OFF_WORLD_ITEM_ENTITIES_END) as *const usize);
+    if begin < 0x10000 || end <= begin || (end - begin) % 4 != 0 {
+        return out;
+    }
+    let count = ((end - begin) / 4).min(512);
+    for i in 0..count {
+        let ie = *((begin + i * 4) as *const usize);
+        if ie < 0x10000 || *((ie + OFF_ENTITY_NEED_REMOVE) as *const u8) != 0 {
+            continue;
+        }
+        let item = *((ie + OFF_IE_ITEM_PTR) as *const usize);
+        if item < 0x10000 {
+            continue;
+        }
+        let Some(name) = read_msvc_string(item + OFF_ITEM_NAME_STR) else { continue };
+        let kind = match name.as_str() {
+            "mportal" => 0u8,
+            "home" => 1u8,
+            _ => continue,
+        };
+        if let Some((x, y)) = read_item_entity_pos(ie) {
+            out.push(PortalSnap { kind, x, y });
+        }
+    }
+    out
+}
+
+/// Assign portal-entry transits for drones that must cross >22 tiles and have a portal pair
+/// linking their side to the destination side. Drones with a transit glide into the source
+/// portal and emerge from the linked destination portal.
+fn assign_portal_transits(st: &mut State) {
+    if st.guards.is_empty() {
+        return;
+    }
+    let home = shelter_center_px(st.shelter_bbox);
+    let rally = st.rally.as_ref().map(|r| (r.x, r.y));
+    let live: HashSet<usize> = st.guards.iter().map(|g| g.ptr).collect();
+    st.portal_transit.retain(|k, _| live.contains(k));
+    st.portal_cooldown.retain(|k, _| live.contains(k));
+    if st.portals.is_empty() {
+        return;
+    }
+
+    let mut cancel: Vec<usize> = Vec::new();
+    let mut add: Vec<(usize, PortalTransit)> = Vec::new();
+    for g in &st.guards {
+        let dest = if st.rally_squad.contains(&g.ptr) {
+            match rally {
+                Some(r) => r,
+                None => continue,
+            }
+        } else {
+            match home {
+                Some(h) => h,
+                None => continue,
+            }
+        };
+        let d_dest = (dest.0 - g.x).hypot(dest.1 - g.y);
+        if let Some(tr) = st.portal_transit.get(&g.ptr) {
+            if d_dest <= PORTAL_WARP_DIST_PX {
+                cancel.push(g.ptr);
+            } else if (tr.src_x - g.x).hypot(tr.src_y - g.y) > PORTAL_ENTER_RADIUS_PX * 1.5 {
+                cancel.push(g.ptr);
+            }
+            continue;
+        }
+        if d_dest <= PORTAL_WARP_DIST_PX {
+            continue;
+        }
+        if st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0 {
+            continue;
+        }
+        let mut best: Option<(f32, PortalTransit)> = None;
+        for p in &st.portals {
+            let d_src = (p.x - g.x).hypot(p.y - g.y);
+            if d_src > PORTAL_ENTER_RADIUS_PX {
+                continue;
+            }
+            for q in &st.portals {
+                if q.kind == p.kind {
+                    continue;
+                }
+                let d_dst = (q.x - dest.0).hypot(q.y - dest.1);
+                if d_dst > PORTAL_EXIT_MATCH_PX {
+                    continue;
+                }
+                let score = d_src + d_dst;
+                if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                    best = Some((
+                        score,
+                        PortalTransit { src_x: p.x, src_y: p.y, dst_x: q.x, dst_y: q.y },
+                    ));
+                }
+            }
+        }
+        if let Some((_, tr)) = best {
+            add.push((g.ptr, tr));
+        }
+    }
+    for ptr in cancel {
+        st.portal_transit.remove(&ptr);
+    }
+    for (ptr, tr) in add {
+        log_line(&format!(
+            "Portal enter: drone -> portal ({:.0},{:.0}) -> exit ({:.0},{:.0})",
+            tr.src_x, tr.src_y, tr.dst_x, tr.dst_y
+        ));
+        st.portal_transit.insert(ptr, tr);
+    }
+}
+
 unsafe fn warp_squad_via_portal(base: usize, targets: &[(usize, f32, f32)], dest_x: f32, dest_y: f32, tag: &str) {
     let mut warped = 0usize;
     for (idx, &(c, gx, gy)) in targets.iter().enumerate() {
         let d = (dest_x - gx).hypot(dest_y - gy);
         if d <= PORTAL_WARP_DIST_PX {
+            continue;
+        }
+        let in_transit = {
+            if let Ok(guard) = STATE.try_lock() {
+                guard.as_ref().map(|st| st.portal_transit.contains_key(&c)).unwrap_or(false)
+            } else {
+                false
+            }
+        };
+        if in_transit {
             continue;
         }
         if !is_creature_still_live(base, c) {
@@ -765,6 +969,8 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>) -> u
                 st.drone_target.clear();
                 st.enemy_assigned.clear();
                 st.rally_squad.clear();
+                st.portal_transit.clear();
+                st.portal_cooldown.clear();
                 if center.is_none() {
                     st.tracked.clear();
                 }
@@ -779,6 +985,31 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
     st.guards.clear();
     st.enemies.clear();
     st.shelter_bbox = read_shelter_bbox();
+    let portals = scan_portals(base);
+    let psig: Vec<(u8, i32, i32)> = portals
+        .iter()
+        .map(|p| (p.kind, (p.x / PX_PER_TILE) as i32, (p.y / PX_PER_TILE) as i32))
+        .collect();
+    if st.last_logged_portals.as_ref() != Some(&psig) {
+        st.last_logged_portals = Some(psig);
+        if portals.is_empty() {
+            log_line("Portals: none");
+        } else {
+            let desc: Vec<String> = portals
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}({:.0},{:.0})",
+                        if p.kind == 0 { "mportal" } else { "home" },
+                        p.x,
+                        p.y
+                    )
+                })
+                .collect();
+            log_line(&format!("Portals: {}", desc.join(", ")));
+        }
+    }
+    st.portals = portals;
 
     let (bx0, by0, bx1, by1) = if let Some((x0, y0, x1, y1, rooms)) = st.shelter_bbox {
         let half_span = ((x1 - x0).abs().max((y1 - y0).abs()) * 0.5).ceil() as i32;
@@ -942,6 +1173,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
 
     let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
     let (to_rally, to_home) = rebalance_squads(st);
+    assign_portal_transits(st);
     st.last_scan_us = qpc_elapsed_us(t0, qpc_now());
     (rally_pos, to_rally, to_home)
 }
@@ -1169,10 +1401,11 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
 }
 
 unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
-    let mut glide_goal: Option<(usize, f32, f32, f32)> = None;
+    let mut glide_goal: Option<(usize, f32, f32, f32, f32)> = None;
+    let mut transit_goal: Option<(usize, usize, f32, f32, f32, f32)> = None;
     if !this.is_null() {
         let key = this as usize;
-        let (is_ours, radius, target_pos, rally_pos, shelter_top_px) = {
+        let (is_ours, radius, target_pos, rally_pos, shelter_top_px, transit) = {
             if let Ok(mut guard) = STATE.try_lock() {
                 let st = guard.get_or_insert_with(default_state);
                 let ours = if st.tracked.contains(&key) {
@@ -1189,7 +1422,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         false
                     }
                 };
-                let (tpos, rpos) = if ours {
+                let (tpos, rpos, tr) = if ours {
                     let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
                     let tp = st
                         .drone_target
@@ -1201,14 +1434,15 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     } else {
                         None
                     };
-                    (tp, rp)
+                    let tr = st.portal_transit.get(&mob).copied();
+                    (tp, rp, tr)
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
                 let stop = st.shelter_bbox.map(|(_, y0, _, y1, _)| y0.min(y1) * PX_PER_TILE);
-                (ours, st.active_radius, tpos, rpos, stop)
+                (ours, st.active_radius, tpos, rpos, stop, tr)
             } else {
-                (false, 24, None, None, None)
+                (false, 24, None, None, None, None)
             }
         };
         if is_ours {
@@ -1227,15 +1461,18 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             if mob >= 0x10000 {
                 *((mob + OFF_BASEMOB_RADIUS) as *mut i32) = radius;
                 let tf = *((mob + OFF_CREATURE_TRANSFORM) as *const usize);
-                if let Some((tx, ty)) = target_pos {
-                    glide_goal = Some((tf, tx, ty, 180.0));
+                if let Some(tr) = transit {
+                    transit_goal = Some((mob, tf, tr.src_x, tr.src_y, tr.dst_x, tr.dst_y));
+                    glide_goal = Some((tf, tr.src_x, tr.src_y, PORTAL_GLIDE_SPEED, 0.15 * PX_PER_TILE));
+                } else if let Some((tx, ty)) = target_pos {
+                    glide_goal = Some((tf, tx, ty, 180.0, 2.8 * PX_PER_TILE));
                 } else if let Some((rx, ry)) = rally_pos {
-                    glide_goal = Some((tf, rx, ry, 180.0));
+                    glide_goal = Some((tf, rx, ry, 180.0, 2.8 * PX_PER_TILE));
                 } else if let Some(top_y) = shelter_top_px {
                     let max_sky_y = top_y - 10.0 * PX_PER_TILE;
                     if let Some((gx, gy)) = get_transform_pos(tf) {
                         if gy < max_sky_y {
-                            glide_goal = Some((tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0));
+                            glide_goal = Some((tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0, 0.5 * PX_PER_TILE));
                         }
                     }
                 }
@@ -1247,18 +1484,37 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         orig(this, dt);
     }
 
-    if let Some((tf, tx, ty, speed)) = glide_goal {
+    if let Some((tf, tx, ty, speed, stop_ring)) = glide_goal {
         let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.08 { dt } else { 0.016 };
         if let Some((gx, gy)) = get_transform_pos(tf) {
             let dx = tx - gx;
             let dy = ty - gy;
             let dist = dx.hypot(dy);
-            let stop_ring = if speed > 100.0 { 2.8 * PX_PER_TILE } else { 0.5 * PX_PER_TILE };
             if dist > stop_ring && dist < 48.0 * PX_PER_TILE {
                 let step = (speed * clamped_dt).min(dist - stop_ring);
                 let nx = (gx + dx / dist * step).max(60.0);
                 let ny = (gy + dy / dist * step).max(60.0);
                 set_transform_pos(tf, nx, ny);
+            }
+        }
+    }
+
+    if let Some((mob, tf, sx, sy, dx, dy)) = transit_goal {
+        if let Some((gx, gy)) = get_transform_pos(tf) {
+            if (sx - gx).hypot(sy - gy) <= PORTAL_ARRIVE_PX {
+                let ox = (((mob as i32 / 4) % 5) - 2) as f32 * 40.0;
+                let ex = (dx + ox).max(60.0);
+                let ey = (dy - 40.0).max(60.0);
+                set_transform_pos(tf, ex, ey);
+                if let Ok(mut guard) = STATE.try_lock() {
+                    if let Some(st) = guard.as_mut() {
+                        st.portal_transit.remove(&mob);
+                        st.portal_cooldown.insert(mob, PORTAL_COOLDOWN_SEC);
+                    }
+                }
+                log_line(&format!(
+                    "Portal exit: drone emerged at ({ex:.0},{ey:.0}) from portal ({dx:.0},{dy:.0})"
+                ));
             }
         }
     }
@@ -1312,6 +1568,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
                         set_rally_point(st, mx, my, true, "F10");
                     }
                     let (tr, th) = rebalance_squads(st);
+                    assign_portal_transits(st);
                     Some((st.rally.as_ref().map(|r| (r.x, r.y)), tr, th, shelter_center_px(st.shelter_bbox)))
                 } else {
                     None
@@ -1336,6 +1593,13 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         let Ok(mut guard) = STATE.try_lock() else { return };
         let st = guard.get_or_insert_with(default_state);
         st.mm_frames = st.mm_frames.saturating_add(1);
+
+        if !st.portal_cooldown.is_empty() {
+            st.portal_cooldown.retain(|_, v| {
+                *v -= clamped_dt;
+                *v > 0.0
+            });
+        }
 
         st.ema_dt = st.ema_dt * 0.96 + clamped_dt * 0.04;
         let fps = if st.ema_dt > 0.001 { 1.0 / st.ema_dt } else { 60.0 };
@@ -1491,7 +1755,11 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
                     .unwrap_or(true);
                 if src == "horn" || far {
                     set_rally_point(st, tx, ty, true, src);
+                    if src == "portal" && base != 0 {
+                        st.portals = scan_portals(base);
+                    }
                     let (tr, th) = rebalance_squads(st);
+                    assign_portal_transits(st);
                     Some((tr, th, shelter_center_px(st.shelter_bbox)))
                 } else {
                     None
@@ -1568,14 +1836,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.500 installed (base=0x{base:08X}, RTS dynamic reserve + portal transit + horn/portal/F10/dwarfs rally + +dmg fix)."
+            "Flight Tech v0.510 installed (base=0x{base:08X}, RTS dynamic reserve + portal transit + horn/portal/F10/dwarfs rally + +dmg fix)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.500).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.510).");
     install_hook_once();
     0
 }
