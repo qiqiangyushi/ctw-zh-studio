@@ -79,7 +79,7 @@ impl Default for FlightConfig {
             hit_log_interval_sec: 2.0,
             loot_enabled: true,
             loot_scan_radius_tiles: 28.0,
-            loot_pickup_radius_tiles: 4.5,
+            loot_pickup_radius_tiles: 6.0,
             chain_aggro_radius_tiles: 16.0,
         }
     }
@@ -739,6 +739,23 @@ pub fn find_air_path<F>(
 where
     F: Fn(i32, i32) -> bool,
 {
+    find_air_path_inner(sx, sy, gx, gy, map_w, map_h, is_solid, false)
+        .or_else(|| find_air_path_inner(sx, sy, gx, gy, map_w, map_h, is_solid, true))
+}
+
+fn find_air_path_inner<F>(
+    sx: i32,
+    sy: i32,
+    gx: i32,
+    gy: i32,
+    map_w: i32,
+    map_h: i32,
+    is_solid: &F,
+    allow_corner_squeeze: bool,
+) -> Option<Vec<(i32, i32)>>
+where
+    F: Fn(i32, i32) -> bool,
+{
     if map_w <= 0 || map_h <= 0 {
         return None;
     }
@@ -801,8 +818,12 @@ where
             if is_solid(nx, ny) {
                 continue;
             }
-            // Strict no-corner-cut check for diagonals.
-            if dx != 0 && dy != 0 && (is_solid(cur.x + dx, cur.y) || is_solid(cur.x, cur.y + dy)) {
+            // Strict no-corner-cut check on pass 1; pass 2 allows squeezing into narrow 1-tile pockets.
+            if !allow_corner_squeeze
+                && dx != 0
+                && dy != 0
+                && (is_solid(cur.x + dx, cur.y) || is_solid(cur.x, cur.y + dy))
+            {
                 continue;
             }
             let npos = (nx, ny);

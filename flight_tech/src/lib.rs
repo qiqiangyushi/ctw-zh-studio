@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.670.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.680.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -1882,7 +1882,8 @@ unsafe fn run_loot_rescue(base: usize) {
                 .any(|e| e.hp > 0.0 && (e.is_selected || (e.x - ax).hypot(e.y - ay) <= ar));
             let picked = pick_smart_loot(st, g.ptr, g.x, g.y, ax, ay, scan_r);
             let has_loot = picked.is_some();
-            if choose_drone_task(is_tesla, has_enemy, has_loot) != DroneTask::Loot {
+            let urgent_lava = picked.as_ref().map(|p| p.3).unwrap_or(false);
+            if !urgent_lava && choose_drone_task(is_tesla, has_enemy, has_loot) != DroneTask::Loot {
                 // Clear stale loot claim if drone switched back to combat.
                 if let Some(old) = st.drone_loot.remove(&g.ptr) {
                     if let Some(c) = st.loot_assigned.get_mut(&old) {
@@ -2060,7 +2061,8 @@ unsafe fn run_through_wall_defense(base: usize) {
             if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, ax, ay, ar, true) {
                 let dist_px = (ex - g.x).hypot(ey - g.y);
                 let los = has_line_of_sight(base, g.x, g.y, ex, ey);
-                if !can_attack_target(dist_px, los, radius_px, &st.cfg) {
+                let close_pocket = dist_px <= 2.4 * PX_PER_TILE;
+                if !close_pocket && !can_attack_target(dist_px, los, radius_px, &st.cfg) {
                     continue;
                 }
                 let live_hp = read_creature_hp(base, ec).map(|(h, _)| h).unwrap_or(ehp);
@@ -2534,15 +2536,24 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         let is_solid = |cx: i32, cy: i32| is_tile_solid(base, world, mw, mh, cx, cy);
                         let hdir = if tx >= gx { 1 } else { -1 };
                         let candidates = [
+                            (cur_tx + hdir, (cur_ty - 1).max(1)),
                             (cur_tx, (cur_ty - 2).max(1)),
                             (cur_tx + hdir, (cur_ty - 2).max(1)),
                             (cur_tx, (cur_ty - 1).max(1)),
                             (cur_tx + hdir, cur_ty),
+                            (cur_tx - hdir, (cur_ty - 1).max(1)),
+                            (cur_tx + hdir * 2, cur_ty),
+                            (cur_tx - hdir, cur_ty),
                         ];
                         if let Some(&(ox, oy)) = candidates.iter().find(|&&(cx, cy)| cx >= 0 && cy >= 0 && cx < mw && cy < mh && !is_solid(cx, cy)) {
                             let nx = (ox as f32 + 0.5) * PX_PER_TILE;
                             let ny = (oy as f32 + 0.5) * PX_PER_TILE;
                             set_creature_pos(mob, tf, nx, ny);
+                            if let Ok(mut guard) = STATE.try_lock() {
+                                if let Some(st) = guard.as_mut() {
+                                    st.air_path_cache.reset(mob);
+                                }
+                            }
                             if should_log {
                                 log_line(&format!(
                                     "Pit escape (open-air): drone hopped ({:.1},{:.1}) -> ({:.1},{:.1})",
@@ -2895,14 +2906,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.670 installed (base=0x{base:08X}, no direct warp: A* flight or real portal entry + crossed-swords rally)."
+            "Flight Tech v0.680 installed (base=0x{base:08X}, 2-pass narrow-pocket A* + close-corner hit + 6t lava loot urgency)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.670).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.680).");
     install_hook_once();
     0
 }
