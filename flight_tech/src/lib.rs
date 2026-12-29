@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.690.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.700.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -29,8 +29,8 @@ use policy::{
     allocate_squads, can_attack_target, choose_drone_task, find_nearest_open_tile,
     in_chain_engage_zone, is_segment_clear_px, plan_portal_route, score_loot_drop,
     should_keep_zone_during_cooldown, AirPathCache, DispatchHysteresis, DroneTask, FlightConfig,
-    HitLogLimiter, StallBlacklist, StuckTracker, HOME_THREAT_PAD_TILES, PX_PER_TILE,
-    STUCK_PIT_SEC, STUCK_PORTAL_SEC,
+    HitLogLimiter, StallBlacklist, StuckTracker, HOME_THREAT_PAD_TILES, PORTAL_MAX_DST_DIST_TILES,
+    PORTAL_MAX_SRC_DIST_TILES, PX_PER_TILE, STUCK_PIT_SEC, STUCK_PORTAL_SEC,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -168,8 +168,8 @@ const SIG_RADIUS_TURRET: i32 = 30;
 const SIG_RADIUS_TESLA: i32 = 32;
 const DISMISS_RADIUS_TILES: f32 = 14.0;
 const PORTAL_WARP_DIST_PX: f32 = 22.0 * PX_PER_TILE;
-const PORTAL_ENTER_RADIUS_PX: f32 = 12.0 * PX_PER_TILE;
-const PORTAL_EXIT_MATCH_PX: f32 = 12.0 * PX_PER_TILE;
+const PORTAL_ENTER_RADIUS_PX: f32 = 10.0 * PX_PER_TILE;
+const PORTAL_EXIT_MATCH_PX: f32 = PORTAL_MAX_DST_DIST_TILES * PX_PER_TILE;
 const PORTAL_ARRIVE_PX: f32 = 0.6 * PX_PER_TILE;
 const PORTAL_GLIDE_SPEED: f32 = 300.0;
 const LOOT_GLIDE_SPEED: f32 = 300.0;
@@ -861,7 +861,13 @@ unsafe fn assign_portal_transits(base: usize, st: &mut State) {
         let d_dest = (dest.0 - g.x).hypot(dest.1 - g.y);
         if let Some(tr) = st.portal_transit.get(&g.ptr) {
             let dst_ok = (tr.dst_x - dest.0).hypot(tr.dst_y - dest.1) <= PORTAL_EXIT_MATCH_PX;
-            let src_gone = (tr.src_x - g.x).hypot(tr.src_y - g.y) > PORTAL_ENTER_RADIUS_PX * 1.5;
+            let src_alive = st
+                .portals
+                .iter()
+                .any(|p| (p.x - tr.src_x).hypot(p.y - tr.src_y) <= 2.0 * PX_PER_TILE);
+            let src_gone = !src_alive
+                || (tr.src_x - g.x).hypot(tr.src_y - g.y)
+                    > (PORTAL_MAX_SRC_DIST_TILES + 10.0) * PX_PER_TILE;
             let close_with_los = d_dest <= st.cfg.attack_range_tiles * PX_PER_TILE
                 && has_line_of_sight(base, g.x, g.y, dest.0, dest.1);
             if close_with_los || !dst_ok || src_gone {
@@ -2476,8 +2482,10 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
 
     if let Some((mob, tf, sx, sy, dx, dy)) = transit_goal {
         if let Some((gx, gy)) = get_creature_pos(mob, tf) {
-            let arrived = (sx - gx).hypot(sy - gy) <= PORTAL_ARRIVE_PX;
-            let stuck_warp = !arrived && {
+            let dist_src = (sx - gx).hypot(sy - gy);
+            let arrived = dist_src <= PORTAL_ARRIVE_PX;
+            let near_portal = dist_src <= PORTAL_ENTER_RADIUS_PX;
+            let stuck_warp = !arrived && near_portal && {
                 if let Ok(mut guard) = STATE.try_lock() {
                     guard
                         .as_mut()
@@ -2487,6 +2495,28 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     false
                 }
             };
+            // If far from entrance portal and A* found no open path, drop transit so drone stops stalling.
+            if !arrived && !near_portal {
+                let mut drop_unreachable = false;
+                if let Ok(mut guard) = STATE.try_lock() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.air_path_cache.is_unreachable(mob) {
+                            st.portal_transit.remove(&mob);
+                            st.stuck_tracker.reset(mob);
+                            drop_unreachable = true;
+                        }
+                    }
+                }
+                if drop_unreachable {
+                    log_line(&format!(
+                        "Portal cancel (unreachable): drone ({:.1},{:.1}) cannot reach portal ({:.1},{:.1})",
+                        gx / PX_PER_TILE,
+                        gy / PX_PER_TILE,
+                        sx / PX_PER_TILE,
+                        sy / PX_PER_TILE
+                    ));
+                }
+            }
             if arrived || stuck_warp {
                 let ox = (((mob as i32 / 4) % 5) - 2) as f32 * 40.0;
                 let ex = (dx + ox).max(60.0);
@@ -2912,14 +2942,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.690 installed (base=0x{base:08X}, calm hover on unreachable target + no underground pit ping-pong)."
+            "Flight Tech v0.700 installed (base=0x{base:08X}, wider portal reach 45t/24t + alive-portal transit guard)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.690).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.700).");
     install_hook_once();
     0
 }

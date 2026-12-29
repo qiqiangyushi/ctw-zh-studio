@@ -14,8 +14,8 @@ pub const PORTAL_HOP_COST_TILES: f32 = 2.0;
 pub const WALL_PENALTY_TILES: f32 = 16.0;
 pub const MIN_PORTAL_SAVING_TILES: f32 = 3.0;
 pub const PORTAL_MIN_PAIR_SEP_TILES: f32 = 2.0;
-pub const PORTAL_MAX_SRC_DIST_TILES: f32 = 14.0;
-pub const PORTAL_MAX_DST_DIST_TILES: f32 = 14.0;
+pub const PORTAL_MAX_SRC_DIST_TILES: f32 = 45.0;
+pub const PORTAL_MAX_DST_DIST_TILES: f32 = 24.0;
 pub const STUCK_DIST_TILES: f32 = 0.5;
 pub const STUCK_PORTAL_SEC: f32 = 1.0;
 pub const STUCK_PIT_SEC: f32 = 3.5;
@@ -1319,6 +1319,29 @@ mod tests {
         let (src, dst, best_c, direct_c) = plan.expect("should warp home -> far left");
         assert_eq!((src, dst), (0, 1));
         assert!(best_c < direct_c * 0.2);
+    }
+
+    #[test]
+    fn portal_planner_routes_distant_squad_via_home_portal() {
+        // Real flight_tech.log v0.690 case: drones at (67, 62) -> home(100.5, 43.5)
+        // -> red-ant portal(128.5, 87.5) -> attack rally(130.6, 90.6).
+        let portals = [
+            (100.5 * PX_PER_TILE, 43.5 * PX_PER_TILE), // home
+            (109.5 * PX_PER_TILE, 94.5 * PX_PER_TILE), // far cave portal
+            (128.5 * PX_PER_TILE, 87.5 * PX_PER_TILE), // red-ant portal
+        ];
+        let plan = plan_portal_route(
+            67.0 * PX_PER_TILE,
+            62.0 * PX_PER_TILE,
+            130.6 * PX_PER_TILE,
+            90.6 * PX_PER_TILE,
+            &portals,
+            |_, _, _, _| false, // underground rock between all points
+        );
+        let (src, dst, best_c, direct_c) =
+            plan.expect("drones 38t from home portal should still route home -> red-ant portal");
+        assert_eq!((src, dst), (0, 2));
+        assert!(best_c + MIN_PORTAL_SAVING_TILES <= direct_c);
     }
 
     #[test]
