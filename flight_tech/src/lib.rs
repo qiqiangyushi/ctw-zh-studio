@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.550.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.560.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -93,6 +93,10 @@ const OFF_CREATURE_TRANSFORM: usize = 0x74;
 const OFF_CREATURE_NAME_SSO: usize = 0x158;
 const OFF_BASEMOB_RADIUS: usize = 0x1F4;
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
+// Byte-verified in IEnemyBase::TargetSelect (0x003EAED0) & Monster::Kill (0x005CAFB7):
+// *(u8*)(IEnemyBase + 0x08) == *(u8*)(Creature + 0x570) is the crossed-swords attack mark.
+const OFF_IENEMY_TARGET_SELECTED: usize = OFF_CREATURE_BATTLE_ENTITY + 0x08;
+const SELECTED_TARGET_RANGE_PX: f32 = 32.0 * PX_PER_TILE;
 // AI::UpdatePosition (0x00227C00) syncs the transform from these fields every frame,
 // so writing the transform alone is overwritten; the AI position is authoritative.
 const OFF_CREATURE_AI_POS_X: usize = 0x428;
@@ -214,6 +218,7 @@ struct EnemySnap {
     hp: f32,
     in_shelter: bool,
     is_boss: bool,
+    is_selected: bool,
     name: String,
 }
 
@@ -538,13 +543,26 @@ unsafe fn creature_has_id(creature: usize, id: u32) -> bool {
     f((creature + OFF_CREATURE_BATTLE_ENTITY) as *const c_void, id)
 }
 
-unsafe fn is_hostile_monster(c: usize, cname: Option<&str>) -> bool {
+unsafe fn is_target_selected(c: usize) -> bool {
+    c >= 0x10000 && *((c + OFF_IENEMY_TARGET_SELECTED) as *const u8) != 0
+}
+
+unsafe fn is_attackable_enemy(c: usize, cname: Option<&str>, selected: bool) -> bool {
     if let Some(nm) = cname {
-        if is_flight_guard_name(nm) || is_peaceful_name(nm) {
+        if is_flight_guard_name(nm) || nm == "flight_dummy" {
+            return false;
+        }
+        if !selected && is_peaceful_name(nm) {
             return false;
         }
     }
-    if creature_has_id(c, ID_DWARF_ALLY) || creature_has_id(c, ID_ANIMAL) || creature_has_id(c, ID_FISH) {
+    if creature_has_id(c, ID_DWARF_ALLY) {
+        return false;
+    }
+    if selected {
+        return true;
+    }
+    if creature_has_id(c, ID_ANIMAL) || creature_has_id(c, ID_FISH) {
         return false;
     }
     creature_has_id(c, ID_MONSTER) && creature_has_id(c, ID_WORKERS_ENEMIES)
@@ -1220,7 +1238,8 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
         }
         let Some((cx, cy)) = get_transform_pos(c_tf) else { continue };
 
-        if !is_hostile_monster(c, cname.as_deref()) {
+        let selected = is_target_selected(c);
+        if !is_attackable_enemy(c, cname.as_deref(), selected) {
             continue;
         }
         let Some((hp, _mx)) = read_creature_hp(base, c) else { continue };
@@ -1230,7 +1249,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
         let in_shelter = cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1;
         let nm = cname.unwrap_or_else(|| "enemy".to_owned());
         let is_boss = nm.contains("boss");
-        st.enemies.push(EnemySnap { ptr: c, x: cx, y: cy, hp, in_shelter, is_boss, name: nm });
+        st.enemies.push(EnemySnap { ptr: c, x: cx, y: cy, hp, in_shelter, is_boss, is_selected: selected, name: nm });
     }
 
     // Auto front-line follow: when no manual rally is active, detect dwarves fighting outside shelter
@@ -1335,6 +1354,9 @@ fn score_enemy(gx: f32, gy: f32, e: &EnemySnap, assigned: u32, is_current: bool)
     if e.is_boss {
         s *= 0.75;
     }
+    if e.is_selected {
+        s *= 0.15;
+    }
     s
 }
 
@@ -1372,10 +1394,18 @@ fn pick_smart_target(
         if st.stall_bl.is_blocked(e.ptr) {
             continue;
         }
-        let adx = e.x - ax;
-        let ady = e.y - ay;
-        if adx * adx + ady * ady > max_d2 {
-            continue;
+        if e.is_selected {
+            let gdx = e.x - gx;
+            let gdy = e.y - gy;
+            if gdx * gdx + gdy * gdy > SELECTED_TARGET_RANGE_PX * SELECTED_TARGET_RANGE_PX {
+                continue;
+            }
+        } else {
+            let adx = e.x - ax;
+            let ady = e.y - ay;
+            if adx * adx + ady * ady > max_d2 {
+                continue;
+            }
         }
         let is_cur = prev == Some(e.ptr);
         let assigned = st.enemy_assigned.get(&e.ptr).copied().unwrap_or(0);
@@ -1681,7 +1711,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     };
                     let tp = st.drone_target.get(&mob).and_then(|&ec| {
                         st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0).and_then(|e| {
-                            if ar < 0.0 || (e.x - ax).hypot(e.y - ay) <= ar {
+                            if e.is_selected || ar < 0.0 || (e.x - ax).hypot(e.y - ay) <= ar {
                                 Some((e.x, e.y))
                             } else {
                                 None
@@ -2134,14 +2164,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.550 installed (base=0x{base:08X}, LOS+Spark beam VFX + stall blacklist + hot-reload cfg)."
+            "Flight Tech v0.560 installed (base=0x{base:08X}, TargetSelect priority + LOS+Spark beam VFX + stall blacklist)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.550).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.560).");
     install_hook_once();
     0
 }
