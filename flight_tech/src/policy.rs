@@ -1,4 +1,4 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.630.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.640.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
 //! hysteresis, portal route planning, portal cooldown stability, LOS attack range,
@@ -76,7 +76,7 @@ impl Default for FlightConfig {
             hit_log_interval_sec: 2.0,
             loot_enabled: true,
             loot_scan_radius_tiles: 28.0,
-            loot_pickup_radius_tiles: 2.5,
+            loot_pickup_radius_tiles: 4.5,
         }
     }
 }
@@ -481,13 +481,15 @@ pub fn allocate_squads(
     if total == 0 {
         return (0, 0, 0);
     }
-    let base_pct = if home_threat > 0.0 { 0.35 } else { 0.20 };
-    let fog_reserve = ((total as f32 * base_pct).ceil() as usize).clamp(1, 8);
-    let threat_reserve = (home_threat * 1.2).ceil() as usize;
-    let mut reserve = (fog_reserve + threat_reserve).min(total);
-    if has_primary && manual_primary && home_threat == 0.0 && total <= 3 {
-        reserve = 1.min(total);
-    }
+    let mut reserve = if home_threat == 0.0 && has_primary {
+        // When home is completely safe, only leave 1 sentry behind so the rest answer the fight!
+        1.min(total)
+    } else {
+        let base_pct = if home_threat > 0.0 { 0.35 } else { 0.20 };
+        let fog_reserve = ((total as f32 * base_pct).ceil() as usize).clamp(1, 8);
+        let threat_reserve = (home_threat * 1.2).ceil() as usize;
+        (fog_reserve + threat_reserve).min(total)
+    };
     // When the player manually opened a portal/rally and home isn't overwhelmed (< 3 intruders),
     // guarantee at least 1 drone answers the call when total >= 2.
     if has_primary && manual_primary && total >= 2 && home_threat < 3.0 && reserve >= total {
@@ -502,12 +504,13 @@ pub fn allocate_squads(
         0
     } else if !has_primary {
         ((secondary_threat * 1.5).ceil() as usize).max(1).min(avail)
+    } else if primary_threat >= 4.0 {
+        // Big fight at new rally: leave at most 1 rearguard on the old rally!
+        1
     } else if secondary_threat <= 3.0 {
         1
-    } else if secondary_threat <= 10.0 {
-        if avail >= 4 { 2 } else { 1 }
     } else {
-        (avail / 3).clamp(1, 3)
+        2.min(avail / 3).max(1)
     };
 
     let primary_cap = avail.saturating_sub(secondary_want);
@@ -518,12 +521,13 @@ pub fn allocate_squads(
     };
 
     let mut final_secondary = secondary_want;
-    if has_secondary && secondary_threat > 0.0 && primary_want < primary_cap && avail >= 3 {
+    if has_secondary && secondary_threat > 0.0 && has_primary && primary_want < primary_cap && avail >= 3 {
         let spare = primary_cap - primary_want;
+        let max_sec = if manual_primary { 2.min(primary_want.max(1)) } else { 3 };
         let extra = ((secondary_threat * 1.5).ceil() as usize)
             .saturating_sub(final_secondary)
             .min(spare)
-            .min(3);
+            .min(max_sec.saturating_sub(final_secondary));
         final_secondary += extra;
     }
 
@@ -1239,17 +1243,22 @@ mod tests {
 
     #[test]
     fn dual_rally_prioritizes_new_and_leaves_lean_guard_on_old() {
-        // Old empty -> 0 left on old, all 5 go to new!
+        // Old empty -> 0 left on old, only 1 sentry at safe home, all 6 go to new!
         let (home, new_q, old_q) = allocate_squads(7, 0.0, 20.0, 0.0, true, true, true);
-        assert_eq!((home, new_q, old_q), (2, 5, 0));
+        assert_eq!((home, new_q, old_q), (1, 6, 0));
 
-        // Old has light threat (2) -> leaves 1 behind, sends 4 to new!
+        // Big fight at new rally (primary_threat=20) leaves at most 1 rearguard on old!
         let (home, new_q, old_q) = allocate_squads(7, 0.0, 20.0, 2.0, true, true, true);
-        assert_eq!((home, new_q, old_q), (2, 4, 1));
+        assert_eq!((home, new_q, old_q), (1, 5, 1));
 
-        // Old has heavy threat (15), total=10 -> leaves 2..=3 behind, majority go to new!
+        // Even with heavy threat on old (15), total=10 sends 8 to new, 1 to old, 1 home!
         let (home, new_q, old_q) = allocate_squads(10, 0.0, 20.0, 15.0, true, true, true);
-        assert_eq!((home, new_q, old_q), (2, 6, 2));
+        assert_eq!((home, new_q, old_q), (1, 8, 1));
+
+        // Small fight at new (newT=2) with heavy old (oldT=12) NEVER lets old steal more than new!
+        let (home, new_q, old_q) = allocate_squads(10, 0.0, 2.0, 12.0, true, true, true);
+        assert!(new_q >= old_q, "new={new_q} must be >= old={old_q}");
+        assert_eq!(home, 1);
 
         // Tight home emergency (7 * 0.35 -> 3 + 2 * 1.2 -> 3 => reserve=6, avail=1) -> new gets 1, old gets 0!
         let (home, new_q, old_q) = allocate_squads(7, 2.0, 10.0, 10.0, true, true, true);

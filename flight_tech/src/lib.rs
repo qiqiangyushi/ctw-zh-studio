@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.630.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.640.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -855,7 +855,14 @@ unsafe fn assign_portal_transits(base: usize, st: &mut State) {
             continue;
         }
         if st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0 {
-            continue;
+            // Allow immediate return-portal escape when stranded far from dest (>14t) without LOS
+            // inside an enclosed pocket (e.g. underground lava cave after enemies died).
+            let stranded_far = d_dest > 14.0 * PX_PER_TILE
+                && target_dest.is_none()
+                && !has_line_of_sight(base, g.x, g.y, dest.0, dest.1);
+            if !stranded_far {
+                continue;
+            }
         }
         if let Some((si, di, best_c, direct_c)) = plan_portal_route(
             g.x,
@@ -1649,7 +1656,7 @@ unsafe fn is_tile_near_lava(base: usize, world: *const c_void, cx: i32, cy: i32)
         return false;
     }
     let get_type: GetFrontTypeIdFn = std::mem::transmute(base + RVA_WORLD_GET_FRONT_TYPE_ID);
-    for dy in -1..=2 {
+    for dy in -1..=6 {
         for dx in -1..=1 {
             if get_type(world, cx + dx, cy + dy) == lava_id {
                 return true;
@@ -1674,8 +1681,11 @@ unsafe fn scan_world_loot(base: usize, world: usize, st: &mut State) {
     if begin < 0x10000 || end <= begin {
         return;
     }
-    let cnt = ((end - begin) / 4).min(512);
-    for i in 0..cnt {
+    let total = (end - begin) / 4;
+    let cnt = total.min(2048);
+    // Iterate newest-first (tail of DynamicEntity vector) so fresh dragon drops near lava are never skipped!
+    for rev in 0..cnt {
+        let i = total - 1 - rev;
         let de = *((begin + i * 4) as *const usize);
         if de < 0x10000 {
             continue;
@@ -1724,7 +1734,7 @@ fn pick_smart_loot(
     ay: f32,
     anchor_r: f32,
 ) -> Option<(usize, f32, f32, bool, String)> {
-    let local_r = 12.0 * PX_PER_TILE;
+    let local_r = 20.0 * PX_PER_TILE;
     let prev = st.drone_loot.get(&drone_key).copied();
     let mut best: Option<(usize, f32, f32, bool, String, f32)> = None;
     for l in &st.loot {
@@ -1814,12 +1824,28 @@ unsafe fn run_loot_rescue(base: usize) {
             if claimed_now.contains(&de_ptr) {
                 continue;
             }
+            // Vacuum multi-scoop: collect ALL unclaimed active drops within pickup_radius in one tick!
             if (lx - g.x).hypot(ly - g.y) <= pickup_px {
-                if let Some(ls) = st.loot.iter().find(|x| x.de_ptr == de_ptr) {
-                    let drone_ptr = st.mob_to_drone.get(&g.ptr).copied().unwrap_or(0);
-                    claimed_now.insert(de_ptr);
-                    pickups.push((de_ptr, drone_ptr, ls.res_id, lx, ly, is_tesla, near_lava, lname));
+                let drone_ptr = st.mob_to_drone.get(&g.ptr).copied().unwrap_or(0);
+                for ls in &st.loot {
+                    if claimed_now.contains(&ls.de_ptr) {
+                        continue;
+                    }
+                    if (ls.x - g.x).hypot(ls.y - g.y) <= pickup_px {
+                        claimed_now.insert(ls.de_ptr);
+                        pickups.push((
+                            ls.de_ptr,
+                            drone_ptr,
+                            ls.res_id,
+                            ls.x,
+                            ls.y,
+                            is_tesla,
+                            ls.near_lava,
+                            ls.name.clone(),
+                        ));
+                    }
                 }
+                let _ = (de_ptr, near_lava, lname);
             }
         }
         // Drop collected items immediately from cached snapshot.
@@ -2222,7 +2248,8 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         };
         if is_ours {
             *((key + OFF_DRONE_ENERGY) as *mut f32) = 999_999.0;
-            *((key + OFF_DRONE_WEIGHT_PATROL) as *mut i32) = 100;
+            // Disable vanilla random left-right patrol so idle drones hover calmly instead of oscillating!
+            *((key + OFF_DRONE_WEIGHT_PATROL) as *mut i32) = 0;
             *((key + OFF_DRONE_WEIGHT_DIG) as *mut i32) = 0;
             *((key + OFF_DRONE_WEIGHT_RETURN) as *mut i32) = 0;
             *((key + OFF_DRONE_WEIGHT_COLLECT) as *mut i32) = 0;
@@ -2273,6 +2300,9 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                                     if let Some((gx, gy)) = cur {
                                         if gy < max_sky_y {
                                             glide_goal = Some((mob, tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0, 0.5 * PX_PER_TILE));
+                                        } else {
+                                            // Calm hover lock: prevent vanilla patrol tug-of-war left/right jitter.
+                                            set_creature_target_cell(mob, gx, gy);
                                         }
                                     }
                                 }
@@ -2800,14 +2830,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.630 installed (base=0x{base:08X}, blue=combat/orange=loot-rescue + A* + lava priority + Spark VFX)."
+            "Flight Tech v0.640 installed (base=0x{base:08X}, calm idle + cave portal exit + lava vacuum loot + full squad dispatch)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.630).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.640).");
     install_hook_once();
     0
 }
