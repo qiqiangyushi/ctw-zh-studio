@@ -1773,7 +1773,7 @@ unsafe fn run_loot_rescue(base: usize) {
         let guards = st.guards.clone();
         let mut pickups: Vec<(usize, usize, i32, f32, f32, bool, bool, String)> = Vec::new();
         let mut claimed_now: HashSet<usize> = HashSet::new();
-        let mut logs: Vec<String> = Vec::new();
+        let logs: Vec<String> = Vec::new();
 
         for g in guards {
             let is_tesla = g.name == "flying_tesla_drone";
@@ -2145,7 +2145,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     let mut transit_goal: Option<(usize, usize, f32, f32, f32, f32)> = None;
     if !this.is_null() {
         let key = this as usize;
-        let (is_ours, radius, target_pos, rally_pos, home_pos, in_rally, shelter_top_px, transit) = {
+        let (is_ours, radius, target_pos, lpos, rally_pos, home_pos, in_rally, is_tesla, shelter_top_px, transit) = {
             if let Ok(mut guard) = STATE.try_lock() {
                 let st = guard.get_or_insert_with(default_state);
                 let ours = if st.tracked.contains(&key) {
