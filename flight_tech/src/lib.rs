@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.650.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.660.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -306,6 +306,7 @@ struct State {
     secondary_squad: HashSet<usize>,
     rally: Option<RallyPoint>,
     rally_prev: Option<RallyPoint>,
+    last_selected_ptrs: HashSet<usize>,
     portals: Vec<PortalSnap>,
     portal_transit: HashMap<usize, PortalTransit>,
     portal_cooldown: HashMap<usize, f32>,
@@ -365,6 +366,7 @@ fn default_state() -> State {
         secondary_squad: HashSet::with_capacity(32),
         rally: None,
         rally_prev: None,
+        last_selected_ptrs: HashSet::new(),
         portals: Vec::new(),
         portal_transit: HashMap::new(),
         portal_cooldown: HashMap::new(),
@@ -1414,6 +1416,54 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
         st.enemies.push(EnemySnap { ptr: c, x: cx, y: cy, hp, in_shelter, is_boss, is_selected: selected, name: nm });
     }
 
+    // Player crossed-swords ("发起进攻") auto-rally:
+    // Clicking Attack on ANY enemy outside shelter immediately rallies the squad there
+    // (even 80+ tiles away with no dwarfs nearby or no portal nearby!).
+    let sel_outside: Vec<(usize, f32, f32)> = st
+        .enemies
+        .iter()
+        .filter(|e| e.is_selected && !e.in_shelter)
+        .map(|e| (e.ptr, e.x, e.y))
+        .collect();
+    if !sel_outside.is_empty() {
+        let newest = sel_outside
+            .iter()
+            .copied()
+            .find(|(p, _, _)| !st.last_selected_ptrs.contains(p));
+        let trigger_pos = newest.map(|(_, x, y)| (x, y)).or_else(|| {
+            if st.rally.is_none() {
+                Some((sel_outside[0].1, sel_outside[0].2))
+            } else {
+                None
+            }
+        });
+        if let Some((tx, ty)) = trigger_pos {
+            let cluster_r = 25.0 * PX_PER_TILE;
+            let (mut sx, mut sy, mut cnt) = (0.0f32, 0.0f32, 0usize);
+            for &(_, ex, ey) in &sel_outside {
+                if (ex - tx).hypot(ey - ty) <= cluster_r {
+                    sx += ex;
+                    sy += ey;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let cx = sx / cnt as f32;
+                let cy = sy / cnt as f32;
+                let should_set = match st.rally.as_ref() {
+                    Some(r) if r.source == "attack" => {
+                        (r.x - cx).hypot(r.y - cy) > 8.0 * PX_PER_TILE
+                    }
+                    _ => true,
+                };
+                if should_set {
+                    set_rally_point(st, cx, cy, true, "attack");
+                }
+            }
+        }
+    }
+    st.last_selected_ptrs = sel_outside.iter().map(|(p, _, _)| *p).collect();
+
     // Auto front-line follow: when no manual rally is active, detect dwarves fighting outside shelter
     if st.rally.as_ref().map(|r| !r.manual).unwrap_or(true) && !st.enemies.is_empty() && wc >= 1 {
         if let Some((sx, sy)) = shelter_center_px(st.shelter_bbox) {
@@ -1606,7 +1656,11 @@ fn pick_smart_target(
         if e.is_selected {
             let gdx = e.x - gx;
             let gdy = e.y - gy;
-            if gdx * gdx + gdy * gdy > SELECTED_TARGET_RANGE_PX * SELECTED_TARGET_RANGE_PX {
+            let adx = e.x - ax;
+            let ady = e.y - ay;
+            let near_drone = gdx * gdx + gdy * gdy <= SELECTED_TARGET_RANGE_PX * SELECTED_TARGET_RANGE_PX;
+            let in_rally_zone = adx * adx + ady * ady <= leash_r * leash_r;
+            if !near_drone && !in_rally_zone {
                 continue;
             }
         } else if !in_chain_engage_zone(e.x, e.y, ax, ay, radius_px, gx, gy, chain_r, leash_r) {
@@ -2858,14 +2912,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.650 installed (base=0x{base:08X}, chain-aggro + dungeon portal exit + calm idle + lava vacuum loot)."
+            "Flight Tech v0.660 installed (base=0x{base:08X}, crossed-swords global rally + chain-aggro + dungeon portal exit)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.650).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.660).");
     install_hook_once();
     0
 }
