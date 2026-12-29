@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.590.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.600.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -27,8 +27,8 @@ mod policy;
 
 use policy::{
     allocate_squads, can_attack_target, plan_portal_route, should_keep_zone_during_cooldown,
-    DispatchHysteresis, FlightConfig, HitLogLimiter, StallBlacklist, StuckTracker, PX_PER_TILE,
-    STUCK_PIT_SEC, STUCK_PORTAL_SEC,
+    DispatchHysteresis, FlightConfig, HitLogLimiter, StallBlacklist, StuckTracker,
+    HOME_THREAT_PAD_TILES, PX_PER_TILE, STUCK_PIT_SEC, STUCK_PORTAL_SEC,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -1269,10 +1269,10 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
             ));
         }
         (
-            (x0.min(x1) - pad) * PX_PER_TILE,
-            (y0.min(y1) - pad) * PX_PER_TILE,
-            (x0.max(x1) + pad) * PX_PER_TILE,
-            (y0.max(y1) + pad) * PX_PER_TILE,
+            (x0.min(x1) - HOME_THREAT_PAD_TILES) * PX_PER_TILE,
+            (y0.min(y1) - HOME_THREAT_PAD_TILES) * PX_PER_TILE,
+            (x0.max(x1) + HOME_THREAT_PAD_TILES) * PX_PER_TILE,
+            (y0.max(y1) + HOME_THREAT_PAD_TILES) * PX_PER_TILE,
         )
     } else {
         st.active_radius = 24.min(st.tier.radius_cap_tiles());
@@ -1970,27 +1970,34 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     } else if let Some((mob, tf, tx, ty, _, _)) = glide_goal {
         if let Some((gx, gy)) = get_creature_pos(mob, tf) {
             let dist = (tx - gx).hypot(ty - gy);
-            if dist > 4.0 * PX_PER_TILE {
-                let escaped = {
+            if dist > 4.0 * PX_PER_TILE && !has_line_of_sight(base, gx, gy, tx, ty) {
+                let (escaped, should_log) = {
                     if let Ok(mut guard) = STATE.try_lock() {
-                        guard
-                            .as_mut()
-                            .map(|st| st.stuck_tracker.update(mob, gx, gy, clamped_dt, STUCK_PIT_SEC))
-                            .unwrap_or(false)
+                        if let Some(st) = guard.as_mut() {
+                            let esc = st.stuck_tracker.update(mob, gx, gy, clamped_dt, STUCK_PIT_SEC);
+                            let lg = esc && st.hit_log_limiter.allow(st.cfg.hit_log_enabled, 5.0).is_some();
+                            (esc, lg)
+                        } else {
+                            (false, false)
+                        }
                     } else {
-                        false
+                        (false, false)
                     }
                 };
                 if escaped {
+                    let hdir = if tx >= gx { 1.0 } else { -1.0 };
+                    let nx = (gx + hdir * 1.2 * PX_PER_TILE).max(60.0);
                     let ny = (gy - 2.5 * PX_PER_TILE).max(60.0);
-                    set_creature_pos(mob, tf, gx, ny);
-                    log_line(&format!(
-                        "Pit escape: drone hopped ({:.1},{:.1}) -> ({:.1},{:.1})",
-                        gx / PX_PER_TILE,
-                        gy / PX_PER_TILE,
-                        gx / PX_PER_TILE,
-                        ny / PX_PER_TILE
-                    ));
+                    set_creature_pos(mob, tf, nx, ny);
+                    if should_log {
+                        log_line(&format!(
+                            "Pit escape: drone hopped ({:.1},{:.1}) -> ({:.1},{:.1})",
+                            gx / PX_PER_TILE,
+                            gy / PX_PER_TILE,
+                            nx / PX_PER_TILE,
+                            ny / PX_PER_TILE
+                        ));
+                    }
                 }
             }
         }
@@ -2345,14 +2352,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.590 installed (base=0x{base:08X}, pit/hatch stuck escape + dual-rally + portal planner + LOS Spark VFX)."
+            "Flight Tech v0.600 installed (base=0x{base:08X}, tight home threat + manual min-1 + quiet Pit escape + Spark VFX)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.590).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.600).");
     install_hook_once();
     0
 }

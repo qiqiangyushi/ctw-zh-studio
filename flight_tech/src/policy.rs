@@ -1,4 +1,4 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.590.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.600.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
 //! hysteresis, portal route planning, portal cooldown stability, LOS attack range,
@@ -17,7 +17,10 @@ pub const PORTAL_MAX_SRC_DIST_TILES: f32 = 14.0;
 pub const PORTAL_MAX_DST_DIST_TILES: f32 = 14.0;
 pub const STUCK_DIST_TILES: f32 = 0.5;
 pub const STUCK_PORTAL_SEC: f32 = 1.5;
-pub const STUCK_PIT_SEC: f32 = 2.0;
+pub const STUCK_PIT_SEC: f32 = 3.5;
+/// Tight inner pad around the green shelter box to count *actual* home-breach threats.
+/// (Using the full +10t targeting pad caused passing mobs outside the wall to pin all drones at home.)
+pub const HOME_THREAT_PAD_TILES: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightConfig {
@@ -440,6 +443,11 @@ pub fn allocate_squads(
     if has_primary && manual_primary && home_threat == 0.0 && total <= 3 {
         reserve = 1.min(total);
     }
+    // When the player manually opened a portal/rally and home isn't overwhelmed (< 3 intruders),
+    // guarantee at least 1 drone answers the call when total >= 2.
+    if has_primary && manual_primary && total >= 2 && home_threat < 3.0 && reserve >= total {
+        reserve = total - 1;
+    }
     let avail = total.saturating_sub(reserve);
     if avail == 0 {
         return (reserve, 0, 0);
@@ -799,6 +807,14 @@ mod tests {
         // When new rally is cleared and old still has threat, old takes over remaining avail!
         let (home, new_q, old_q) = allocate_squads(7, 0.0, 0.0, 4.0, false, true, false);
         assert_eq!((home, new_q, old_q), (2, 0, 5));
+
+        // Real 130208 scenario: total=2, manual portal opened, 1..2 intruders near home -> still sends 1!
+        let (home, new_q, old_q) = allocate_squads(2, 2.0, 2.0, 0.0, true, false, true);
+        assert_eq!((home, new_q, old_q), (1, 1, 0));
+
+        // True severe home breach (homeT=4) with only 2 drones keeps both defending home.
+        let (home, new_q, old_q) = allocate_squads(2, 4.0, 2.0, 0.0, true, false, true);
+        assert_eq!((home, new_q, old_q), (2, 0, 0));
     }
 
     #[test]
