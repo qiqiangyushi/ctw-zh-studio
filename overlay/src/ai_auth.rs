@@ -66,7 +66,7 @@ fn winhttp_api() -> Result<&'static WinHttpApi, String> {
         let sys_dir = String::from_utf16_lossy(&buf[..n as usize]);
         let full = to_wide(&format!("{}\\winhttp.dll", sys_dir.trim_end_matches('\\')));
         let hmod = LoadLibraryW(full.as_ptr());
-        if hmod == 0 {
+        if hmod.is_null() {
             return Err("加载系统 winhttp.dll 失败".to_string());
         }
         macro_rules! proc_fn {
