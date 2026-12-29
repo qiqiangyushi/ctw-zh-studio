@@ -875,6 +875,85 @@ unsafe fn read_msvc_string(addr: usize) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
+#[derive(Clone, Debug)]
+pub struct SelectedDialogItem {
+    pub id: i32,
+    pub name: String,
+    pub zh: String,
+    pub count: i32,
+    pub source: &'static str,
+}
+
+/// Reads the currently selected item in `ShopDialog` (`Game+0x1C4` when `state==5`)
+/// or `InventoryDialog` (`Game+0x1D8`, `res_id` at `+0x15C`), byte-verified via PDB.
+pub fn read_selected_dialog_item() -> Option<SelectedDialogItem> {
+    let base = exe_base();
+    if base == 0 {
+        return None;
+    }
+    let (world, res_count) = live_world_ptr()?;
+    unsafe {
+        let game = *((base + RVA_GAME_PTR_GLOBAL) as *const usize);
+        if game < 0x10000 {
+            return None;
+        }
+        let mut found: Option<(i32, &'static str)> = None;
+
+        // 1. ShopDialog (Game::UpdateShopDialog 0x004614ED / ShopDialog::ChangeCountSelected 0x006D0A70)
+        if *((game + 0xF0) as *const i32) == 5 {
+            let shop = *((game + 0x1C4) as *const usize);
+            if shop >= 0x10000 {
+                let tab = *((shop + 0x204) as *const i32);
+                let sel = *((shop + 0x210) as *const i32);
+                if (0..12).contains(&tab) && sel >= 0 {
+                    let vb = *((shop + (tab as usize) * 24 + 0x15C) as *const usize);
+                    let ve = *((shop + (tab as usize) * 24 + 0x160) as *const usize);
+                    if vb >= 0x10000 && ve > vb {
+                        let len = (ve - vb) / 4;
+                        if (sel as usize) < len {
+                            let rid = *((vb + (sel as usize) * 4) as *const i32);
+                            if rid >= 0 && (rid as usize) < res_count {
+                                found = Some((rid, "商店"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. InventoryDialog (Game::IsInventoryDialogOpen 0x00449770 / FillingCraftTable 0x004E0571)
+        if found.is_none() {
+            let inv = *((game + 0x1D8) as *const usize);
+            if inv >= 0x10000 {
+                let rid = *((inv + 0x15C) as *const i32);
+                if rid >= 0 && (rid as usize) < res_count {
+                    found = Some((rid, "作坊/仓库"));
+                }
+            }
+        }
+
+        let (res_id, source) = found?;
+        let get_ptr: GetResPtrFn =
+            std::mem::transmute((base + RVA_WORLD_GET_RES_PTR) as *const c_void);
+        let get_cnt: GetResCountFn =
+            std::mem::transmute((base + RVA_WORLD_GET_RES_COUNT) as *const c_void);
+        let ptr = get_ptr(world, res_id);
+        if ptr.is_null() {
+            return None;
+        }
+        let name = read_msvc_string(ptr as usize + OFF_RES_NAME_SSO)?;
+        let zh = crate::zh_names::zh_label(&name);
+        let count = get_cnt(world, res_id);
+        Some(SelectedDialogItem {
+            id: res_id,
+            name,
+            zh,
+            count,
+            source,
+        })
+    }
+}
+
 pub fn search_warehouse_items(query: &str, max_results: usize) -> Vec<ResourceItemRow> {
     let Some((world, count)) = live_world_ptr() else {
         return Vec::new();
@@ -884,7 +963,7 @@ pub fn search_warehouse_items(query: &str, max_results: usize) -> Vec<ResourceIt
         unsafe { std::mem::transmute((base + RVA_WORLD_GET_RES_COUNT) as *const c_void) };
     let get_ptr: GetResPtrFn =
         unsafe { std::mem::transmute((base + RVA_WORLD_GET_RES_PTR) as *const c_void) };
-    let kw = query.trim().to_ascii_lowercase();
+    let kw = query.trim().to_lowercase();
     let mut out = Vec::new();
     for idx in 0..count {
         let ptr = unsafe { get_ptr(world, idx as i32) };
@@ -899,8 +978,16 @@ pub fn search_warehouse_items(query: &str, max_results: usize) -> Vec<ResourceIt
         let Some(name) = (unsafe { read_msvc_string(pa + OFF_RES_NAME_SSO) }) else {
             continue;
         };
-        if !kw.is_empty() && !name.to_ascii_lowercase().contains(&kw) {
-            continue;
+        if !kw.is_empty() {
+            let name_match = name.to_lowercase().contains(&kw);
+            let zh_match = if name_match {
+                false
+            } else {
+                crate::zh_names::zh_label(&name).to_lowercase().contains(&kw)
+            };
+            if !name_match && !zh_match {
+                continue;
+            }
         }
         let cnt = unsafe { get_cnt(world, idx as i32) };
         out.push(ResourceItemRow {

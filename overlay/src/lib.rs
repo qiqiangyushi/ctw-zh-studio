@@ -26,7 +26,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, V
 
 use crate::game_api::{
     add_exp, install_game_hooks, note_render_tick, read_daytime, read_game_speed,
-    read_monsters_count, read_shelter_bounds, read_warehouse_summary, read_workers_hp_summary,
+    read_monsters_count, read_selected_dialog_item, read_shelter_bounds, read_warehouse_summary,
+    read_workers_hp_summary,
     read_world_mouse_pos, read_world_mouse_tile, restore_all_monsters_hp, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
     set_all_workers_damage, set_all_workers_hp, set_all_workers_satiety, set_day_or_night,
     set_draw_houses_debug, set_game_speed, set_mana, set_single_item_count,
@@ -121,6 +122,25 @@ fn save_ai_theme(idx: u8) {
     let _ = std::fs::write(
         cfg_path().with_file_name("ai_theme.txt"),
         format!("{}\n", idx % 4),
+    );
+}
+
+fn load_item_bar_pos() -> Option<[f32; 2]> {
+    let txt = std::fs::read_to_string(cfg_path().with_file_name("item_bar_pos.txt")).ok()?;
+    let (xs, ys) = txt.trim().split_once(',')?;
+    let x = xs.trim().parse::<f32>().ok()?;
+    let y = ys.trim().parse::<f32>().ok()?;
+    if x.is_finite() && y.is_finite() {
+        Some([x, y])
+    } else {
+        None
+    }
+}
+
+fn save_item_bar_pos(pos: [f32; 2]) {
+    let _ = std::fs::write(
+        cfg_path().with_file_name("item_bar_pos.txt"),
+        format!("{:.1},{:.1}\n", pos[0], pos[1]),
     );
 }
 
@@ -376,6 +396,9 @@ struct OverlayApp {
     ai_fab_drag_off: [f32; 2],
     ai_fab_tex: Option<imgui::TextureId>,
     ai_theme_idx: u8,
+    item_bar_pos: Option<[f32; 2]>,
+    item_bar_dragging: bool,
+    item_bar_drag_off: [f32; 2],
     hover_bar_text: String,
     last_hover_world: Option<String>,
     locked_world_state: Option<String>,
@@ -467,7 +490,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.223 就绪（控制台 & AI 助手同步 4 套主题 + 暖金珠核徽章）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.224 就绪（作坊/商店选中物品即显快捷增减条 + 中文搜物品）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -477,6 +500,9 @@ impl OverlayApp {
             ai_fab_drag_off: [0.0, 0.0],
             ai_fab_tex: None,
             ai_theme_idx: load_ai_theme(),
+            item_bar_pos: load_item_bar_pos(),
+            item_bar_dragging: false,
+            item_bar_drag_off: [0.0, 0.0],
             hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
             last_hover_world: None,
             locked_world_state: None,
@@ -1009,6 +1035,109 @@ impl OverlayApp {
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
 
+    /// 作坊/仓库/商店打开并选中任意物品时，自动浮现的快捷数量增减胶囊条（同步 4 套主题，中键拖动记忆位置）。
+    fn draw_selected_item_bar(&mut self, ui: &Ui) {
+        let Some(item) = read_selected_dialog_item() else {
+            self.item_bar_dragging = false;
+            return;
+        };
+        let ds = ui.io().display_size;
+        let bar_w = 430.0f32;
+        let bar_h = 40.0f32;
+        let max_x = (ds[0] - bar_w - 6.0).max(4.0);
+        let max_y = (ds[1] - bar_h - 6.0).max(4.0);
+        let def_x = ((ds[0] - bar_w) * 0.5).clamp(4.0, max_x);
+        let def_y = (ds[1] * 0.87).clamp(4.0, max_y);
+        let mut pos = self.item_bar_pos.unwrap_or([def_x, def_y]);
+        pos[0] = pos[0].clamp(4.0, max_x);
+        pos[1] = pos[1].clamp(4.0, max_y);
+
+        if self.item_bar_dragging {
+            if ui.is_mouse_down(imgui::MouseButton::Middle) {
+                let mp = ui.io().mouse_pos;
+                pos[0] = (mp[0] - self.item_bar_drag_off[0]).clamp(4.0, max_x);
+                pos[1] = (mp[1] - self.item_bar_drag_off[1]).clamp(4.0, max_y);
+                self.item_bar_pos = Some(pos);
+            } else {
+                self.item_bar_dragging = false;
+                save_item_bar_pos(pos);
+            }
+        }
+
+        let th = ai_theme_palette(self.ai_theme_idx);
+        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, th.win_bg);
+        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, th.border);
+        let _c_bt = ui.push_style_color(imgui::StyleColor::Button, th.clr_btn);
+        let _c_bh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.clr_hover);
+        let _c_ba = ui.push_style_color(imgui::StyleColor::ButtonActive, th.clr_hover);
+        let _c_tx = ui.push_style_color(imgui::StyleColor::Text, th.text);
+        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
+        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(7.0));
+        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([10.0, 7.0]));
+        let _v_sp = ui.push_style_var(imgui::StyleVar::ItemSpacing([5.0, 4.0]));
+
+        let mut delta_act: Option<i32> = None;
+        let mut bar_hovered = false;
+        ui.window("##ctw_selected_item_bar")
+            .position(pos, Condition::Always)
+            .size([bar_w, bar_h], Condition::Always)
+            .title_bar(false)
+            .resizable(false)
+            .scroll_bar(false)
+            .movable(false)
+            .build(|| {
+                let wp = ui.window_pos();
+                if th.ribbon {
+                    draw_4color_ribbon(ui, wp, bar_w);
+                }
+                let _tc = ui.push_style_color(imgui::StyleColor::Text, th.user_text);
+                ui.text(format!("{} ({})", item.zh, item.count));
+                drop(_tc);
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(format!(
+                        "{} · ID={} ({})\n中键拖动调整位置",
+                        item.source, item.id, item.name
+                    ));
+                }
+                for (lbl, target) in [
+                    ("-10", (item.count - 10).max(0)),
+                    ("-1", (item.count - 1).max(0)),
+                    ("+1", (item.count + 1).min(99_999)),
+                    ("+10", (item.count + 10).min(99_999)),
+                    ("999", 999),
+                ] {
+                    ui.same_line();
+                    let is_999 = lbl == "999";
+                    let _cb_opt = if is_999 {
+                        Some((
+                            ui.push_style_color(imgui::StyleColor::Button, th.send_btn),
+                            ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover),
+                            ui.push_style_color(imgui::StyleColor::Text, th.btn_text),
+                        ))
+                    } else {
+                        None
+                    };
+                    if ui.button(format!("{lbl}##qib_{lbl}")) {
+                        delta_act = Some(target);
+                    }
+                    drop(_cb_opt);
+                }
+                bar_hovered = ui.is_window_hovered();
+            });
+
+        if bar_hovered && ui.is_mouse_clicked(imgui::MouseButton::Middle) {
+            let mp = ui.io().mouse_pos;
+            self.item_bar_dragging = true;
+            self.item_bar_drag_off = [mp[0] - pos[0], mp[1] - pos[1]];
+        }
+        if let Some(target) = delta_act {
+            let r = set_single_item_count(item.id, &item.zh, target);
+            self.report(r);
+            self.item_results_frame = 0;
+            self.warehouse_cache_frame = 0;
+        }
+    }
+
     /// 科技树下方原生画风「AI」圆形徽章（等比对齐右侧三个原生圆按钮；左键开/关，中键拖动记忆位置）。
     fn draw_ai_fab(&mut self, ui: &Ui) {
         let ds = ui.io().display_size;
@@ -1148,7 +1277,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.223 initialized.");
+        log_line("D3D11 ImGui overlay v0.224 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1191,9 +1320,10 @@ impl ImguiRenderLoop for OverlayApp {
             return;
         }
 
-        // 常驻科技树旁的暖铜「AI」悬浮小按钮 + 独立精简「AI 助手」聊天弹窗
+        // 常驻科技树旁的暖铜「AI」悬浮小按钮 + 独立精简「AI 助手」聊天弹窗 + 作坊/商店选中物品快捷增减条
         self.draw_ai_fab(ui);
         self.draw_ai_window(ui);
+        self.draw_selected_item_bar(ui);
 
         if !self.visible {
             return;
@@ -1223,7 +1353,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.223")
+        ui.window("CTW增强 游戏内实时控制台 v0.224")
             .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
@@ -1249,7 +1379,7 @@ impl ImguiRenderLoop for OverlayApp {
                 let row_cur = ui.cursor_pos();
                 let row_w = ui.content_region_avail()[0];
                 let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
-                ui.text("▼  CTW增强 游戏内实时控制台 v0.223");
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.224");
                 drop(_tc_t);
 
                 // Far right: 4-dot theme switcher + close button ×
@@ -1732,11 +1862,30 @@ impl ImguiRenderLoop for OverlayApp {
                 }
 
                 ui.separator();
-                // 9. Single-item search & give/set (exact before -> after accounting)
-                if ui.collapsing_header("9. 单件物品精准搜索与增减 (wood / rail / mithril_ingot ...)", imgui::TreeNodeFlags::DEFAULT_OPEN) {
+                // 9. Single-item search & give/set (supports Chinese names + live selected dialog item)
+                if ui.collapsing_header("9. 单件物品精准搜索与增减 (支持中文 / 英文 ID)", imgui::TreeNodeFlags::DEFAULT_OPEN) {
+                    if let Some(sel) = read_selected_dialog_item() {
+                        ui.text_colored(
+                            th.user_text,
+                            format!("当前选中 [{}]：{} ({})  库存: {}", sel.source, sel.zh, sel.name, sel.count),
+                        );
+                        ui.same_line();
+                        let tgt_sel = self.single_qty_input.trim().parse::<i32>().unwrap_or(100);
+                        if ui.small_button(format!("设为{tgt_sel}##sel_set")) {
+                            let r = set_single_item_count(sel.id, &sel.zh, tgt_sel);
+                            self.report(r);
+                            self.item_results_frame = 0;
+                        }
+                        ui.same_line();
+                        if ui.small_button("设为999##sel_999") {
+                            let r = set_single_item_count(sel.id, &sel.zh, 999);
+                            self.report(r);
+                            self.item_results_frame = 0;
+                        }
+                    }
                     let _ws = ui.push_item_width(220.0);
-                    ui.input_text("搜物品ID##item_s", &mut self.item_search)
-                        .hint("例: wood / stone / rail")
+                    ui.input_text("搜物品##item_s", &mut self.item_search)
+                        .hint("例: 石头 / 黏液 / wood")
                         .build();
                     drop(_ws);
                     ui.same_line();
@@ -1764,18 +1913,19 @@ impl ImguiRenderLoop for OverlayApp {
                         .border(true)
                         .build(|| {
                             for it in &self.item_results {
-                                ui.text(format!("[{:3}] {:<24} 库存: {}", it.id, it.name, it.count));
+                                let zh = zh_names::zh_label(&it.name);
+                                ui.text(format!("[{:3}] {} ({})  库存: {}", it.id, zh, it.name, it.count));
                                 ui.same_line();
                                 if ui.small_button(format!("+10##a{}", it.id)) {
-                                    action = Some((it.id, it.name.clone(), (it.count + 10).min(99_999)));
+                                    action = Some((it.id, zh.clone(), (it.count + 10).min(99_999)));
                                 }
                                 ui.same_line();
                                 if ui.small_button(format!("+100##b{}", it.id)) {
-                                    action = Some((it.id, it.name.clone(), (it.count + 100).min(99_999)));
+                                    action = Some((it.id, zh.clone(), (it.count + 100).min(99_999)));
                                 }
                                 ui.same_line();
                                 if ui.small_button(format!("设为{tgt_val}##c{}", it.id)) {
-                                    action = Some((it.id, it.name.clone(), tgt_val));
+                                    action = Some((it.id, zh, tgt_val));
                                 }
                             }
                         });
@@ -1891,7 +2041,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.223)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.224)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
