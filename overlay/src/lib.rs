@@ -496,7 +496,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.230 就绪（按游戏 dlg+0x118 真实尺寸/缩放精确对齐所有弹窗与角色右侧面板）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.231 就绪（修复 tech_info 误匹配，增减条精准落入底部羊皮纸 (i) 左侧）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -1078,10 +1078,16 @@ impl OverlayApp {
         let (def_x, def_y) = if let Some(ir) = anchor.info_rect {
             (ir[0] - bar_w - 6.0 * scale, (ir[1] + ir[3]) * 0.5 - bar_h * 0.5)
         } else if let Some(dr) = anchor.rect {
-            // Inside active dialog's bottom info strip, relative to its live width/height (0.485, 0.886 verified).
+            // Exact live root118-relative coords of the bottom gold (i) button inside InventoryDialog:
+            //   left edge = x0 + dw * 0.497, center_y = y0 + dh * 0.760 (measured 1:1 from 2560x1440 root118).
             let dw = dr[2] - dr[0];
             let dh = dr[3] - dr[1];
-            (dr[0] + dw * 0.485 - bar_w, dr[1] + dh * 0.886 - bar_h * 0.5)
+            if anchor.state == 5 {
+                // ShopDialog fallback (lower strip, right-aligned before info button).
+                (dr[0] + dw * 0.54 - bar_w - 6.0 * scale, dr[1] + dh * 0.80 - bar_h * 0.5)
+            } else {
+                (dr[0] + dw * 0.497 - bar_w - 6.0 * scale, dr[1] + dh * 0.760 - bar_h * 0.5)
+            }
         } else {
             // Height-scaled centered dialog fallback (resolution/aspect-ratio independent).
             let half_h = ds[1] * 0.5;
@@ -1562,7 +1568,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.230 initialized.");
+        log_line("D3D11 ImGui overlay v0.231 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1639,7 +1645,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.230")
+        ui.window("CTW增强 游戏内实时控制台 v0.231")
             .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
@@ -1665,7 +1671,7 @@ impl ImguiRenderLoop for OverlayApp {
                 let row_cur = ui.cursor_pos();
                 let row_w = ui.content_region_avail()[0];
                 let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
-                ui.text("▼  CTW增强 游戏内实时控制台 v0.230");
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.231");
                 drop(_tc_t);
 
                 // Far right: 4-dot theme switcher + close button ×
@@ -2327,7 +2333,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.230)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.231)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

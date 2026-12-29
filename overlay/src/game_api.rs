@@ -1114,12 +1114,18 @@ unsafe fn walk_layout_tree(
             }
         }
         let low = name.to_ascii_lowercase();
+        // Exclude tab-bar icons (`tech_info`) and floating tooltips (`Hint`/`HelpHint`/`equipHint`).
+        // The real bottom gold (i) button lives in the lower half of the dialog.
         let is_info = !low.is_empty()
-            && (low.contains("info") || low.contains("help") || low.contains("hint"))
-            && rw >= 18.0
-            && rh >= 18.0
-            && rw <= 180.0
-            && rh <= 180.0
+            && low.contains("info")
+            && !low.contains("tech")
+            && !low.contains("hint")
+            && !low.contains("help")
+            && rc[1] >= ds[1] * 0.45
+            && rw >= 24.0
+            && rh >= 24.0
+            && rw <= 140.0
+            && rh <= 140.0
             && in_vp;
         if is_info && info_rect.is_none() {
             *info_rect = Some(rc);
