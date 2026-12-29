@@ -67,6 +67,23 @@ const OFF_MM_CREATURES_BEGIN: usize = 0x0C;
 const OFF_MM_CREATURES_END: usize = 0x10;
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
 
+// Byte-verified CharInvDialog / Worker Skills / engLayoutObject offsets (CraftWorld.exe + PDB)
+const OFF_CHARINV_SEL_IDX: usize = 0x14C;       // i32 (CharInvDialog::GoTrainingCurrentWorker 0x32F070)
+const OFF_CHARINV_WORKERS_BEGIN: usize = 0x15C; // Worker** begin
+const OFF_CHARINV_WORKERS_END: usize = 0x160;   // Worker** end
+const OFF_WORKER_SKILLS: usize = 0x880;         // Skills object (Worker::GetSkill 0x84B590)
+const OFF_SKILLS_BEGIN: usize = 0x08;           // SkillItem* begin (Skills::Find 0x6DF1C0)
+const OFF_SKILLS_END: usize = 0x0C;             // SkillItem* end
+const SKILL_ITEM_STRIDE: usize = 0x2C;          // 44 bytes (magic 0x2E8BA2E9 >> 3)
+const OFF_SKILL_DESC_NAME: usize = 0x50;        // std::string on Skill* (Skills::FindSkillByName 0x6DF0FF)
+const OFF_DLG_LAYOUT_OBJ: usize = 0x108;        // Dialog base root engLayoutObject* (0x385070)
+const OFF_LAYOUT_VAR_NAME: usize = 0x68;        // std::string (engLayoutObject::GetVarName 0x961C40)
+const OFF_LAYOUT_SIZE: usize = 0x88;            // [f32; 2] (engLayoutObject::GetSize 0x961C10)
+const OFF_LAYOUT_GLOBAL_POS: usize = 0xF8;      // [f32; 2] (engLayoutObject::GetGlobalPos 0x961B30)
+const OFF_LAYOUT_GLOBAL_SCALE: usize = 0x104;   // [f32; 2]
+const OFF_LAYOUT_CHILDREN_BEGIN: usize = 0x258; // engLayoutObject** (GetChild 0x9618F0)
+const OFF_LAYOUT_CHILDREN_END: usize = 0x25C;   // engLayoutObject** (GetChildCount 0x961910)
+
 // Verified offsets inside DayTime (from DayTime::Update / SetCurrentDayTime)
 const OFF_DT_DAY_COUNT: usize = 0xBC;
 const OFF_DT_CURRENT_TIME: usize = 0xC0;
@@ -1003,6 +1020,434 @@ pub fn read_selected_dialog_item() -> Option<SelectedDialogItem> {
             count,
             source,
         })
+    }
+}
+
+/// Official Chinese skill names matching `lang/Chinese/data/skills.xml`.
+pub fn skill_zh_name(raw: &str) -> &'static str {
+    match raw {
+        "logger" => "伐木",
+        "miner" => "采矿",
+        "fisher" => "钓鱼",
+        "swordsman" => "战斗",
+        "archer" => "射击",
+        "cook" => "烹饪",
+        "smith" => "锻造",
+        "carpenter" => "木工",
+        "mage" => "法师",
+        "miller" => "碾磨",
+        "hunter" => "狩猎",
+        "climber" => "攀爬",
+        "swimmer" => "游泳",
+        "stonecutter" => "石匠",
+        _ => "",
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DialogAnchor {
+    pub state: i32,
+    pub rect: Option<[f32; 4]>,      // [x0, y0, x1, y1] in ImGui viewport px
+    pub info_rect: Option<[f32; 4]>, // [x0, y0, x1, y1] of info (i) button if found
+}
+
+unsafe fn layout_obj_rect(obj: usize, ds: [f32; 2]) -> Option<([f32; 4], [f32; 2], [f32; 2])> {
+    if obj < 0x10000 {
+        return None;
+    }
+    let w = *((obj + OFF_LAYOUT_SIZE) as *const f32);
+    let h = *((obj + OFF_LAYOUT_SIZE + 4) as *const f32);
+    let px = *((obj + OFF_LAYOUT_GLOBAL_POS) as *const f32);
+    let py = *((obj + OFF_LAYOUT_GLOBAL_POS + 4) as *const f32);
+    let sx = *((obj + OFF_LAYOUT_GLOBAL_SCALE) as *const f32);
+    let sy = *((obj + OFF_LAYOUT_GLOBAL_SCALE + 4) as *const f32);
+    if !w.is_finite() || !h.is_finite() || !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    let eff_sx = if sx.is_finite() && sx.abs() > 0.05 && sx.abs() < 10.0 {
+        sx.abs()
+    } else {
+        1.0
+    };
+    let eff_sy = if sy.is_finite() && sy.abs() > 0.05 && sy.abs() < 10.0 {
+        sy.abs()
+    } else {
+        1.0
+    };
+    let rw = w.abs() * eff_sx;
+    let rh = h.abs() * eff_sy;
+    if rw < 1.0 || rh < 1.0 || rw > ds[0] * 1.5 || rh > ds[1] * 1.5 {
+        return None;
+    }
+    Some(([px, py, px + rw, py + rh], [rw, rh], [eff_sx, eff_sy]))
+}
+
+unsafe fn walk_layout_tree(
+    obj: usize,
+    ds: [f32; 2],
+    depth: u32,
+    visited: &mut usize,
+    best_rect: &mut Option<[f32; 4]>,
+    info_rect: &mut Option<[f32; 4]>,
+    diag: &mut Vec<String>,
+) {
+    if obj < 0x10000 || depth > 5 || *visited >= 220 {
+        return;
+    }
+    *visited += 1;
+    let name = read_msvc_string(obj + OFF_LAYOUT_VAR_NAME).unwrap_or_default();
+    if let Some((rc, [rw, rh], [sx, sy])) = layout_obj_rect(obj, ds) {
+        let in_vp = rc[0] >= -40.0
+            && rc[1] >= -40.0
+            && rc[2] <= ds[0] + 60.0
+            && rc[3] <= ds[1] + 60.0;
+        if in_vp && rw >= 180.0 && rh >= 180.0 && rw < ds[0] * 0.98 && rh < ds[1] * 0.98 {
+            match best_rect {
+                None => *best_rect = Some(rc),
+                Some(prev) => {
+                    let pa = (prev[2] - prev[0]) * (prev[3] - prev[1]);
+                    if rw * rh > pa {
+                        *best_rect = Some(rc);
+                    }
+                }
+            }
+        }
+        let low = name.to_ascii_lowercase();
+        let is_info = !low.is_empty()
+            && (low.contains("info") || low.contains("help") || low.contains("hint"))
+            && rw >= 18.0
+            && rh >= 18.0
+            && rw <= 180.0
+            && rh <= 180.0
+            && in_vp;
+        if is_info && info_rect.is_none() {
+            *info_rect = Some(rc);
+        }
+        if diag.len() < 14
+            && (!name.is_empty() || depth <= 1)
+            && (depth <= 1
+                || is_info
+                || low.contains("panel")
+                || low.contains("back")
+                || low.contains("bg")
+                || low.contains("frame")
+                || low.contains("main")
+                || low.contains("close")
+                || low.contains("right")
+                || low.contains("left"))
+        {
+            diag.push(format!(
+                "d{depth}:'{name}' [{:.0},{:.0}..{:.0},{:.0}] s=({sx:.2},{sy:.2})",
+                rc[0], rc[1], rc[2], rc[3]
+            ));
+        }
+    }
+    let cb = *((obj + OFF_LAYOUT_CHILDREN_BEGIN) as *const usize);
+    let ce = *((obj + OFF_LAYOUT_CHILDREN_END) as *const usize);
+    if cb >= 0x10000 && ce > cb && (ce - cb) % 4 == 0 {
+        let cnt = ((ce - cb) / 4).min(64);
+        for i in 0..cnt {
+            let child = *((cb + i * 4) as *const usize);
+            walk_layout_tree(child, ds, depth + 1, visited, best_rect, info_rect, diag);
+            if *visited >= 220 {
+                break;
+            }
+        }
+    }
+}
+
+/// Reads the live screen-space rectangle of the active dialog (`InventoryDialog`, `CharInvDialog`, `ShopDialog`)
+/// directly from its `engLayoutObject` tree so overlay anchoring adapts to every resolution/aspect ratio/DPI.
+pub fn read_active_dialog_anchor(ds: [f32; 2]) -> DialogAnchor {
+    let base = exe_base();
+    if base == 0 {
+        return DialogAnchor::default();
+    }
+    unsafe {
+        let game = *((base + RVA_GAME_PTR_GLOBAL) as *const usize);
+        if game < 0x10000 {
+            return DialogAnchor::default();
+        }
+        let state = *((game + 0xF0) as *const i32);
+        let dlg = if state == 5 {
+            *((game + 0x1C4) as *const usize)
+        } else if state == 0x0A {
+            *((game + 0x4C) as *const usize)
+        } else {
+            let inv = *((game + 0x1D8) as *const usize);
+            if inv >= 0x10000 {
+                inv
+            } else {
+                0
+            }
+        };
+        if dlg < 0x10000 {
+            return DialogAnchor {
+                state,
+                ..Default::default()
+            };
+        }
+        let root = *((dlg + OFF_DLG_LAYOUT_OBJ) as *const usize);
+        let mut best_rect: Option<[f32; 4]> = None;
+        let mut info_rect: Option<[f32; 4]> = None;
+        let mut diag: Vec<String> = Vec::new();
+        let mut visited = 0usize;
+        if root >= 0x10000 {
+            walk_layout_tree(root, ds, 0, &mut visited, &mut best_rect, &mut info_rect, &mut diag);
+        }
+        // One-shot diagnostic log per (state, dlg) so exact live UI rects are visible.
+        static LAST_LAYOUT_KEY: AtomicUsize = AtomicUsize::new(0);
+        let key = dlg ^ ((state as usize) << 1) ^ ((ds[0] as usize) << 3);
+        if LAST_LAYOUT_KEY.swap(key, Ordering::Relaxed) != key {
+            crate::log_line(&format!(
+                "UiLayoutDiag: state=0x{state:X} dlg=0x{dlg:X} root=0x{root:X} ds=({:.0},{:.0}) rect={:?} info={:?} nodes=[{}]",
+                ds[0],
+                ds[1],
+                best_rect.map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32]),
+                info_rect.map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32]),
+                diag.join(" | ")
+            ));
+        }
+        DialogAnchor {
+            state,
+            rect: best_rect,
+            info_rect,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkerSkillRow {
+    pub index: usize,
+    pub name: String,
+    pub zh: String,
+    pub value: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectedWorkerInfo {
+    pub ptr: usize,
+    pub idx: i32,
+    pub total: usize,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub satiety: f32,
+    pub base_dmg: f32,
+    pub skills: Vec<WorkerSkillRow>,
+}
+
+fn is_valid_live_worker(ptr: usize) -> bool {
+    let Some((wp, wc)) = live_workers_slice() else {
+        return false;
+    };
+    for i in 0..wc {
+        let w = unsafe { *wp.add(i) };
+        if w as usize == ptr {
+            return unsafe { *((ptr + OFF_WORKER_ACTIVE) as *const u8) } != 0;
+        }
+    }
+    false
+}
+
+/// Reads the currently selected dwarf in `CharInvDialog` (`Game+0x4C`, `state==0x0A`)
+/// along with live HP/MaxHP/Satiety/Damage and Skills (`Worker+0x880`).
+pub fn read_selected_charinv_worker() -> Option<SelectedWorkerInfo> {
+    let base = exe_base();
+    if base == 0 {
+        return None;
+    }
+    unsafe {
+        let game = *((base + RVA_GAME_PTR_GLOBAL) as *const usize);
+        if game < 0x10000 {
+            return None;
+        }
+        if *((game + 0xF0) as *const i32) != 0x0A {
+            return None;
+        }
+        let ch = *((game + 0x4C) as *const usize);
+        if ch < 0x10000 {
+            return None;
+        }
+        let idx = *((ch + OFF_CHARINV_SEL_IDX) as *const i32);
+        let begin = *((ch + OFF_CHARINV_WORKERS_BEGIN) as *const usize);
+        let end = *((ch + OFF_CHARINV_WORKERS_END) as *const usize);
+        if begin < 0x10000 || end <= begin || (end - begin) % 4 != 0 {
+            return None;
+        }
+        let total = (end - begin) / 4;
+        if idx < 0 || (idx as usize) >= total || total > 256 {
+            return None;
+        }
+        let wa = *((begin + (idx as usize) * 4) as *const usize);
+        if wa < 0x10000 || *((wa + OFF_WORKER_ACTIVE) as *const u8) == 0 {
+            return None;
+        }
+        let cget: CryptedF32GetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
+        let hp = cget((wa + OFF_WORKER_HEALT_ENC) as *const c_void);
+        let max_hp = cget((wa + OFF_WORKER_HEALT_MAX_ENC) as *const c_void);
+        let satiety = cget((wa + OFF_WORKER_SATIETY_ENC) as *const c_void);
+        let base_dmg = *((wa + OFF_WORKER_BASE_DAMAGE) as *const f32);
+        if !hp.is_finite() || !max_hp.is_finite() || max_hp <= 0.0 || max_hp > 100_000.0 {
+            return None;
+        }
+
+        let mut skills = Vec::new();
+        let sb = *((wa + OFF_WORKER_SKILLS + OFF_SKILLS_BEGIN) as *const usize);
+        let se = *((wa + OFF_WORKER_SKILLS + OFF_SKILLS_END) as *const usize);
+        if sb >= 0x10000 && se > sb && (se - sb) % SKILL_ITEM_STRIDE == 0 {
+            let scnt = ((se - sb) / SKILL_ITEM_STRIDE).min(32);
+            for si in 0..scnt {
+                let entry = sb + si * SKILL_ITEM_STRIDE;
+                let sdesc = *(entry as *const usize);
+                if sdesc < 0x10000 {
+                    continue;
+                }
+                let raw = read_msvc_string(sdesc + OFF_SKILL_DESC_NAME).unwrap_or_default();
+                let zh_s = skill_zh_name(&raw);
+                let zh = if !zh_s.is_empty() {
+                    zh_s.to_string()
+                } else if !raw.is_empty() {
+                    raw.clone()
+                } else {
+                    format!("技能#{si}")
+                };
+                let val = cget((entry + 0x04) as *const c_void);
+                let clamped = if val.is_finite() { val.clamp(0.0, 999.0) } else { 0.0 };
+                skills.push(WorkerSkillRow {
+                    index: si,
+                    name: raw,
+                    zh,
+                    value: clamped,
+                });
+            }
+        }
+
+        Some(SelectedWorkerInfo {
+            ptr: wa,
+            idx,
+            total,
+            hp,
+            max_hp,
+            satiety: if satiety.is_finite() { satiety } else { 0.0 },
+            base_dmg: if base_dmg.is_finite() { base_dmg } else { 0.0 },
+            skills,
+        })
+    }
+}
+
+pub fn set_worker_hp(worker_ptr: usize, target_hp: f32, also_set_max: bool) -> Result<String, String> {
+    if !is_valid_live_worker(worker_ptr) {
+        return Err("矮人指针已失效，请重新点选".to_string());
+    }
+    let val = target_hp.clamp(1.0, 9999.0);
+    let base = exe_base();
+    unsafe {
+        let cget: CryptedF32GetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
+        let cset: CryptedF32SetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
+        let before = cget((worker_ptr + OFF_WORKER_HEALT_ENC) as *const c_void);
+        let mx = cget((worker_ptr + OFF_WORKER_HEALT_MAX_ENC) as *const c_void);
+        if also_set_max {
+            cset((worker_ptr + OFF_WORKER_HEALT_MAX_ENC) as *mut c_void, val);
+            cset((worker_ptr + OFF_WORKER_HEALT_ENC) as *mut c_void, val);
+            Ok(format!("该角色血量+上限：{before:.0}/{mx:.0} → {val:.0}/{val:.0}"))
+        } else {
+            let clamped = val.min(mx.max(1.0));
+            cset((worker_ptr + OFF_WORKER_HEALT_ENC) as *mut c_void, clamped);
+            Ok(format!("该角色血量：{before:.0} → {clamped:.0}/{mx:.0}"))
+        }
+    }
+}
+
+pub fn set_worker_satiety(worker_ptr: usize, target: f32) -> Result<String, String> {
+    if !is_valid_live_worker(worker_ptr) {
+        return Err("矮人指针已失效，请重新点选".to_string());
+    }
+    let val = target.clamp(0.0, 100.0);
+    let base = exe_base();
+    unsafe {
+        let cget: CryptedF32GetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
+        let cset: CryptedF32SetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
+        let before = cget((worker_ptr + OFF_WORKER_SATIETY_ENC) as *const c_void);
+        cset((worker_ptr + OFF_WORKER_SATIETY_ENC) as *mut c_void, val);
+        Ok(format!("该角色饥饿：{before:.0} → {val:.0}"))
+    }
+}
+
+pub fn set_worker_skill(worker_ptr: usize, skill_idx: usize, target: f32) -> Result<String, String> {
+    if !is_valid_live_worker(worker_ptr) {
+        return Err("矮人指针已失效，请重新点选".to_string());
+    }
+    let val = target.clamp(0.0, 100.0);
+    let base = exe_base();
+    unsafe {
+        let sb = *((worker_ptr + OFF_WORKER_SKILLS + OFF_SKILLS_BEGIN) as *const usize);
+        let se = *((worker_ptr + OFF_WORKER_SKILLS + OFF_SKILLS_END) as *const usize);
+        if sb < 0x10000 || se <= sb || (se - sb) % SKILL_ITEM_STRIDE != 0 {
+            return Err("未找到该角色的技能表".to_string());
+        }
+        let scnt = (se - sb) / SKILL_ITEM_STRIDE;
+        if skill_idx >= scnt {
+            return Err("技能索引越界".to_string());
+        }
+        let entry = sb + skill_idx * SKILL_ITEM_STRIDE;
+        let sdesc = *(entry as *const usize);
+        let raw = if sdesc >= 0x10000 {
+            read_msvc_string(sdesc + OFF_SKILL_DESC_NAME).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let zh = skill_zh_name(&raw);
+        let label = if !zh.is_empty() { zh } else if !raw.is_empty() { raw.as_str() } else { "技能" };
+        let cget: CryptedF32GetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
+        let cset: CryptedF32SetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
+        let before = cget((entry + 0x04) as *const c_void);
+        cset((entry + 0x04) as *mut c_void, val);
+        Ok(format!("{label}熟练度：{before:.0} → {val:.0}"))
+    }
+}
+
+pub fn set_worker_all_skills(worker_ptr: usize, delta_or_set: Option<f32>, set_val: f32) -> Result<String, String> {
+    if !is_valid_live_worker(worker_ptr) {
+        return Err("矮人指针已失效，请重新点选".to_string());
+    }
+    let base = exe_base();
+    unsafe {
+        let sb = *((worker_ptr + OFF_WORKER_SKILLS + OFF_SKILLS_BEGIN) as *const usize);
+        let se = *((worker_ptr + OFF_WORKER_SKILLS + OFF_SKILLS_END) as *const usize);
+        if sb < 0x10000 || se <= sb || (se - sb) % SKILL_ITEM_STRIDE != 0 {
+            return Err("未找到该角色的技能表".to_string());
+        }
+        let scnt = ((se - sb) / SKILL_ITEM_STRIDE).min(32);
+        let cget: CryptedF32GetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
+        let cset: CryptedF32SetFn =
+            std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
+        let mut updated = 0usize;
+        for si in 0..scnt {
+            let entry = sb + si * SKILL_ITEM_STRIDE;
+            if *(entry as *const usize) < 0x10000 {
+                continue;
+            }
+            let cur = cget((entry + 0x04) as *const c_void);
+            let next = match delta_or_set {
+                Some(d) => (cur + d).clamp(0.0, 100.0),
+                None => set_val.clamp(0.0, 100.0),
+            };
+            cset((entry + 0x04) as *mut c_void, next);
+            updated += 1;
+        }
+        if let Some(d) = delta_or_set {
+            Ok(format!("该角色全部 {updated} 项技能已 +{d:.0}（上限 100）"))
+        } else {
+            Ok(format!("该角色全部 {updated} 项技能已设为 {set_val:.0}"))
+        }
     }
 }
 

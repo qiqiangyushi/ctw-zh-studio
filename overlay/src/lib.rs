@@ -25,15 +25,16 @@ use hudhook::{Hudhook, ImguiRenderLoop, MessageFilter, RenderContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, VK_F8};
 
 use crate::game_api::{
-    add_exp, install_game_hooks, note_render_tick, read_daytime, read_game_speed,
-    read_monsters_count, read_selected_dialog_item, read_shelter_bounds, read_warehouse_summary,
-    read_workers_hp_summary,
-    read_world_mouse_pos, read_world_mouse_tile, restore_all_monsters_hp, search_warehouse_items, set_all_items_count, set_all_monsters_hp_one,
-    set_all_workers_damage, set_all_workers_hp, set_all_workers_satiety, set_day_or_night,
-    set_draw_houses_debug, set_game_speed, set_mana, set_single_item_count,
-    spawn_monsters_near_shelter, ResourceItemRow, ShelterBounds, SpawnMode, DIG_MANA_BLOCK_COUNT, DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE,
-    GOD_BLOCK_COUNT, GOD_MODE_DWARVES, LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL,
-    PORTAL_BLOCK_COUNT,
+    add_exp, install_game_hooks, note_render_tick, read_active_dialog_anchor, read_daytime,
+    read_game_speed, read_monsters_count, read_selected_charinv_worker, read_selected_dialog_item,
+    read_shelter_bounds, read_warehouse_summary, read_workers_hp_summary, read_world_mouse_pos,
+    read_world_mouse_tile, restore_all_monsters_hp, search_warehouse_items, set_all_items_count,
+    set_all_monsters_hp_one, set_all_workers_damage, set_all_workers_hp, set_all_workers_satiety,
+    set_day_or_night, set_draw_houses_debug, set_game_speed, set_mana, set_single_item_count,
+    set_worker_all_skills, set_worker_hp, set_worker_satiety, set_worker_skill,
+    spawn_monsters_near_shelter, ResourceItemRow, ShelterBounds, SpawnMode, DIG_MANA_BLOCK_COUNT,
+    DIG_REFILL_COUNT, FREEZE_DAYTIME, FREE_DIG_MACHINE, GOD_BLOCK_COUNT, GOD_MODE_DWARVES,
+    LOCK_PORTALS, OHK_HIT_COUNT, ONE_HIT_KILL, PORTAL_BLOCK_COUNT,
 };
 use crate::ai_bridge::{BridgeMode, BridgeState};
 use crate::guide::{GuideState, SECTION_TITLES};
@@ -399,7 +400,11 @@ struct OverlayApp {
     item_bar_pos: Option<[f32; 2]>,
     item_bar_dragging: bool,
     item_bar_drag_off: [f32; 2],
+    char_panel_pos: Option<[f32; 2]>,
+    char_panel_dragging: bool,
+    char_panel_drag_off: [f32; 2],
     last_logged_sel_id: Option<(i32, &'static str)>,
+    last_logged_worker_ptr: usize,
     hover_bar_text: String,
     last_hover_world: Option<String>,
     locked_world_state: Option<String>,
@@ -491,7 +496,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.228 就绪（修复物品名偏移 +0x5C，问号(i)左侧增减条与中文搜索生效）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.229 就绪（实时UI坐标自适应 + 角色右侧血量/饥饿/技能熟练度修改）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -501,10 +506,14 @@ impl OverlayApp {
             ai_fab_drag_off: [0.0, 0.0],
             ai_fab_tex: None,
             ai_theme_idx: load_ai_theme(),
-            item_bar_pos: load_item_bar_pos(),
+            item_bar_pos: None,
             item_bar_dragging: false,
             item_bar_drag_off: [0.0, 0.0],
+            char_panel_pos: None,
+            char_panel_dragging: false,
+            char_panel_drag_off: [0.0, 0.0],
             last_logged_sel_id: None,
+            last_logged_worker_ptr: 0,
             hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
             last_hover_world: None,
             locked_world_state: None,
@@ -1037,13 +1046,19 @@ impl OverlayApp {
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
 
-    /// 选中物品后，紧贴底部 (i) 按钮左侧出现的紧凑数量增减胶囊条（同步 4 套主题，中键拖动记忆位置）。
+    /// 选中物品后，在「作坊/仓库」或「商店」的 (i) 按钮左侧出现的紧凑增减胶囊条
+    /// （优先读取游戏 engLayoutObject 实时坐标，自适应任意分辨率/DPI/窗口化；装备界面整合到右侧角色面板）。
     fn draw_selected_item_bar(&mut self, ui: &Ui) {
         let Some(item) = read_selected_dialog_item() else {
             self.item_bar_dragging = false;
             self.last_logged_sel_id = None;
             return;
         };
+        if item.source == "装备" {
+            // In CharInvDialog there is no bottom (i) button — handled cleanly inside draw_char_editor_panel.
+            self.item_bar_dragging = false;
+            return;
+        }
         let key = (item.id, item.source);
         if self.last_logged_sel_id != Some(key) {
             self.last_logged_sel_id = Some(key);
@@ -1054,13 +1069,25 @@ impl OverlayApp {
         }
 
         let ds = ui.io().display_size;
-        let bar_w = 248.0f32;
-        let bar_h = 34.0f32;
+        let scale = (ds[1] / 1440.0).clamp(0.65, 1.5);
+        let bar_w = (248.0 * scale).round().clamp(196.0, 320.0);
+        let bar_h = (34.0 * scale).round().clamp(28.0, 46.0);
         let max_x = (ds[0] - bar_w - 4.0).max(4.0);
         let max_y = (ds[1] - bar_h - 4.0).max(4.0);
-        // Verified from user 2560x1440 screenshot: round gold (i) button left edge = 0.6697*w, center_y = 0.8590*h.
-        let def_x = (ds[0] * 0.666 - bar_w).clamp(4.0, max_x);
-        let def_y = (ds[1] * 0.859 - bar_h * 0.5).clamp(4.0, max_y);
+        let anchor = read_active_dialog_anchor(ds);
+        let (def_x, def_y) = if let Some(ir) = anchor.info_rect {
+            (ir[0] - bar_w - 6.0 * scale, (ir[1] + ir[3]) * 0.5 - bar_h * 0.5)
+        } else if let Some(dr) = anchor.rect {
+            // Inside active dialog's bottom info bar, relative to its live width/height.
+            let dw = dr[2] - dr[0];
+            let dh = dr[3] - dr[1];
+            (dr[0] + dw * 0.58 - bar_w, dr[1] + dh * 0.905 - bar_h * 0.5)
+        } else {
+            // Height-scaled centered dialog fallback (resolution/aspect-ratio independent).
+            let half_h = ds[1] * 0.5;
+            let cx = ds[0] * 0.5;
+            (cx + 0.295 * ds[1] - bar_w, half_h + 0.359 * ds[1] - bar_h * 0.5)
+        };
         let mut pos = self.item_bar_pos.unwrap_or([def_x, def_y]);
         pos[0] = pos[0].clamp(4.0, max_x);
         pos[1] = pos[1].clamp(4.0, max_y);
@@ -1157,6 +1184,242 @@ impl OverlayApp {
             self.report(r);
             self.item_results_frame = 0;
             self.warehouse_cache_frame = 0;
+        }
+    }
+
+    /// 角色/装备界面（CharInvDialog）右侧停靠的紧凑修改面板：血量 / 饥饿 / 技能熟练度 / 当前选中装备数量。
+    /// 优先贴合游戏 `engLayoutObject` 实时右边界，未命中时按视口高度等比居中回退，适配任意分辨率与设备。
+    fn draw_char_editor_panel(&mut self, ui: &Ui) {
+        let Some(w) = read_selected_charinv_worker() else {
+            self.char_panel_dragging = false;
+            self.last_logged_worker_ptr = 0;
+            return;
+        };
+        if self.last_logged_worker_ptr != w.ptr {
+            self.last_logged_worker_ptr = w.ptr;
+            log_line(&format!(
+                "CharEditor: worker=0x{:X} #{}/{} hp={:.0}/{:.0} sat={:.0} skills={}",
+                w.ptr,
+                w.idx + 1,
+                w.total,
+                w.hp,
+                w.max_hp,
+                w.satiety,
+                w.skills.len()
+            ));
+        }
+        let sel_item = read_selected_dialog_item().filter(|it| it.source == "装备");
+
+        let ds = ui.io().display_size;
+        let scale = (ds[1] / 1440.0).clamp(0.65, 1.45);
+        let panel_w = (310.0 * scale).round().clamp(240.0, 380.0);
+        let anchor = read_active_dialog_anchor(ds);
+        let (def_x, def_y) = if let Some(dr) = anchor.rect {
+            (dr[2] + 10.0 * scale, dr[1] + 28.0 * scale)
+        } else {
+            // Centered height-scaled CharInvDialog right edge fallback (1080p/1440p/4K/ultrawide safe).
+            (ds[0] * 0.5 + 0.312 * ds[1], ds[1] * 0.5 - 0.39 * ds[1])
+        };
+        let max_x = (ds[0] - panel_w - 6.0).max(6.0);
+        let max_y = (ds[1] - 200.0).max(6.0);
+        let mut pos = self.char_panel_pos.unwrap_or([def_x, def_y]);
+        pos[0] = pos[0].clamp(6.0, max_x);
+        pos[1] = pos[1].clamp(6.0, max_y);
+
+        if self.char_panel_dragging {
+            if ui.is_mouse_down(imgui::MouseButton::Middle) {
+                let mp = ui.io().mouse_pos;
+                pos[0] = (mp[0] - self.char_panel_drag_off[0]).clamp(6.0, max_x);
+                pos[1] = (mp[1] - self.char_panel_drag_off[1]).clamp(6.0, max_y);
+                self.char_panel_pos = Some(pos);
+            } else {
+                self.char_panel_dragging = false;
+            }
+        }
+
+        let th = ai_theme_palette(self.ai_theme_idx);
+        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, th.win_bg);
+        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, th.border);
+        let _c_bt = ui.push_style_color(imgui::StyleColor::Button, th.clr_btn);
+        let _c_bh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.clr_hover);
+        let _c_ba = ui.push_style_color(imgui::StyleColor::ButtonActive, th.clr_hover);
+        let _c_tx = ui.push_style_color(imgui::StyleColor::Text, th.text);
+        let _c_sp = ui.push_style_color(imgui::StyleColor::Separator, th.sep);
+        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(10.0));
+        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(6.0));
+        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([10.0, 8.0]));
+        let _v_fp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 3.0]));
+        let _v_sp = ui.push_style_var(imgui::StyleVar::ItemSpacing([5.0, 4.0]));
+
+        let mut action_msg: Option<Result<String, String>> = None;
+        let mut panel_hovered = false;
+        ui.window("##ctw_char_editor_panel")
+            .position(pos, Condition::Always)
+            .size([panel_w, 0.0], Condition::Always)
+            .title_bar(false)
+            .resizable(false)
+            .scroll_bar(false)
+            .movable(false)
+            .build(|| {
+                let wp = ui.window_pos();
+                draw_4color_ribbon(ui, wp, panel_w);
+                ui.dummy([0.0, 4.0]);
+                let _hc = ui.push_style_color(imgui::StyleColor::Text, th.user_text);
+                ui.text(format!("角色快捷修改  #{}/{}", w.idx + 1, w.total));
+                drop(_hc);
+                ui.same_line();
+                let _mc = ui.push_style_color(imgui::StyleColor::Text, th.muted);
+                ui.text("(中键拖动)");
+                drop(_mc);
+                ui.separator();
+
+                // 血量
+                ui.text(format!("血量：{:.0} / {:.0}", w.hp, w.max_hp));
+                if ui.button("-10##chp_m10") {
+                    action_msg = Some(set_worker_hp(w.ptr, w.hp - 10.0, false));
+                }
+                ui.same_line();
+                if ui.button("+10##chp_p10") {
+                    action_msg = Some(set_worker_hp(w.ptr, w.hp + 10.0, false));
+                }
+                ui.same_line();
+                if ui.button("满血##chp_full") {
+                    action_msg = Some(set_worker_hp(w.ptr, w.max_hp, false));
+                }
+                for preset in [100.0f32, 200.0, 500.0, 999.0] {
+                    if preset > 100.0 {
+                        ui.same_line();
+                    }
+                    let is_999 = preset >= 999.0;
+                    let _cb = if is_999 {
+                        Some((
+                            ui.push_style_color(imgui::StyleColor::Button, th.send_btn),
+                            ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover),
+                            ui.push_style_color(imgui::StyleColor::Text, th.btn_text),
+                        ))
+                    } else {
+                        None
+                    };
+                    if ui.button(format!("{preset:.0}##chp_{preset:.0}")) {
+                        action_msg = Some(set_worker_hp(w.ptr, preset, true));
+                    }
+                    drop(_cb);
+                }
+
+                ui.separator();
+                // 饥饿
+                ui.text(format!("饥饿：{:.0} / 100", w.satiety));
+                if ui.button("-20##csat_m20") {
+                    action_msg = Some(set_worker_satiety(w.ptr, w.satiety - 20.0));
+                }
+                ui.same_line();
+                if ui.button("+20##csat_p20") {
+                    action_msg = Some(set_worker_satiety(w.ptr, w.satiety + 20.0));
+                }
+                ui.same_line();
+                let _cs = ui.push_style_color(imgui::StyleColor::Button, th.send_btn);
+                let _csh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover);
+                let _cst = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
+                if ui.button("满饱 100##csat_100") {
+                    action_msg = Some(set_worker_satiety(w.ptr, 100.0));
+                }
+                drop(_cst);
+                drop(_csh);
+                drop(_cs);
+
+                ui.separator();
+                // 技能熟练度
+                ui.text(format!("技能熟练度 ({} 项)", w.skills.len()));
+                if w.skills.is_empty() {
+                    let _mc = ui.push_style_color(imgui::StyleColor::Text, th.muted);
+                    ui.text("当前角色暂无已激活技能");
+                    drop(_mc);
+                } else {
+                    for sk in &w.skills {
+                        ui.text(format!("{}  {:.0}", sk.zh, sk.value));
+                        ui.same_line();
+                        if ui.button(format!("-10##skm_{}", sk.index)) {
+                            action_msg = Some(set_worker_skill(w.ptr, sk.index, sk.value - 10.0));
+                        }
+                        ui.same_line();
+                        if ui.button(format!("+1##sk1_{}", sk.index)) {
+                            action_msg = Some(set_worker_skill(w.ptr, sk.index, sk.value + 1.0));
+                        }
+                        ui.same_line();
+                        if ui.button(format!("+10##sk10_{}", sk.index)) {
+                            action_msg = Some(set_worker_skill(w.ptr, sk.index, sk.value + 10.0));
+                        }
+                        ui.same_line();
+                        let _cb = ui.push_style_color(imgui::StyleColor::Button, th.send_btn);
+                        let _cbh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover);
+                        let _cbt = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
+                        if ui.button(format!("100##skmax_{}", sk.index)) {
+                            action_msg = Some(set_worker_skill(w.ptr, sk.index, 100.0));
+                        }
+                        drop(_cbt);
+                        drop(_cbh);
+                        drop(_cb);
+                    }
+                    if ui.button("全部 +10##skall_p10") {
+                        action_msg = Some(set_worker_all_skills(w.ptr, Some(10.0), 100.0));
+                    }
+                    ui.same_line();
+                    let _cb = ui.push_style_color(imgui::StyleColor::Button, th.send_btn);
+                    let _cbh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover);
+                    let _cbt = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
+                    if ui.button("全部 100##skall_100") {
+                        action_msg = Some(set_worker_all_skills(w.ptr, None, 100.0));
+                    }
+                    drop(_cbt);
+                    drop(_cbh);
+                    drop(_cb);
+                }
+
+                // 选中装备/物品快捷数量
+                if let Some(ref it) = sel_item {
+                    ui.separator();
+                    let _mc = ui.push_style_color(imgui::StyleColor::Text, th.muted);
+                    ui.text(format!("当前装备：{} ({})", it.zh, it.count));
+                    drop(_mc);
+                    for (lbl, tgt) in [
+                        ("-10", (it.count - 10).max(0)),
+                        ("-1", (it.count - 1).max(0)),
+                        ("+1", (it.count + 1).min(99_999)),
+                        ("+10", (it.count + 10).min(99_999)),
+                        ("999", 999),
+                    ] {
+                        if lbl != "-10" {
+                            ui.same_line();
+                        }
+                        let is_999 = lbl == "999";
+                        let _cb = if is_999 {
+                            Some((
+                                ui.push_style_color(imgui::StyleColor::Button, th.send_btn),
+                                ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover),
+                                ui.push_style_color(imgui::StyleColor::Text, th.btn_text),
+                            ))
+                        } else {
+                            None
+                        };
+                        if ui.button(format!("{lbl}##ch_it_{lbl}")) {
+                            action_msg = Some(set_single_item_count(it.id, &it.zh, tgt));
+                        }
+                        drop(_cb);
+                    }
+                }
+                panel_hovered = ui.is_window_hovered();
+            });
+
+        if panel_hovered && ui.is_mouse_clicked(imgui::MouseButton::Middle) {
+            let mp = ui.io().mouse_pos;
+            self.char_panel_dragging = true;
+            self.char_panel_drag_off = [mp[0] - pos[0], mp[1] - pos[1]];
+        }
+        if let Some(res) = action_msg {
+            self.report(res);
+            self.workers_hp_cache_frame = 0;
+            self.warehouse_cache_frame = 0;
+            self.item_results_frame = 0;
         }
     }
 
@@ -1299,7 +1562,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.228 initialized.");
+        log_line("D3D11 ImGui overlay v0.229 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1342,10 +1605,11 @@ impl ImguiRenderLoop for OverlayApp {
             return;
         }
 
-        // 常驻科技树旁的暖铜「AI」悬浮小按钮 + 独立精简「AI 助手」聊天弹窗 + 作坊/商店选中物品快捷增减条
+        // 常驻科技树旁的暖铜「AI」悬浮小按钮 + 独立精简「AI 助手」聊天弹窗 + 作坊/商店/角色自适应面板
         self.draw_ai_fab(ui);
         self.draw_ai_window(ui);
         self.draw_selected_item_bar(ui);
+        self.draw_char_editor_panel(ui);
 
         if !self.visible {
             return;
@@ -1375,7 +1639,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.228")
+        ui.window("CTW增强 游戏内实时控制台 v0.229")
             .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
@@ -1401,7 +1665,7 @@ impl ImguiRenderLoop for OverlayApp {
                 let row_cur = ui.cursor_pos();
                 let row_w = ui.content_region_avail()[0];
                 let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
-                ui.text("▼  CTW增强 游戏内实时控制台 v0.228");
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.229");
                 drop(_tc_t);
 
                 // Far right: 4-dot theme switcher + close button ×
@@ -2063,7 +2327,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.228)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.229)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
