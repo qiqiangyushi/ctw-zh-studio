@@ -80,7 +80,7 @@ fn lookup_smart(low: &str, dict: &HashMap<String, String>) -> Option<String> {
         let p = parent.trim_start_matches('_');
         if !p.is_empty() {
             if let Some(s) = lookup_smart(p, dict) {
-                return if s.ends_with('干') { s } else { format!("{s}干") };
+                return Some(if s.ends_with('干') { s } else { format!("{s}干") });
             }
         }
     }
