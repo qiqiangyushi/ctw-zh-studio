@@ -490,7 +490,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.224 就绪（作坊/商店选中物品即显快捷增减条 + 中文搜物品）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.225 就绪（作坊/仓库/商店/装备选中物品即显快捷增减条 + 中文搜物品）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -1277,7 +1277,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.224 initialized.");
+        log_line("D3D11 ImGui overlay v0.225 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1353,7 +1353,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.224")
+        ui.window("CTW增强 游戏内实时控制台 v0.225")
             .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
@@ -1379,7 +1379,7 @@ impl ImguiRenderLoop for OverlayApp {
                 let row_cur = ui.cursor_pos();
                 let row_w = ui.content_region_avail()[0];
                 let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
-                ui.text("▼  CTW增强 游戏内实时控制台 v0.224");
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.225");
                 drop(_tc_t);
 
                 // Far right: 4-dot theme switcher + close button ×
@@ -2041,7 +2041,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.224)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.225)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

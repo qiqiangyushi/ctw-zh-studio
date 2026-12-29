@@ -884,7 +884,8 @@ pub struct SelectedDialogItem {
     pub source: &'static str,
 }
 
-/// Reads the currently selected item in `ShopDialog` (`Game+0x1C4` when `state==5`)
+/// Reads the currently selected item in `ShopDialog` (`Game+0x1C4`, `state==5`),
+/// `CharInvDialog` (`Game+0x4C`, `state==10`, `res_id` at `+0x158`),
 /// or `InventoryDialog` (`Game+0x1D8`, `res_id` at `+0x15C`), byte-verified via PDB.
 pub fn read_selected_dialog_item() -> Option<SelectedDialogItem> {
     let base = exe_base();
@@ -921,7 +922,18 @@ pub fn read_selected_dialog_item() -> Option<SelectedDialogItem> {
             }
         }
 
-        // 2. InventoryDialog (Game::IsInventoryDialogOpen 0x00449770 / FillingCraftTable 0x004E0571)
+        // 2. CharInvDialog (装备界面: Game::ShowCharInvDialog 0x00457CEA / OnEvent 0x00331442)
+        if found.is_none() && *((game + 0xF0) as *const i32) == 0x0A {
+            let ch = *((game + 0x4C) as *const usize);
+            if ch >= 0x10000 {
+                let rid = *((ch + 0x158) as *const i32);
+                if rid >= 0 && (rid as usize) < res_count {
+                    found = Some((rid, "装备"));
+                }
+            }
+        }
+
+        // 3. InventoryDialog (Game::IsInventoryDialogOpen 0x00449770 / FillingCraftTable 0x004E0571)
         if found.is_none() {
             let inv = *((game + 0x1D8) as *const usize);
             if inv >= 0x10000 {
