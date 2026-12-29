@@ -109,6 +109,171 @@ fn save_fab_pos(pos: [f32; 2]) {
     );
 }
 
+fn load_ai_theme() -> u8 {
+    std::fs::read_to_string(cfg_path().with_file_name("ai_theme.txt"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|v| v % 4)
+        .unwrap_or(1) // default: U2 深空星曜四色流光
+}
+
+fn save_ai_theme(idx: u8) {
+    let _ = std::fs::write(
+        cfg_path().with_file_name("ai_theme.txt"),
+        format!("{}\n", idx % 4),
+    );
+}
+
+struct AiThemePalette {
+    name: &'static str,
+    ribbon: bool,
+    win_bg: [f32; 4],
+    border: [f32; 4],
+    title_bg: [f32; 4],
+    title_active: [f32; 4],
+    child_bg: [f32; 4],
+    frame_bg: [f32; 4],
+    frame_hover: [f32; 4],
+    frame_active: [f32; 4],
+    text: [f32; 4],
+    muted: [f32; 4],
+    user_text: [f32; 4],
+    hover_text: [f32; 4],
+    sep: [f32; 4],
+    rec_btn: [f32; 4],
+    rec_hover: [f32; 4],
+    shot_btn: [f32; 4],
+    shot_hover: [f32; 4],
+    send_btn: [f32; 4],
+    send_hover: [f32; 4],
+    clr_btn: [f32; 4],
+    clr_hover: [f32; 4],
+    clr_text: [f32; 4],
+    btn_text: [f32; 4],
+    dot_ring: [f32; 4],
+}
+
+fn ai_theme_palette(idx: u8) -> AiThemePalette {
+    match idx % 4 {
+        // U1 · 流光极简浅玻璃
+        0 => AiThemePalette {
+            name: "U1 浅白流光",
+            ribbon: true,
+            win_bg: [0.97, 0.98, 0.99, 0.96],
+            border: [0.80, 0.84, 0.91, 1.0],
+            title_bg: [0.93, 0.95, 0.98, 1.0],
+            title_active: [0.90, 0.93, 0.98, 1.0],
+            child_bg: [0.94, 0.96, 0.99, 1.0],
+            frame_bg: [1.0, 1.0, 1.0, 1.0],
+            frame_hover: [0.92, 0.95, 1.0, 1.0],
+            frame_active: [0.87, 0.92, 0.99, 1.0],
+            text: [0.12, 0.16, 0.24, 1.0],
+            muted: [0.46, 0.51, 0.60, 1.0],
+            user_text: [0.18, 0.44, 0.86, 1.0],
+            hover_text: [0.24, 0.34, 0.48, 1.0],
+            sep: [0.82, 0.86, 0.92, 1.0],
+            rec_btn: [0.20, 0.66, 0.33, 1.0],
+            rec_hover: [0.25, 0.72, 0.38, 1.0],
+            shot_btn: [0.26, 0.52, 0.96, 1.0],
+            shot_hover: [0.34, 0.58, 0.98, 1.0],
+            send_btn: [0.26, 0.52, 0.96, 1.0],
+            send_hover: [0.34, 0.58, 0.98, 1.0],
+            clr_btn: [0.92, 0.94, 0.97, 1.0],
+            clr_hover: [0.85, 0.89, 0.95, 1.0],
+            clr_text: [0.25, 0.30, 0.40, 1.0],
+            btn_text: [1.0, 1.0, 1.0, 1.0],
+            dot_ring: [0.18, 0.44, 0.86, 1.0],
+        },
+        // U2 · 深空星曜四色流光（默认）
+        1 => AiThemePalette {
+            name: "U2 深空星曜",
+            ribbon: true,
+            win_bg: [0.07, 0.09, 0.14, 0.95],
+            border: [0.27, 0.34, 0.46, 0.92],
+            title_bg: [0.09, 0.12, 0.18, 1.0],
+            title_active: [0.11, 0.15, 0.23, 1.0],
+            child_bg: [0.05, 0.06, 0.10, 0.98],
+            frame_bg: [0.10, 0.13, 0.20, 1.0],
+            frame_hover: [0.15, 0.19, 0.28, 1.0],
+            frame_active: [0.18, 0.24, 0.35, 1.0],
+            text: [0.88, 0.91, 0.96, 1.0],
+            muted: [0.54, 0.60, 0.70, 1.0],
+            user_text: [0.46, 0.74, 1.0, 1.0],
+            hover_text: [0.69, 0.78, 0.90, 1.0],
+            sep: [0.20, 0.25, 0.35, 1.0],
+            rec_btn: [0.14, 0.52, 0.29, 1.0],
+            rec_hover: [0.18, 0.60, 0.35, 1.0],
+            shot_btn: [0.18, 0.40, 0.82, 1.0],
+            shot_hover: [0.24, 0.48, 0.92, 1.0],
+            send_btn: [0.26, 0.52, 0.96, 1.0],
+            send_hover: [0.34, 0.60, 0.98, 1.0],
+            clr_btn: [0.14, 0.17, 0.24, 1.0],
+            clr_hover: [0.21, 0.25, 0.34, 1.0],
+            clr_text: [0.78, 0.83, 0.91, 1.0],
+            btn_text: [0.97, 0.99, 1.0, 1.0],
+            dot_ring: [0.95, 0.97, 1.0, 0.95],
+        },
+        // U3 · 香槟金游戏羊皮
+        2 => AiThemePalette {
+            name: "U3 香槟羊皮",
+            ribbon: false,
+            win_bg: [0.98, 0.96, 0.91, 0.96],
+            border: [0.75, 0.67, 0.45, 1.0],
+            title_bg: [0.92, 0.88, 0.76, 1.0],
+            title_active: [0.89, 0.84, 0.70, 1.0],
+            child_bg: [0.96, 0.93, 0.87, 1.0],
+            frame_bg: [1.0, 0.99, 0.97, 1.0],
+            frame_hover: [0.95, 0.92, 0.84, 1.0],
+            frame_active: [0.91, 0.87, 0.77, 1.0],
+            text: [0.24, 0.19, 0.10, 1.0],
+            muted: [0.54, 0.47, 0.34, 1.0],
+            user_text: [0.18, 0.42, 0.74, 1.0],
+            hover_text: [0.42, 0.33, 0.19, 1.0],
+            sep: [0.82, 0.75, 0.58, 1.0],
+            rec_btn: [0.23, 0.60, 0.29, 1.0],
+            rec_hover: [0.28, 0.67, 0.35, 1.0],
+            shot_btn: [0.89, 0.52, 0.16, 1.0],
+            shot_hover: [0.95, 0.58, 0.22, 1.0],
+            send_btn: [0.26, 0.52, 0.92, 1.0],
+            send_hover: [0.34, 0.58, 0.96, 1.0],
+            clr_btn: [0.92, 0.88, 0.78, 1.0],
+            clr_hover: [0.86, 0.81, 0.68, 1.0],
+            clr_text: [0.36, 0.29, 0.17, 1.0],
+            btn_text: [1.0, 1.0, 1.0, 1.0],
+            dot_ring: [0.48, 0.36, 0.14, 1.0],
+        },
+        // U4 · 深海琉璃 HUD（通透半透明）
+        _ => AiThemePalette {
+            name: "U4 深海琉璃",
+            ribbon: true,
+            win_bg: [0.05, 0.11, 0.19, 0.80],
+            border: [0.36, 0.70, 0.93, 0.78],
+            title_bg: [0.07, 0.15, 0.26, 0.86],
+            title_active: [0.08, 0.18, 0.31, 0.90],
+            child_bg: [0.04, 0.09, 0.15, 0.72],
+            frame_bg: [0.06, 0.13, 0.23, 0.84],
+            frame_hover: [0.10, 0.20, 0.33, 0.90],
+            frame_active: [0.13, 0.25, 0.40, 0.94],
+            text: [0.90, 0.96, 1.0, 1.0],
+            muted: [0.60, 0.75, 0.86, 1.0],
+            user_text: [0.52, 0.84, 1.0, 1.0],
+            hover_text: [0.72, 0.88, 0.99, 1.0],
+            sep: [0.27, 0.53, 0.74, 0.55],
+            rec_btn: [0.11, 0.58, 0.42, 0.92],
+            rec_hover: [0.16, 0.67, 0.50, 0.96],
+            shot_btn: [0.85, 0.54, 0.13, 0.92],
+            shot_hover: [0.94, 0.62, 0.18, 0.96],
+            send_btn: [0.22, 0.58, 0.97, 0.95],
+            send_hover: [0.30, 0.65, 1.0, 0.98],
+            clr_btn: [0.10, 0.21, 0.34, 0.86],
+            clr_hover: [0.16, 0.29, 0.45, 0.92],
+            clr_text: [0.82, 0.91, 0.99, 1.0],
+            btn_text: [0.98, 1.0, 1.0, 1.0],
+            dot_ring: [0.48, 0.86, 1.0, 1.0],
+        },
+    }
+}
+
 pub(crate) fn log_line(msg: &str) {
     let _g = LOG_LOCK.lock();
     if let Ok(mut f) = OpenOptions::new()
@@ -142,6 +307,7 @@ struct OverlayApp {
     ai_fab_dragging: bool,
     ai_fab_drag_off: [f32; 2],
     ai_fab_tex: Option<imgui::TextureId>,
+    ai_theme_idx: u8,
     hover_bar_text: String,
     last_hover_world: Option<String>,
     locked_world_state: Option<String>,
@@ -233,7 +399,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.221 就绪（现代潮流 AI 星芒玻璃圆徽章 + 全量中文悬停 + 智能寻敌）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.222 就绪（G4-W 暖金珠核四色徽章 + 4套可切换 AI 界面）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -242,6 +408,7 @@ impl OverlayApp {
             ai_fab_dragging: false,
             ai_fab_drag_off: [0.0, 0.0],
             ai_fab_tex: None,
+            ai_theme_idx: load_ai_theme(),
             hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
             last_hover_world: None,
             locked_world_state: None,
@@ -468,9 +635,22 @@ impl OverlayApp {
         let def_x = (ds[0] - win_w - 108.0).max(20.0);
         let def_y = 108.0f32.min((ds[1] - win_h - 20.0).max(20.0));
 
-        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.11, 0.09, 0.07, 0.96]);
-        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.76, 0.50, 0.20, 0.95]);
-        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
+        let th = ai_theme_palette(self.ai_theme_idx);
+        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, th.win_bg);
+        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, th.border);
+        let _c_tb = ui.push_style_color(imgui::StyleColor::TitleBg, th.title_bg);
+        let _c_ta = ui.push_style_color(imgui::StyleColor::TitleBgActive, th.title_active);
+        let _c_tc = ui.push_style_color(imgui::StyleColor::TitleBgCollapsed, th.title_bg);
+        let _c_cb_bg = ui.push_style_color(imgui::StyleColor::ChildBg, th.child_bg);
+        let _c_fb = ui.push_style_color(imgui::StyleColor::FrameBg, th.frame_bg);
+        let _c_fh = ui.push_style_color(imgui::StyleColor::FrameBgHovered, th.frame_hover);
+        let _c_fa = ui.push_style_color(imgui::StyleColor::FrameBgActive, th.frame_active);
+        let _c_tx = ui.push_style_color(imgui::StyleColor::Text, th.text);
+        let _c_td = ui.push_style_color(imgui::StyleColor::TextDisabled, th.muted);
+        let _c_sp = ui.push_style_color(imgui::StyleColor::Separator, th.sep);
+        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(14.0));
+        let _v_cr = ui.push_style_var(imgui::StyleVar::ChildRounding(10.0));
+        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(8.0));
         let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([14.0, 12.0]));
 
         // 顶部悬停栏：鼠标在游戏世界(!want_capture_mouse)时每 100ms 实时刷新；
@@ -496,20 +676,54 @@ impl OverlayApp {
             .position([def_x, def_y], Condition::FirstUseEver)
             .size([win_w, win_h], Condition::FirstUseEver)
             .build(|| {
+                // Top 4-color Google-spectrum accent ribbon inside panel (blue -> green -> yellow -> red)
+                let wp = ui.window_pos();
+                let ws_sz = ui.window_size();
+                if th.ribbon {
+                    let dl = ui.get_window_draw_list();
+                    let ry = wp[1] + 2.0;
+                    let rx0 = wp[0] + 14.0;
+                    let rx1 = wp[0] + ws_sz[0] - 14.0;
+                    let seg = (rx1 - rx0) * 0.25;
+                    let rcols: [[f32; 4]; 4] = [
+                        [0.26, 0.52, 0.96, 1.0],
+                        [0.20, 0.66, 0.33, 1.0],
+                        [0.98, 0.74, 0.02, 1.0],
+                        [0.92, 0.26, 0.21, 1.0],
+                    ];
+                    for (ci, cc) in rcols.iter().enumerate() {
+                        let sx = rx0 + seg * ci as f32;
+                        dl.add_rect([sx, ry], [sx + seg + 0.5, ry + 3.5], *cc)
+                            .filled(true)
+                            .build();
+                    }
+                }
+
                 let has_draft = !self.ai_bridge.query.trim().is_empty();
-                let (voice_lbl, vcol) = if self.ai_bridge.recording {
-                    ("● 停止识别(B)", [0.78, 0.18, 0.16, 1.0])
+                let (voice_lbl, vcol, vhcol) = if self.ai_bridge.recording {
+                    (
+                        "● 停止识别(B)",
+                        [0.86, 0.24, 0.20, 1.0],
+                        [0.94, 0.32, 0.27, 1.0],
+                    )
                 } else if self.ai_bridge.busy {
                     // busy 时顶部键不再显示成可发送状态
-                    ("处理中…", [0.45, 0.40, 0.34, 1.0])
+                    ("处理中…", th.clr_btn, th.clr_hover)
                 } else if has_draft {
-                    ("发送草稿(B/回车)", [0.72, 0.44, 0.10, 1.0])
+                    (
+                        "发送草稿(B/回车)",
+                        [0.90, 0.54, 0.14, 1.0],
+                        [0.96, 0.62, 0.22, 1.0],
+                    )
                 } else {
-                    ("录音(B)", [0.24, 0.42, 0.28, 1.0])
+                    ("●  录音(B)", th.rec_btn, th.rec_hover)
                 };
-                let main_w = (ui.content_region_avail()[0] - 10.0) * 0.68;
+                let main_w = (ui.content_region_avail()[0] - 10.0) * 0.66;
                 let _cv = ui.push_style_color(imgui::StyleColor::Button, vcol);
-                if ui.button_with_size(voice_lbl, [main_w, 38.0]) {
+                let _cvh = ui.push_style_color(imgui::StyleColor::ButtonHovered, vhcol);
+                let _cva = ui.push_style_color(imgui::StyleColor::ButtonActive, vhcol);
+                let _cvt = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
+                if ui.button_with_size(voice_lbl, [main_w, 36.0]) {
                     if self.ai_bridge.recording {
                         self.ai_bridge.trigger(BridgeMode::VoiceStopStt, String::new());
                     } else if !self.ai_bridge.busy {
@@ -527,15 +741,21 @@ impl OverlayApp {
                         // busy：点击不重复入队
                     }
                 }
+                drop(_cvt);
+                drop(_cva);
+                drop(_cvh);
                 drop(_cv);
                 ui.same_line();
-                let _cb = ui.push_style_color(imgui::StyleColor::Button, [0.72, 0.36, 0.08, 1.0]);
+                let _cb = ui.push_style_color(imgui::StyleColor::Button, th.shot_btn);
+                let _cbh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.shot_hover);
+                let _cba = ui.push_style_color(imgui::StyleColor::ButtonActive, th.shot_hover);
+                let _cbt = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
                 let scr_lbl = if self.ai_bridge.busy {
                     "分析中…"
                 } else {
                     "截屏问"
                 };
-                if ui.button_with_size(scr_lbl, [-1.0, 38.0]) {
+                if ui.button_with_size(scr_lbl, [-1.0, 36.0]) {
                     let q = self.ai_bridge.query.clone();
                     let ws = self
                         .locked_world_state
@@ -543,9 +763,12 @@ impl OverlayApp {
                         .or_else(world_state::capture_snapshot_json);
                     self.ai_bridge.trigger_with_world_state(BridgeMode::AskScreen, q, ws);
                 }
+                drop(_cbt);
+                drop(_cba);
+                drop(_cbh);
                 drop(_cb);
 
-                let _th = ui.push_style_color(imgui::StyleColor::Text, [0.96, 0.80, 0.44, 1.0]);
+                let _th = ui.push_style_color(imgui::StyleColor::Text, th.hover_text);
                 let bar_txt = self
                     .last_hover_world
                     .as_deref()
@@ -563,7 +786,7 @@ impl OverlayApp {
                             self.ai_bridge.busy && self.ai_bridge.pending_question.is_some();
                         if self.ai_bridge.history.is_empty() && !has_pending {
                             if self.ai_bridge.output.is_empty() {
-                                ui.text_wrapped("暂无对话，点上方「看屏幕问 AI」或直接输入提问。");
+                                ui.text_wrapped("暂无对话，点上方「截屏问」或直接输入提问。");
                             } else {
                                 ui.text_wrapped(&self.ai_bridge.output);
                             }
@@ -571,7 +794,7 @@ impl OverlayApp {
                             for (q, a) in &self.ai_bridge.history {
                                 let _tq = ui.push_style_color(
                                     imgui::StyleColor::Text,
-                                    [0.98, 0.78, 0.36, 1.0],
+                                    th.user_text,
                                 );
                                 ui.text_wrapped(format!("你：{}", q));
                                 drop(_tq);
@@ -584,14 +807,14 @@ impl OverlayApp {
                                 if let Some(ref pq) = self.ai_bridge.pending_question {
                                     let _tq = ui.push_style_color(
                                         imgui::StyleColor::Text,
-                                        [0.98, 0.78, 0.36, 1.0],
+                                        th.user_text,
                                     );
                                     ui.text_wrapped(format!("你：{}", pq));
                                     drop(_tq);
                                 }
                                 let _tp = ui.push_style_color(
                                     imgui::StyleColor::Text,
-                                    [0.70, 0.67, 0.62, 1.0],
+                                    th.muted,
                                 );
                                 ui.text_wrapped(&self.ai_bridge.output);
                                 drop(_tp);
@@ -641,6 +864,10 @@ impl OverlayApp {
                 } else {
                     "发送"
                 };
+                let _cs = ui.push_style_color(imgui::StyleColor::Button, th.send_btn);
+                let _csh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover);
+                let _csa = ui.push_style_color(imgui::StyleColor::ButtonActive, th.send_hover);
+                let _cst = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
                 if ui.button(send_lbl) {
                     let q = self.ai_bridge.query.clone();
                     let ws = self
@@ -649,13 +876,80 @@ impl OverlayApp {
                         .or_else(world_state::capture_snapshot_json);
                     self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
                 }
+                drop(_cst);
+                drop(_csa);
+                drop(_csh);
+                drop(_cs);
                 ui.same_line();
+                let _cc = ui.push_style_color(imgui::StyleColor::Button, th.clr_btn);
+                let _cch = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.clr_hover);
+                let _cca = ui.push_style_color(imgui::StyleColor::ButtonActive, th.clr_hover);
+                let _cct = ui.push_style_color(imgui::StyleColor::Text, th.clr_text);
                 if ui.button("清空") {
                     self.ai_bridge.trigger(BridgeMode::ChatClear, String::new());
                 }
+                drop(_cct);
+                drop(_cca);
+                drop(_cch);
+                drop(_cc);
                 drop(_v_bis);
                 drop(_v_bfp);
+
+                // Bottom row: status text on the left + 4-dot theme switcher on the far right
+                let st_cur = ui.cursor_pos();
+                let avail_w = ui.content_region_avail()[0];
                 ui.text_disabled(&self.ai_bridge.status);
+                let dots_w = 60.0f32;
+                let dots_h = 20.0f32;
+                if avail_w > dots_w + 40.0 {
+                    ui.set_cursor_pos([st_cur[0] + avail_w - dots_w, st_cur[1] - 1.0]);
+                    let dp = ui.cursor_screen_pos();
+                    let clicked_dots = ui.invisible_button("##ai_theme_dots", [dots_w, dots_h]);
+                    let hov_dots = ui.is_item_hovered();
+                    let dl = ui.get_window_draw_list();
+                    // 4 theme dots (U1 pearl, U2 deep slate, U3 warm gold, U4 ocean cyan)
+                    let dot_cols: [[f32; 4]; 4] = [
+                        [0.95, 0.97, 1.0, 1.0],
+                        [0.24, 0.34, 0.56, 1.0],
+                        [0.86, 0.72, 0.38, 1.0],
+                        [0.22, 0.72, 0.92, 1.0],
+                    ];
+                    let bg_pill = if hov_dots {
+                        [th.border[0], th.border[1], th.border[2], 0.35]
+                    } else {
+                        [th.border[0], th.border[1], th.border[2], 0.14]
+                    };
+                    dl.add_rect(dp, [dp[0] + dots_w, dp[1] + dots_h], bg_pill)
+                        .filled(true)
+                        .rounding(10.0)
+                        .build();
+                    let active_i = (self.ai_theme_idx % 4) as usize;
+                    for (di, dc) in dot_cols.iter().enumerate() {
+                        let cx = dp[0] + 10.5 + di as f32 * 13.0;
+                        let cy = dp[1] + dots_h * 0.5;
+                        let r = if di == active_i { 4.3 } else { 3.5 };
+                        dl.add_circle([cx, cy], r, *dc)
+                            .filled(true)
+                            .num_segments(20)
+                            .build();
+                        if di == active_i {
+                            dl.add_circle([cx, cy], r + 1.6, th.dot_ring)
+                                .thickness(1.5)
+                                .num_segments(20)
+                                .build();
+                        }
+                    }
+                    if hov_dots {
+                        ui.tooltip_text(format!(
+                            "切换风格（当前：{}）\n点击依次切换：浅白 / 深空 / 羊皮 / 琉璃",
+                            th.name
+                        ));
+                    }
+                    if clicked_dots {
+                        self.ai_theme_idx = (self.ai_theme_idx + 1) % 4;
+                        save_ai_theme(self.ai_theme_idx);
+                    }
+                }
             });
         if !open && self.ai_win_open {
             self.locked_world_state = None;
@@ -845,7 +1139,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.221 initialized.");
+        log_line("D3D11 ImGui overlay v0.222 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -898,7 +1192,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.221")
+        ui.window("CTW增强 游戏内实时控制台 v0.222")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -1519,7 +1813,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.221)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.222)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
