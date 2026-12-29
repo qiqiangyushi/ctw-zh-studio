@@ -734,7 +734,7 @@ mod tests {
             120.0 * PX_PER_TILE,
             59.5 * PX_PER_TILE,
             &portals,
-            |ax, ay, bx, by| {
+            |_ax, ay, _bx, by| {
                 // Direct puddle -> zombie is blocked; portal #3 entrance and #1 exit have LOS.
                 let is_direct = (ay / PX_PER_TILE) < 55.0 && (by / PX_PER_TILE) > 58.0;
                 !is_direct

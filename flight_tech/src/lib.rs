@@ -1970,7 +1970,11 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     } else if let Some((mob, tf, tx, ty, _, _)) = glide_goal {
         if let Some((gx, gy)) = get_creature_pos(mob, tf) {
             let dist = (tx - gx).hypot(ty - gy);
-            if dist > 4.0 * PX_PER_TILE && !has_line_of_sight(base, gx, gy, tx, ty) {
+            if dist > 4.0 * PX_PER_TILE {
+                let base = exe_base();
+                if base == 0 || has_line_of_sight(base, gx, gy, tx, ty) {
+                    return;
+                }
                 let (escaped, should_log) = {
                     if let Ok(mut guard) = STATE.try_lock() {
                         if let Some(st) = guard.as_mut() {
