@@ -270,6 +270,35 @@ impl BridgeState {
             }
         });
     }
+
+    /// Directly sends an OpenAI-compatible HTTPS/HTTP chat completion via WinHTTP (no Python bridge required).
+    pub fn trigger_direct_chat(
+        &mut self,
+        acc: crate::ai_auth::AiAccount,
+        query: String,
+        world_state: Option<String>,
+    ) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            self.status = "请先输入问题".to_string();
+            return;
+        }
+        if self.busy {
+            self.status = "请求处理中，请稍候…".to_string();
+            return;
+        }
+        self.req_epoch = self.req_epoch.wrapping_add(1);
+        let epoch = self.req_epoch;
+        self.busy = true;
+        self.last_req = Some((BridgeMode::AskAi, q.clone()));
+        self.pending_question = Some(q.clone());
+        self.auto_scroll = true;
+        self.output = format!("正在通过 {} 思考…", acc.label);
+        self.status = format!("请求中（{}）…", acc.model);
+        let hist = self.history.clone();
+        let slot = Arc::clone(&self.pending);
+        crate::ai_auth::spawn_direct_chat(acc, hist, q, world_state, epoch, slot);
+    }
 }
 
 pub fn percent_encode(s: &str) -> String {

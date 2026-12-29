@@ -1,3 +1,4 @@
+mod ai_auth;
 mod ai_bridge;
 mod game_api;
 mod guide;
@@ -391,6 +392,7 @@ struct OverlayApp {
     frame_count: u64,
     panel_tab: PanelTab,
     ai_bridge: BridgeState,
+    ai_auth: ai_auth::AiAuthStore,
     ai_win_open: bool,
     ai_fab_pos: Option<[f32; 2]>,
     ai_fab_dragging: bool,
@@ -496,10 +498,11 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.231 就绪（修复 tech_info 误匹配，增减条精准落入底部羊皮纸 (i) 左侧）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.232 就绪（AI 登录持久化/切换/退出 + 智能融合矮人策略）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
+            ai_auth: ai_auth::AiAuthStore::load(),
             ai_win_open: false,
             ai_fab_pos: load_fab_pos(),
             ai_fab_dragging: false,
@@ -788,10 +791,154 @@ impl OverlayApp {
                     draw_4color_ribbon(ui, wp, ws_sz[0]);
                 }
 
+                // Inline AI Login / Account Switcher view (persistent across restarts!)
+                if self.ai_auth.show_login || self.ai_auth.active.is_none() {
+                    let _hc = ui.push_style_color(imgui::StyleColor::Text, th.user_text);
+                    ui.text("AI 登录 / 账号切换（保存一次永久生效）");
+                    drop(_hc);
+                    ui.separator();
+                    ui.text_disabled("快捷预设：");
+                    for (pid, plbl) in [
+                        (0u8, "DeepSeek"),
+                        (1u8, "OpenAI"),
+                        (2u8, "智谱GLM"),
+                        (3u8, "本机桥接"),
+                        (4u8, "自定义"),
+                    ] {
+                        ui.same_line();
+                        if ui.button(format!("{plbl}##aip_{pid}")) {
+                            self.ai_auth.apply_preset(pid);
+                        }
+                    }
+                    ui.spacing();
+                    ui.input_text("备注名##ai_lbl", &mut self.ai_auth.draft_label).build();
+                    ui.input_text("接口地址##ai_url", &mut self.ai_auth.draft_url)
+                        .hint("https://api.deepseek.com/v1")
+                        .build();
+                    if !self.ai_auth.draft_is_bridge {
+                        if self.ai_auth.show_key {
+                            ui.input_text("API Key##ai_key", &mut self.ai_auth.draft_key).build();
+                        } else {
+                            ui.input_text("API Key##ai_key_p", &mut self.ai_auth.draft_key)
+                                .password(true)
+                                .build();
+                        }
+                        ui.same_line();
+                        if ui.button(if self.ai_auth.show_key { "隐藏##ak" } else { "显示##ak" }) {
+                            self.ai_auth.show_key = !self.ai_auth.show_key;
+                        }
+                        ui.input_text("模型名##ai_mdl", &mut self.ai_auth.draft_model)
+                            .hint("deepseek-chat")
+                            .build();
+                    } else {
+                        ui.text_disabled("本机桥接模式：对接 127.0.0.1:18765（支持语音/截屏识图）");
+                    }
+                    ui.spacing();
+                    let _cs = ui.push_style_color(imgui::StyleColor::Button, th.send_btn);
+                    let _csh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover);
+                    let _cst = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
+                    if ui.button("保存并登录##ai_save_login") {
+                        match self.ai_auth.save_and_login() {
+                            Ok(m) => {
+                                self.ai_bridge.status = m;
+                                self.ai_auth.auth_msg.clear();
+                            }
+                            Err(e) => self.ai_auth.auth_msg = e,
+                        }
+                    }
+                    drop(_cst);
+                    drop(_csh);
+                    drop(_cs);
+                    if self.ai_auth.active.is_some() {
+                        ui.same_line();
+                        if ui.button("返回对话##ai_back") {
+                            self.ai_auth.show_login = false;
+                            self.ai_auth.auth_msg.clear();
+                        }
+                    }
+                    if !self.ai_auth.auth_msg.is_empty() {
+                        let _ec = ui.push_style_color(
+                            imgui::StyleColor::Text,
+                            [0.95, 0.36, 0.28, 1.0],
+                        );
+                        ui.text_wrapped(&self.ai_auth.auth_msg);
+                        drop(_ec);
+                    }
+                    if !self.ai_auth.accounts.is_empty() {
+                        ui.spacing();
+                        ui.separator();
+                        ui.text_disabled("已保存账号（一键切换）：");
+                        let mut act_sw: Option<usize> = None;
+                        let mut act_del: Option<usize> = None;
+                        for (i, a) in self.ai_auth.accounts.iter().enumerate() {
+                            let is_cur = self.ai_auth.active == Some(i);
+                            ui.text(format!(
+                                "{} {}",
+                                if is_cur { "[当前]" } else { "      " },
+                                a.display_tag()
+                            ));
+                            ui.same_line();
+                            if ui.button(format!("切换##aisw_{i}")) {
+                                act_sw = Some(i);
+                            }
+                            ui.same_line();
+                            if ui.button(format!("删除##aidel_{i}")) {
+                                act_del = Some(i);
+                            }
+                        }
+                        if let Some(i) = act_sw {
+                            if let Ok(m) = self.ai_auth.switch_to(i) {
+                                self.ai_bridge.status = m;
+                            }
+                        }
+                        if let Some(i) = act_del {
+                            if let Ok(m) = self.ai_auth.remove(i) {
+                                self.ai_bridge.status = m;
+                            }
+                        }
+                    }
+                    // Bottom row with 4-dot theme switcher on login view too
+                    let avail_h = ui.content_region_avail()[1];
+                    if avail_h > 28.0 {
+                        ui.dummy([0.0, avail_h - 24.0]);
+                    }
+                    let st_cur = ui.cursor_pos();
+                    let avail_w = ui.content_region_avail()[0];
+                    ui.text_disabled("配置保存于 ai_accounts.cfg");
+                    let dots_w = 60.0f32;
+                    if avail_w > dots_w + 40.0 {
+                        ui.set_cursor_pos([st_cur[0] + avail_w - dots_w, st_cur[1] - 1.0]);
+                        if draw_theme_dots_btn(ui, "##ai_theme_dots_login", &th, self.ai_theme_idx)
+                        {
+                            self.ai_theme_idx = (self.ai_theme_idx + 1) % 4;
+                            save_ai_theme(self.ai_theme_idx);
+                        }
+                    }
+                    return;
+                }
+
+                // Active logged-in account strip: [account] [切换] [退出]
+                if let Some(cur_acc) = self.ai_auth.current().cloned() {
+                    let _ac = ui.push_style_color(imgui::StyleColor::Text, th.muted);
+                    ui.text(format!("已登录：{}", cur_acc.display_tag()));
+                    drop(_ac);
+                    ui.same_line();
+                    if ui.small_button("切换##ai_sw_open") {
+                        self.ai_auth.show_login = true;
+                        self.ai_auth.auth_msg.clear();
+                    }
+                    ui.same_line();
+                    if ui.small_button("退出##ai_logout") {
+                        if let Ok(m) = self.ai_auth.logout() {
+                            self.ai_bridge.status = m;
+                        }
+                    }
+                }
+
                 let has_draft = !self.ai_bridge.query.trim().is_empty();
                 let (voice_lbl, vcol, vhcol) = if self.ai_bridge.recording {
                     (
-                        "● 停止识别(B)",
+                        "停止识别(B)",
                         [0.86, 0.24, 0.20, 1.0],
                         [0.94, 0.32, 0.27, 1.0],
                     )
@@ -805,7 +952,7 @@ impl OverlayApp {
                         [0.96, 0.62, 0.22, 1.0],
                     )
                 } else {
-                    ("●  录音(B)", th.rec_btn, th.rec_hover)
+                    ("录音(B)", th.rec_btn, th.rec_hover)
                 };
                 let main_w = (ui.content_region_avail()[0] - 10.0) * 0.66;
                 let _cv = ui.push_style_color(imgui::StyleColor::Button, vcol);
@@ -822,7 +969,14 @@ impl OverlayApp {
                                 .locked_world_state
                                 .clone()
                                 .or_else(world_state::capture_snapshot_json);
-                            self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
+                            match self.ai_auth.current().cloned() {
+                                Some(acc) if !acc.is_bridge => {
+                                    self.ai_bridge.trigger_direct_chat(acc, q, ws);
+                                }
+                                _ => self
+                                    .ai_bridge
+                                    .trigger_with_world_state(BridgeMode::AskAi, q, ws),
+                            }
                         } else {
                             self.ai_bridge.trigger(BridgeMode::VoiceStart, String::new());
                         }
@@ -943,7 +1097,12 @@ impl OverlayApp {
                         .locked_world_state
                         .clone()
                         .or_else(world_state::capture_snapshot_json);
-                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
+                    match self.ai_auth.current().cloned() {
+                        Some(acc) if !acc.is_bridge => {
+                            self.ai_bridge.trigger_direct_chat(acc, q, ws);
+                        }
+                        _ => self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws),
+                    }
                 }
                 let _v_bfp = ui.push_style_var(imgui::StyleVar::FramePadding([6.0, 5.0]));
                 let _v_bis = ui.push_style_var(imgui::StyleVar::ItemSpacing([5.0, 6.0]));
@@ -963,7 +1122,12 @@ impl OverlayApp {
                         .locked_world_state
                         .clone()
                         .or_else(world_state::capture_snapshot_json);
-                    self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws);
+                    match self.ai_auth.current().cloned() {
+                        Some(acc) if !acc.is_bridge => {
+                            self.ai_bridge.trigger_direct_chat(acc, q, ws);
+                        }
+                        _ => self.ai_bridge.trigger_with_world_state(BridgeMode::AskAi, q, ws),
+                    }
                 }
                 drop(_cst);
                 drop(_csa);
@@ -1007,7 +1171,8 @@ impl OverlayApp {
         ui.text_colored([0.98, 0.72, 0.30, 1.0], "矮人 AI 策略技能（实时作用于 Worker::GetEnemy 钩子）");
         ui.separator();
         let cur = AI_SKILL_POLICY.load(Ordering::Relaxed);
-        let items: [(u32, &str, &str); 4] = [
+        let items: [(u32, &str, &str); 5] = [
+            (4, "智能融合(推荐)", "综合原版均衡/战斗/采集优点：家危护门、家安点杀探索者、残血补刀、低血(<30%)自动避战+防扎堆+短冷却重试。"),
             (0, "默认均衡", "庇护所内与 Boss 适度优先，防扎堆。"),
             (1, "守门护家", "强优先攻击闯入庇护所范围的敌人，不追远怪。"),
             (2, "集火探索者", "超高优先级集火 alien_explorer（唯一必掉磁谐振器）。"),
@@ -1042,6 +1207,11 @@ impl OverlayApp {
             st.retreat_skips,
             st.exclude_shortened
         ));
+        ui.spacing();
+        ui.separator();
+        ui.text_colored([0.98, 0.72, 0.30, 1.0], "对照原版任务滑块（来自 data/task_presets.csv）");
+        ui.text_wrapped("原版缺陷：平衡/备战的「搜索距离」仅 0.15/0.16（太近）、3 种预设「按技能分配」全卡在 0.50、备战把「搬运/烹饪」清零导致饿死或漏物资。");
+        ui.text_wrapped("建议在左侧「自定义」页调成：距离 0.55 | 勇气 0.72 | 按技能 0.90 | 挖矿 0.55 | 伐木 0.65 | 搬运 0.85 | 兵器 0.95 | 建造 0.90 | 烹饪 0.45。");
         ui.spacing();
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
@@ -1568,7 +1738,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.231 initialized.");
+        log_line("D3D11 ImGui overlay v0.232 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1645,7 +1815,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.231")
+        ui.window("CTW增强 游戏内实时控制台 v0.232")
             .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
@@ -1671,7 +1841,7 @@ impl ImguiRenderLoop for OverlayApp {
                 let row_cur = ui.cursor_pos();
                 let row_w = ui.content_region_avail()[0];
                 let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
-                ui.text("▼  CTW增强 游戏内实时控制台 v0.231");
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.232");
                 drop(_tc_t);
 
                 // Far right: 4-dot theme switcher + close button ×
@@ -2333,7 +2503,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.231)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.232)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

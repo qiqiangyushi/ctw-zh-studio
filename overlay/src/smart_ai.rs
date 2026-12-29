@@ -76,8 +76,8 @@ pub static SMART_AI_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static SMART_AI_IGNORE_WALLS: AtomicBool = AtomicBool::new(false);
 pub static SMART_AI_RADIUS_TILES: AtomicI32 = AtomicI32::new(16);
 pub static TASK_SHORT_EXCLUDE: AtomicBool = AtomicBool::new(true);
-/// 矮人 AI 策略技能：0=默认均衡, 1=守门护家, 2=集火探索者(刷磁谐振器), 3=优先斩杀残血
-pub static AI_SKILL_POLICY: AtomicU32 = AtomicU32::new(0);
+/// 矮人 AI 策略技能：0=默认均衡, 1=守门护家, 2=集火探索者(刷磁谐振器), 3=优先斩杀残血, 4=智能融合（推荐）
+pub static AI_SKILL_POLICY: AtomicU32 = AtomicU32::new(4);
 /// 低血暂避：矮人当前血量 < 30% 时不主动追击新敌人
 pub static AI_SKILL_LOW_HP_RETREAT: AtomicBool = AtomicBool::new(false);
 static RETREAT_SKIP_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -144,6 +144,7 @@ pub fn read_skill_policy_label() -> &'static str {
         1 => "守门护家",
         2 => "集火探索者（磁谐振器）",
         3 => "优先斩杀残血",
+        4 => "智能融合（推荐）",
         _ => "默认均衡",
     }
 }
@@ -524,8 +525,9 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
         return std::ptr::null_mut();
     }
 
-    // 技能开关：低血暂避（HP < 30% 时不主动索敌冲锋）
-    if AI_SKILL_LOW_HP_RETREAT.load(Ordering::Relaxed) {
+    let policy_now = AI_SKILL_POLICY.load(Ordering::Relaxed);
+    // 技能开关：低血暂避（HP < 30% 时不主动索敌冲锋；智能融合模式默认开启）
+    if AI_SKILL_LOW_HP_RETREAT.load(Ordering::Relaxed) || policy_now == 4 {
         if let Some((hp, max_hp)) = read_creature_hp_pair(base, w) {
             if hp / max_hp < 0.30 {
                 RETREAT_SKIP_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -559,6 +561,8 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
         let max_d2 = (eff_r as f32 * PX_PER_TILE) * (eff_r as f32 * PX_PER_TILE);
         let prev = st.worker_target.get(&w).copied();
         let mut prev_score: Option<f32> = None;
+        let policy = AI_SKILL_POLICY.load(Ordering::Relaxed);
+        let any_in_shelter = st.enemies.iter().any(|e| e.in_shelter);
 
         // Gather top-4 closest scored candidates (zero sqrt)
         let mut top: [(usize, f32, [i32; 2]); 4] = [(0, f32::MAX, [0, 0]); 4];
@@ -575,18 +579,24 @@ unsafe extern "thiscall" fn hk_worker_get_enemy(this: *mut c_void) -> *mut c_voi
             let assigned = st.enemy_assigned.get(&e.ptr).copied().unwrap_or(0);
             let other = if is_cur { assigned.saturating_sub(1) } else { assigned };
             let mut s = d2 + other as f32 * CROWD_PENALTY_SQ;
-            let policy = AI_SKILL_POLICY.load(Ordering::Relaxed);
             if e.in_shelter {
-                s *= if policy == 1 { 0.35 } else { 0.70 };
+                s *= match policy {
+                    1 => 0.35,
+                    4 => 0.30, // Smart Fusion: immediate home-breach priority
+                    _ => 0.70,
+                };
             }
             if e.is_boss {
-                s *= 0.75;
+                s *= if policy == 4 { 0.72 } else { 0.75 };
             }
-            if policy == 2 && e.is_explorer {
-                s *= 0.12;
+            if (policy == 2 && e.is_explorer) || (policy == 4 && !any_in_shelter && e.is_explorer) {
+                s *= if policy == 4 { 0.18 } else { 0.12 };
             }
             if policy == 3 {
                 s *= 0.35 + 0.65 * e.hp_ratio;
+            } else if policy == 4 {
+                // Smart Fusion execute weighting without ignoring close threats
+                s *= 0.50 + 0.50 * e.hp_ratio;
             }
             if is_cur {
                 prev_score = Some(s);
