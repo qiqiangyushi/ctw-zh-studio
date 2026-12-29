@@ -1058,7 +1058,7 @@ mod tests {
         let def = FlightConfig::default();
         assert_eq!(def.through_wall_radius_tiles, 0.0);
         let (reparsed, count) = FlightConfig::parse(&def.to_cfg_string());
-        assert_eq!(count, 11);
+        assert_eq!(count, 14);
         assert_eq!(reparsed, def);
     }
 
