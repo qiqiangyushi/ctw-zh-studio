@@ -141,6 +141,7 @@ struct OverlayApp {
     ai_fab_pos: Option<[f32; 2]>,
     ai_fab_dragging: bool,
     ai_fab_drag_off: [f32; 2],
+    ai_fab_tex: Option<imgui::TextureId>,
     hover_bar_text: String,
     last_hover_world: Option<String>,
     locked_world_state: Option<String>,
@@ -232,7 +233,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.218 就绪（全量方块/树木/掉落/鱼类/生物中文悬停 + 智能寻敌）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.219 就绪（原生金框圆形 AI 徽章 + 全量中文悬停 + 智能寻敌）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -240,6 +241,7 @@ impl OverlayApp {
             ai_fab_pos: load_fab_pos(),
             ai_fab_dragging: false,
             ai_fab_drag_off: [0.0, 0.0],
+            ai_fab_tex: None,
             hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
             last_hover_world: None,
             locked_world_state: None,
@@ -706,12 +708,13 @@ impl OverlayApp {
 
     /// 科技树旁的暖铜「AI」悬浮小按钮（左键开/关 AI 界面，长按鼠标中键任意拖动并自动记住位置）。
     fn draw_ai_fab(&mut self, ui: &Ui) {
+        let size = 64.0f32;
         let ds = ui.io().display_size;
-        let max_x = (ds[0] - 78.0).max(4.0);
-        let max_y = (ds[1] - 62.0).max(4.0);
+        let max_x = (ds[0] - size - 6.0).max(4.0);
+        let max_y = (ds[1] - size - 6.0).max(4.0);
         let mut pos = self
             .ai_fab_pos
-            .unwrap_or([(ds[0] - 88.0).max(20.0), 320.0f32.min(max_y)]);
+            .unwrap_or([(ds[0] - size - 22.0).max(20.0), 322.0f32.min(max_y)]);
         pos[0] = pos[0].clamp(4.0, max_x);
         pos[1] = pos[1].clamp(4.0, max_y);
 
@@ -727,32 +730,73 @@ impl OverlayApp {
             }
         }
 
-        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.16, 0.11, 0.07, 0.92]);
-        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.84, 0.56, 0.22, 0.96]);
-        let _c_bt = ui.push_style_color(imgui::StyleColor::Button, [0.56, 0.30, 0.09, 1.0]);
-        let _c_bh = ui.push_style_color(imgui::StyleColor::ButtonHovered, [0.88, 0.48, 0.10, 1.0]);
-        let _c_ba = ui.push_style_color(imgui::StyleColor::ButtonActive, [0.98, 0.58, 0.14, 1.0]);
-        let _c_tx = ui.push_style_color(imgui::StyleColor::Text, [1.0, 0.94, 0.78, 1.0]);
-        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
-        let _v_wb = ui.push_style_var(imgui::StyleVar::WindowBorderSize(2.0));
-        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([8.0, 7.0]));
-        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(8.0));
+        // Completely transparent frameless window so only the circular gold medallion shows.
+        let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.0, 0.0, 0.0, 0.0]);
+        let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.0, 0.0, 0.0, 0.0]);
+        let _v_wb = ui.push_style_var(imgui::StyleVar::WindowBorderSize(0.0));
+        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([0.0, 0.0]));
 
         let mut clicked = false;
         let mut hovered = false;
+        let open_now = self.ai_win_open;
+        let tex_opt = self.ai_fab_tex;
         ui.window("##ctw_ai_fab")
             .position(pos, Condition::Always)
+            .size([size, size], Condition::Always)
             .title_bar(false)
             .resizable(false)
             .scroll_bar(false)
-            .always_auto_resize(true)
             .movable(false)
             .build(|| {
-                if ui.button_with_size("AI", [56.0, 42.0]) {
-                    clicked = true;
+                let win_pos = ui.window_pos();
+                let center = [win_pos[0] + size * 0.5, win_pos[1] + size * 0.5];
+                clicked = ui.invisible_button("##ai_medallion_btn", [size, size]);
+                hovered = ui.is_item_hovered();
+                let active = ui.is_item_active();
+                let dl = ui.get_window_draw_list();
+
+                let draw_r = if active { size * 0.46 } else { size * 0.49 };
+                let p_min = [center[0] - draw_r, center[1] - draw_r];
+                let p_max = [center[0] + draw_r, center[1] + draw_r];
+
+                // Soft hover / open-state golden halo ring matching game UI polish.
+                if open_now || hovered {
+                    let ring_col = if open_now {
+                        [0.35f32, 0.85, 1.0, 0.70]
+                    } else {
+                        [1.0f32, 0.88, 0.45, 0.60]
+                    };
+                    dl.add_circle(center, draw_r + 1.0, ring_col)
+                        .thickness(2.4)
+                        .num_segments(48)
+                        .build();
                 }
-                if ui.is_item_hovered() {
-                    hovered = true;
+
+                if let Some(tex_id) = tex_opt {
+                    let tint = if active {
+                        [0.88f32, 0.84, 0.78, 1.0]
+                    } else {
+                        [1.0f32, 1.0, 1.0, 1.0]
+                    };
+                    dl.add_image(tex_id, p_min, p_max).col(tint).build();
+                } else {
+                    // Fallback vector medallion if texture upload ever fails.
+                    dl.add_circle(center, draw_r - 1.0, [0.76f32, 0.68, 0.34, 1.0])
+                        .filled(true)
+                        .num_segments(48)
+                        .build();
+                    dl.add_circle(center, draw_r - 6.0, [0.24f32, 0.16, 0.09, 1.0])
+                        .filled(true)
+                        .num_segments(48)
+                        .build();
+                    dl.add_text(
+                        [center[0] - 9.0, center[1] - 9.0],
+                        [1.0f32, 0.86, 0.48, 1.0],
+                        "AI",
+                    );
+                }
+
+                if hovered {
                     ui.tooltip_text("AI 助手（左键开/关 · 中键拖动 · 双击 V 截屏问 AI）");
                 }
             });
@@ -773,10 +817,18 @@ impl ImguiRenderLoop for OverlayApp {
     fn initialize<'a>(
         &'a mut self,
         ctx: &mut Context,
-        _render_context: &'a mut dyn RenderContext,
+        render_context: &'a mut dyn RenderContext,
     ) {
         Self::load_chinese_font(ctx);
         Self::apply_warm_dark_style(ctx);
+        const AI_MEDALLION_RGBA: &[u8] = include_bytes!("../assets/ai_medallion_128.rgba");
+        match render_context.load_texture(AI_MEDALLION_RGBA, 128, 128) {
+            Ok(tid) => {
+                self.ai_fab_tex = Some(tid);
+                log_line("Loaded circular gold AI medallion texture (128x128 RGBA).");
+            }
+            Err(e) => log_line(&format!("AI medallion texture load failed (using vector fallback): {e:?}")),
+        }
         match install_game_hooks() {
             Ok(msg) => {
                 self.hook_status = msg.clone();
@@ -791,7 +843,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.218 initialized.");
+        log_line("D3D11 ImGui overlay v0.219 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -844,7 +896,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.218")
+        ui.window("CTW增强 游戏内实时控制台 v0.219")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -1465,7 +1517,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.218)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.219)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
