@@ -563,17 +563,17 @@ pub struct HoverLayers {
 pub fn build_hover_bar(layers: &HoverLayers, tx: i32, ty: i32) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(b) = layers.block.as_ref().filter(|s| !s.is_empty()) {
-        parts.push(format!("方块:{}", b));
+        parts.push(format!("方块:{}", crate::zh_names::zh_label(b)));
     }
     if let Some(l) = layers.landmark.as_ref().filter(|s| !s.is_empty()) {
-        parts.push(format!("地标:{}", l));
+        parts.push(format!("地标:{}", crate::zh_names::zh_label(l)));
     }
     if !layers.drops.is_empty() {
         let ds: Vec<String> = layers
             .drops
             .iter()
             .take(4)
-            .map(|(n, c)| format!("{}×{}", n, c))
+            .map(|(n, c)| format!("{}×{}", crate::zh_names::zh_label(n), c))
             .collect();
         parts.push(format!("掉落:{}", ds.join(",")));
     }
@@ -582,7 +582,7 @@ pub fn build_hover_bar(layers: &HoverLayers, tx: i32, ty: i32) -> String {
             .creatures
             .iter()
             .take(3)
-            .map(|(n, c)| format!("{}×{}", n, c))
+            .map(|(n, c)| format!("{}×{}", crate::zh_names::zh_label(n), c))
             .collect();
         parts.push(format!("生物:{}", cs.join(",")));
     }

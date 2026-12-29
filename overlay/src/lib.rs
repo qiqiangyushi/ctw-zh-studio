@@ -5,6 +5,7 @@ mod ime_fix;
 mod pdb;
 mod smart_ai;
 mod world_state;
+mod zh_names;
 
 use std::ffi::{c_int, c_void};
 use std::fs::OpenOptions;
