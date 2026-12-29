@@ -274,6 +274,74 @@ fn ai_theme_palette(idx: u8) -> AiThemePalette {
     }
 }
 
+fn draw_4color_ribbon(ui: &Ui, wp: [f32; 2], win_w: f32) {
+    let dl = ui.get_window_draw_list();
+    let ry = wp[1] + 2.0;
+    let rx0 = wp[0] + 14.0;
+    let rx1 = wp[0] + win_w - 14.0;
+    let seg = (rx1 - rx0) * 0.25;
+    let rcols: [[f32; 4]; 4] = [
+        [0.26, 0.52, 0.96, 1.0],
+        [0.20, 0.66, 0.33, 1.0],
+        [0.98, 0.74, 0.02, 1.0],
+        [0.92, 0.26, 0.21, 1.0],
+    ];
+    for (ci, cc) in rcols.iter().enumerate() {
+        let sx = rx0 + seg * ci as f32;
+        dl.add_rect([sx, ry], [sx + seg + 0.5, ry + 3.5], *cc)
+            .filled(true)
+            .build();
+    }
+}
+
+/// Shared 4-dot theme switcher capsule; returns `true` when clicked.
+fn draw_theme_dots_btn(ui: &Ui, id: &str, th: &AiThemePalette, active_idx: u8) -> bool {
+    let dots_w = 60.0f32;
+    let dots_h = 20.0f32;
+    let dp = ui.cursor_screen_pos();
+    let clicked = ui.invisible_button(id, [dots_w, dots_h]);
+    let hov = ui.is_item_hovered();
+    let dl = ui.get_window_draw_list();
+    let dot_cols: [[f32; 4]; 4] = [
+        [0.95, 0.97, 1.0, 1.0],
+        [0.24, 0.34, 0.56, 1.0],
+        [0.86, 0.72, 0.38, 1.0],
+        [0.22, 0.72, 0.92, 1.0],
+    ];
+    let bg_pill = if hov {
+        [th.border[0], th.border[1], th.border[2], 0.42]
+    } else {
+        [th.border[0], th.border[1], th.border[2], 0.18]
+    };
+    dl.add_rect(dp, [dp[0] + dots_w, dp[1] + dots_h], bg_pill)
+        .filled(true)
+        .rounding(10.0)
+        .build();
+    let active_i = (active_idx % 4) as usize;
+    for (di, dc) in dot_cols.iter().enumerate() {
+        let cx = dp[0] + 10.5 + di as f32 * 13.0;
+        let cy = dp[1] + dots_h * 0.5;
+        let r = if di == active_i { 4.3 } else { 3.5 };
+        dl.add_circle([cx, cy], r, *dc)
+            .filled(true)
+            .num_segments(20)
+            .build();
+        if di == active_i {
+            dl.add_circle([cx, cy], r + 1.6, th.dot_ring)
+                .thickness(1.5)
+                .num_segments(20)
+                .build();
+        }
+    }
+    if hov {
+        ui.tooltip_text(format!(
+            "切换风格（当前：{}）\n点击依次切换：浅白 / 深空 / 羊皮 / 琉璃",
+            th.name
+        ));
+    }
+    clicked
+}
+
 pub(crate) fn log_line(msg: &str) {
     let _g = LOG_LOCK.lock();
     if let Ok(mut f) = OpenOptions::new()
@@ -399,7 +467,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.222 就绪（G4-W 暖金珠核四色徽章 + 4套可切换 AI 界面）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.223 就绪（控制台 & AI 助手同步 4 套主题 + 暖金珠核徽章）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -680,23 +748,7 @@ impl OverlayApp {
                 let wp = ui.window_pos();
                 let ws_sz = ui.window_size();
                 if th.ribbon {
-                    let dl = ui.get_window_draw_list();
-                    let ry = wp[1] + 2.0;
-                    let rx0 = wp[0] + 14.0;
-                    let rx1 = wp[0] + ws_sz[0] - 14.0;
-                    let seg = (rx1 - rx0) * 0.25;
-                    let rcols: [[f32; 4]; 4] = [
-                        [0.26, 0.52, 0.96, 1.0],
-                        [0.20, 0.66, 0.33, 1.0],
-                        [0.98, 0.74, 0.02, 1.0],
-                        [0.92, 0.26, 0.21, 1.0],
-                    ];
-                    for (ci, cc) in rcols.iter().enumerate() {
-                        let sx = rx0 + seg * ci as f32;
-                        dl.add_rect([sx, ry], [sx + seg + 0.5, ry + 3.5], *cc)
-                            .filled(true)
-                            .build();
-                    }
+                    draw_4color_ribbon(ui, wp, ws_sz[0]);
                 }
 
                 let has_draft = !self.ai_bridge.query.trim().is_empty();
@@ -900,52 +952,9 @@ impl OverlayApp {
                 let avail_w = ui.content_region_avail()[0];
                 ui.text_disabled(&self.ai_bridge.status);
                 let dots_w = 60.0f32;
-                let dots_h = 20.0f32;
                 if avail_w > dots_w + 40.0 {
                     ui.set_cursor_pos([st_cur[0] + avail_w - dots_w, st_cur[1] - 1.0]);
-                    let dp = ui.cursor_screen_pos();
-                    let clicked_dots = ui.invisible_button("##ai_theme_dots", [dots_w, dots_h]);
-                    let hov_dots = ui.is_item_hovered();
-                    let dl = ui.get_window_draw_list();
-                    // 4 theme dots (U1 pearl, U2 deep slate, U3 warm gold, U4 ocean cyan)
-                    let dot_cols: [[f32; 4]; 4] = [
-                        [0.95, 0.97, 1.0, 1.0],
-                        [0.24, 0.34, 0.56, 1.0],
-                        [0.86, 0.72, 0.38, 1.0],
-                        [0.22, 0.72, 0.92, 1.0],
-                    ];
-                    let bg_pill = if hov_dots {
-                        [th.border[0], th.border[1], th.border[2], 0.35]
-                    } else {
-                        [th.border[0], th.border[1], th.border[2], 0.14]
-                    };
-                    dl.add_rect(dp, [dp[0] + dots_w, dp[1] + dots_h], bg_pill)
-                        .filled(true)
-                        .rounding(10.0)
-                        .build();
-                    let active_i = (self.ai_theme_idx % 4) as usize;
-                    for (di, dc) in dot_cols.iter().enumerate() {
-                        let cx = dp[0] + 10.5 + di as f32 * 13.0;
-                        let cy = dp[1] + dots_h * 0.5;
-                        let r = if di == active_i { 4.3 } else { 3.5 };
-                        dl.add_circle([cx, cy], r, *dc)
-                            .filled(true)
-                            .num_segments(20)
-                            .build();
-                        if di == active_i {
-                            dl.add_circle([cx, cy], r + 1.6, th.dot_ring)
-                                .thickness(1.5)
-                                .num_segments(20)
-                                .build();
-                        }
-                    }
-                    if hov_dots {
-                        ui.tooltip_text(format!(
-                            "切换风格（当前：{}）\n点击依次切换：浅白 / 深空 / 羊皮 / 琉璃",
-                            th.name
-                        ));
-                    }
-                    if clicked_dots {
+                    if draw_theme_dots_btn(ui, "##ai_theme_dots", &th, self.ai_theme_idx) {
                         self.ai_theme_idx = (self.ai_theme_idx + 1) % 4;
                         save_ai_theme(self.ai_theme_idx);
                     }
@@ -1139,7 +1148,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.222 initialized.");
+        log_line("D3D11 ImGui overlay v0.223 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1190,13 +1199,82 @@ impl ImguiRenderLoop for OverlayApp {
             return;
         }
 
+        let th = ai_theme_palette(self.ai_theme_idx);
+        let _fc_bg = ui.push_style_color(imgui::StyleColor::WindowBg, th.win_bg);
+        let _fc_bd = ui.push_style_color(imgui::StyleColor::Border, th.border);
+        let _fc_cb = ui.push_style_color(imgui::StyleColor::ChildBg, th.child_bg);
+        let _fc_fb = ui.push_style_color(imgui::StyleColor::FrameBg, th.frame_bg);
+        let _fc_fh = ui.push_style_color(imgui::StyleColor::FrameBgHovered, th.frame_hover);
+        let _fc_fa = ui.push_style_color(imgui::StyleColor::FrameBgActive, th.frame_active);
+        let _fc_bt = ui.push_style_color(imgui::StyleColor::Button, th.clr_btn);
+        let _fc_bh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.clr_hover);
+        let _fc_ba = ui.push_style_color(imgui::StyleColor::ButtonActive, th.clr_hover);
+        let _fc_hd = ui.push_style_color(imgui::StyleColor::Header, th.frame_hover);
+        let _fc_hh = ui.push_style_color(imgui::StyleColor::HeaderHovered, th.frame_active);
+        let _fc_ha = ui.push_style_color(imgui::StyleColor::HeaderActive, th.frame_active);
+        let _fc_cm = ui.push_style_color(imgui::StyleColor::CheckMark, th.send_btn);
+        let _fc_tx = ui.push_style_color(imgui::StyleColor::Text, th.text);
+        let _fc_td = ui.push_style_color(imgui::StyleColor::TextDisabled, th.muted);
+        let _fc_sp = ui.push_style_color(imgui::StyleColor::Separator, th.sep);
+        let _fv_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(14.0));
+        let _fv_cr = ui.push_style_var(imgui::StyleVar::ChildRounding(10.0));
+        let _fv_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(8.0));
+        let _fv_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([14.0, 12.0]));
+
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.222")
+        ui.window("CTW增强 游戏内实时控制台 v0.223")
+            .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
             .build(|| {
+                // Custom sleek top title bar matching AI window + 4-dot theme switcher on far right!
+                let wp = ui.window_pos();
+                let ws_sz = ui.window_size();
+                if th.ribbon {
+                    draw_4color_ribbon(ui, wp, ws_sz[0]);
+                }
+                let bar_y = wp[1] + 5.0;
+                ui.get_window_draw_list()
+                    .add_rect(
+                        [wp[0] + 1.0, bar_y],
+                        [wp[0] + ws_sz[0] - 1.0, bar_y + 34.0],
+                        th.title_bg,
+                    )
+                    .filled(true)
+                    .rounding(8.0)
+                    .build();
+
+                let row_cur = ui.cursor_pos();
+                let row_w = ui.content_region_avail()[0];
+                let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.223");
+                drop(_tc_t);
+
+                // Far right: 4-dot theme switcher + close button ×
+                let close_w = 24.0f32;
+                let dots_w = 60.0f32;
+                let gap = 8.0f32;
+                if row_w > dots_w + close_w + 180.0 {
+                    ui.set_cursor_pos([row_cur[0] + row_w - dots_w - gap - close_w, row_cur[1] - 1.0]);
+                    if draw_theme_dots_btn(ui, "##f8_theme_dots", &th, self.ai_theme_idx) {
+                        self.ai_theme_idx = (self.ai_theme_idx + 1) % 4;
+                        save_ai_theme(self.ai_theme_idx);
+                    }
+                    ui.set_cursor_pos([row_cur[0] + row_w - close_w, row_cur[1] - 2.0]);
+                    let _cb_bg = ui.push_style_color(imgui::StyleColor::Button, [0.0, 0.0, 0.0, 0.0]);
+                    let _cb_hv = ui.push_style_color(imgui::StyleColor::ButtonHovered, [0.88, 0.28, 0.24, 0.78]);
+                    let _cb_tx = ui.push_style_color(imgui::StyleColor::Text, th.muted);
+                    if ui.button_with_size("×##f8_close", [close_w, 22.0]) {
+                        hide_clicked = true;
+                    }
+                    drop(_cb_tx);
+                    drop(_cb_hv);
+                    drop(_cb_bg);
+                }
+                ui.set_cursor_pos([row_cur[0], row_cur[1] + 28.0]);
+                ui.separator();
                 let mut next_tab: Option<PanelTab> = None;
                 let mut reload_clicked = false;
                 if self.panel_tab == PanelTab::Console {
@@ -1251,7 +1329,7 @@ impl ImguiRenderLoop for OverlayApp {
                 } else if self.panel_tab == PanelTab::Policy {
                     self.draw_policy_panel(ui);
                 } else {
-                ui.text_colored([0.98, 0.72, 0.30, 1.0], &self.status_line);
+                ui.text_colored(th.user_text, &self.status_line);
                 if self.workers_hp_cache_frame == 0
                     || self.frame_count.saturating_sub(self.workers_hp_cache_frame) >= 60
                 {
@@ -1340,7 +1418,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 0. Smart AI for ALL male/female dwarves + all 9 heroes
-                ui.text_colored([0.45, 0.90, 0.98, 1.0], "0. 全矮人/英雄智能寻敌 (男/女矮人 + 9大英雄 · Worker::GetEnemy)");
+                ui.text_colored(th.user_text, "0. 全矮人/英雄智能寻敌 (男/女矮人 + 9大英雄 · Worker::GetEnemy)");
                 let mut ai_on = SMART_AI_ENABLED.load(Ordering::Relaxed);
                 if ui.checkbox("启用智能寻敌(分火+黏性+自适应降档)", &mut ai_on) {
                     SMART_AI_ENABLED.store(ai_on, Ordering::Relaxed);
@@ -1369,7 +1447,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 1. Live Experience
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "1. 实时加经验 (CharLevels::AddExp)");
+                ui.text_colored(th.hover_text, "1. 实时加经验 (CharLevels::AddExp)");
                 for amt in [100i32, 500, 2000, 10000] {
                     if ui.button(format!("+{amt}")) {
                         let r = add_exp(amt);
@@ -1394,7 +1472,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 2. Live Mana
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "2. 实时法力 / 回满蓝 (Game::SetMana)");
+                ui.text_colored(th.hover_text, "2. 实时法力 / 回满蓝 (Game::SetMana)");
                 if ui.button("补满蓝 (999)") {
                     let r = set_mana(999.0);
                     self.report(r);
@@ -1417,7 +1495,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 3. Live Day / Night
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "3. 昼夜切换与冻结 (DayTime)");
+                ui.text_colored(th.hover_text, "3. 昼夜切换与冻结 (DayTime)");
                 if let Some(dt) = read_daytime() {
                     let phase = if dt.state == 0 { "白天" } else { "黑夜/过渡" };
                     ui.text(format!(
@@ -1450,7 +1528,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 4. Portal Auto-Close Lock
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "4. 魔法传送门永不自动关闭 (MPortal::Close)");
+                ui.text_colored(th.hover_text, "4. 魔法传送门永不自动关闭 (MPortal::Close)");
                 if ui.checkbox("锁定传送门不关闭（阻止到期消失）", &mut self.lock_portals) {
                     LOCK_PORTALS.store(self.lock_portals, Ordering::Relaxed);
                     self.persist();
@@ -1469,7 +1547,7 @@ impl ImguiRenderLoop for OverlayApp {
                 ui.separator();
 
                 // 5. Dwarf / Hero God Mode, One-Hit Kill & Safe Monster HP=1
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "5. 矮人/英雄无敌 & 野怪压血 (实时生效)");
+                ui.text_colored(th.hover_text, "5. 矮人/英雄无敌 & 野怪压血 (实时生效)");
                 if ui.checkbox("矮人/蛙仙人/美猴王无敌 (受击0伤害)", &mut self.god_mode_dwarves) {
                     GOD_MODE_DWARVES.store(self.god_mode_dwarves, Ordering::Relaxed);
                     self.persist();
@@ -1519,7 +1597,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 // 6. Boring Machine Zero-Consumption
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "6. 挖掘机 0 耗蓝 & 无限铁轨/桥梁 (实时生效)");
+                ui.text_colored(th.hover_text, "6. 挖掘机 0 耗蓝 & 无限铁轨/桥梁 (实时生效)");
                 if ui.checkbox("挖掘机不耗蓝 & 铁轨/桥梁自动补满", &mut self.free_dig_machine) {
                     FREE_DIG_MACHINE.store(self.free_dig_machine, Ordering::Relaxed);
                     self.persist();
@@ -1539,7 +1617,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 // 7. Warehouse Bulk Set to 999
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "7. 仓库物品一键改数量 (实时生效，无需退存档)");
+                ui.text_colored(th.hover_text, "7. 仓库物品一键改数量 (实时生效，无需退存档)");
                 if self.warehouse_cache_frame == 0
                     || self.frame_count.saturating_sub(self.warehouse_cache_frame) >= 60
                 {
@@ -1586,7 +1664,7 @@ impl ImguiRenderLoop for OverlayApp {
 
                 ui.separator();
                 // 8. Live Dwarf/Hero Encrypted Stats Editor (HP / Max HP / Satiety / Damage)
-                ui.text_colored([0.98, 0.80, 0.45, 1.0], "8. 实时修改全部矮人/英雄属性 (老存档直接生效)");
+                ui.text_colored(th.hover_text, "8. 实时修改全部矮人/英雄属性 (老存档直接生效)");
                 if let Some((cnt, avg_cur, avg_max, avg_sat, avg_dmg)) = self.workers_hp_cache {
                     ui.text(format!(
                         "矮人/英雄：{cnt} 人  |  均血：{avg_cur:.0}/{avg_max:.0}  |  饱食：{avg_sat:.0}  |  攻击：{avg_dmg:.1}"
@@ -1813,7 +1891,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.222)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.223)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
