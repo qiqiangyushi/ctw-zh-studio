@@ -47,7 +47,7 @@ impl BridgeState {
     pub fn new() -> Self {
         Self {
             query: String::new(),
-            output: "按 V 展开/收起并锁定鼠标目标；\n按 B 录音 → 再按 B 转文字填入输入框（可改错字）→ 再按 B 或回车发送；\n右上「截屏问」可选附带屏幕截图辅助识图。".to_string(),
+            output: "按 V 展开/收起并锁定鼠标目标；\n按 B 录音 > 再按 B 转文字填入输入框（可改错字）> 再按 B 或回车发送；\n右上「截屏问」可选附带屏幕截图辅助识图。".to_string(),
             status: "就绪".to_string(),
             busy: false,
             recording: false,
