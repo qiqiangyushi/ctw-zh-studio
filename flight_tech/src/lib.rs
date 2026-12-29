@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.570.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.580.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -26,8 +26,8 @@
 mod policy;
 
 use policy::{
-    can_attack_target, plan_portal_route, should_keep_zone_during_cooldown, DispatchHysteresis,
-    FlightConfig, HitLogLimiter, StallBlacklist, PX_PER_TILE,
+    allocate_squads, can_attack_target, plan_portal_route, should_keep_zone_during_cooldown,
+    DispatchHysteresis, FlightConfig, HitLogLimiter, StallBlacklist, PX_PER_TILE,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -257,7 +257,9 @@ struct State {
     enemy_assigned: HashMap<usize, u32>,
     stall_bl: StallBlacklist,
     rally_squad: HashSet<usize>,
+    secondary_squad: HashSet<usize>,
     rally: Option<RallyPoint>,
+    rally_prev: Option<RallyPoint>,
     portals: Vec<PortalSnap>,
     portal_transit: HashMap<usize, PortalTransit>,
     portal_cooldown: HashMap<usize, f32>,
@@ -309,7 +311,9 @@ fn default_state() -> State {
         enemy_assigned: HashMap::with_capacity(64),
         stall_bl: StallBlacklist::default(),
         rally_squad: HashSet::with_capacity(64),
+        secondary_squad: HashSet::with_capacity(32),
         rally: None,
+        rally_prev: None,
         portals: Vec::new(),
         portal_transit: HashMap::new(),
         portal_cooldown: HashMap::new(),
@@ -754,6 +758,7 @@ unsafe fn assign_portal_transits(base: usize, st: &mut State) {
     }
     let home = shelter_center_px(st.shelter_bbox);
     let rally = st.rally.as_ref().map(|r| (r.x, r.y));
+    let rally_prev = st.rally_prev.as_ref().map(|r| (r.x, r.y));
     let live: HashSet<usize> = st.guards.iter().map(|g| g.ptr).collect();
     st.portal_transit.retain(|k, _| live.contains(k));
     st.portal_cooldown.retain(|k, _| live.contains(k));
@@ -774,6 +779,11 @@ unsafe fn assign_portal_transits(base: usize, st: &mut State) {
             td
         } else if st.rally_squad.contains(&g.ptr) {
             match rally {
+                Some(r) => r,
+                None => continue,
+            }
+        } else if st.secondary_squad.contains(&g.ptr) {
+            match rally_prev {
                 Some(r) => r,
                 None => continue,
             }
@@ -886,65 +896,89 @@ unsafe fn warp_squad_via_portal(
     }
 }
 
-/// RTS Dynamic Reserve + Threat Matching + 1:1 Role Mixing scheduler with per-drone cooldown.
-/// When `force == false`, drones on `portal_cooldown` keep their current zone (stops ping-ponging!).
-/// Returns `(to_rally, to_home)` warp lists for drones switching zones across >22 tiles.
+/// RTS Dual-Zone allocator: New/Primary rally gets main force, Old/Secondary rally keeps
+/// 0..=3 lean rearguard drones scaled to remaining threat (never starves the new rally!).
+/// Returns `(to_rally, to_home)` warp lists for drones switching zones.
 fn rebalance_squads(st: &mut State, force: bool) -> (Vec<(usize, f32, f32)>, Vec<(usize, f32, f32)>) {
     let n = st.guards.len();
     if n == 0 {
         st.rally_squad.clear();
+        st.secondary_squad.clear();
         return (Vec::new(), Vec::new());
     }
-    let Some(ref rally) = st.rally else {
+    if st.rally.is_none() && st.rally_prev.is_none() {
         st.dispatch_hyst.reset();
         let mut new_squad: HashSet<usize> = HashSet::new();
+        let mut new_sec: HashSet<usize> = HashSet::new();
         let mut home_list: Vec<(usize, f32, f32)> = Vec::new();
         for g in &st.guards {
+            let cooling = !force && st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0;
             if st.rally_squad.contains(&g.ptr) {
-                if !force && st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0 {
+                if cooling {
                     new_squad.insert(g.ptr);
+                } else {
+                    home_list.push((g.ptr, g.x, g.y));
+                }
+            } else if st.secondary_squad.contains(&g.ptr) {
+                if cooling {
+                    new_sec.insert(g.ptr);
                 } else {
                     home_list.push((g.ptr, g.x, g.y));
                 }
             }
         }
         st.rally_squad = new_squad;
+        st.secondary_squad = new_sec;
         return (Vec::new(), home_list);
-    };
+    }
 
-    let rx = rally.x;
-    let ry = rally.y;
     let r_rad_sq = (st.cfg.rally_engage_radius_tiles * PX_PER_TILE).powi(2);
+    let pri_pos = st.rally.as_ref().map(|r| (r.x, r.y));
+    let sec_pos = st.rally_prev.as_ref().map(|r| (r.x, r.y));
 
     let mut home_threat = 0.0f32;
-    let mut rally_threat = 0.0f32;
+    let mut pri_threat = 0.0f32;
+    let mut sec_threat = 0.0f32;
     for e in &st.enemies {
         let w = if e.is_boss { 4.0 } else { 1.0 };
         if e.in_shelter {
             home_threat += w;
         }
-        let dx = e.x - rx;
-        let dy = e.y - ry;
-        if dx * dx + dy * dy <= r_rad_sq {
-            rally_threat += w;
+        if let Some((px, py)) = pri_pos {
+            let dx = e.x - px;
+            let dy = e.y - py;
+            if dx * dx + dy * dy <= r_rad_sq {
+                pri_threat += w;
+            }
+        }
+        if let Some((sx, sy)) = sec_pos {
+            let dx = e.x - sx;
+            let dy = e.y - sy;
+            if dx * dx + dy * dy <= r_rad_sq {
+                sec_threat += w;
+            }
         }
     }
 
-    // Dynamic fog-of-war reserve + home threat matching
-    let base_pct = if home_threat > 0.0 { 0.35 } else { 0.20 };
-    let fog_reserve = ((n as f32 * base_pct).ceil() as usize).clamp(1, 8);
-    let threat_reserve = (home_threat * 1.2).ceil() as usize;
-    let mut reserve = (fog_reserve + threat_reserve).min(n);
-    if rally.manual && home_threat == 0.0 && n <= 3 {
-        reserve = 1.min(n);
-    }
-
+    let manual_pri = st.rally.as_ref().map(|r| r.manual).unwrap_or(false);
+    let (reserve, raw_pri, raw_sec) = allocate_squads(
+        n,
+        home_threat,
+        pri_threat,
+        sec_threat,
+        pri_pos.is_some(),
+        sec_pos.is_some(),
+        manual_pri,
+    );
     let avail = n.saturating_sub(reserve);
-    let rally_need = ((rally_threat * 1.5).ceil() as usize).max(2);
-    let raw_dispatch = avail.min(rally_need);
-    let target_dispatch = st
-        .dispatch_hyst
-        .resolve(raw_dispatch, avail, force, st.cfg.dispatch_hold_sec);
+    let sec_count = raw_sec.min(avail);
+    let pri_cap = avail.saturating_sub(sec_count);
+    let pri_count = if pri_pos.is_some() {
+        st.dispatch_hyst.resolve(raw_pri, pri_cap, force, st.cfg.dispatch_hold_sec)
+    } else {
+        st.dispatch_hyst.reset();
+        0
+    };
 
     // 1:1 alternating role mixing (stable sorted by pointer)
     let mut turrets: Vec<&GuardSnap> = st
@@ -960,57 +994,108 @@ fn rebalance_squads(st: &mut State, force: bool) -> (Vec<(usize, f32, f32)>, Vec
     turrets.sort_by_key(|g| g.ptr);
     teslas.sort_by_key(|g| g.ptr);
 
-    let mut desired: HashSet<usize> = HashSet::with_capacity(target_dispatch);
+    let mut ordered: Vec<usize> = Vec::with_capacity(n);
     let (mut ti, mut si) = (0usize, 0usize);
-    while desired.len() < target_dispatch && (ti < turrets.len() || si < teslas.len()) {
+    while ti < turrets.len() || si < teslas.len() {
         if ti < turrets.len() {
-            desired.insert(turrets[ti].ptr);
+            ordered.push(turrets[ti].ptr);
             ti += 1;
         }
-        if desired.len() < target_dispatch && si < teslas.len() {
-            desired.insert(teslas[si].ptr);
+        if si < teslas.len() {
+            ordered.push(teslas[si].ptr);
             si += 1;
         }
     }
 
-    // Apply per-drone cooldown lock when !force so drones never flash back and forth
-    let mut new_squad: HashSet<usize> = HashSet::with_capacity(desired.len());
+    // Assign primary (new rally) first, then lean secondary (old rally) rearguard.
+    let desired_pri: HashSet<usize> = ordered.iter().copied().take(pri_count).collect();
+    let desired_sec: HashSet<usize> = ordered
+        .iter()
+        .copied()
+        .skip(pri_count)
+        .take(sec_count)
+        .collect();
+
+    let mut new_pri: HashSet<usize> = HashSet::with_capacity(desired_pri.len());
+    let mut new_sec: HashSet<usize> = HashSet::with_capacity(desired_sec.len());
     for g in &st.guards {
-        let was_rally = st.rally_squad.contains(&g.ptr);
-        let want_rally = desired.contains(&g.ptr);
+        let was_pri = st.rally_squad.contains(&g.ptr);
+        let was_sec = st.secondary_squad.contains(&g.ptr);
+        let want_pri = desired_pri.contains(&g.ptr);
+        let want_sec = desired_sec.contains(&g.ptr);
         let cooling = !force && st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0;
-        let final_rally = should_keep_zone_during_cooldown(was_rally, want_rally, cooling);
-        if final_rally {
-            new_squad.insert(g.ptr);
+        let final_pri = should_keep_zone_during_cooldown(was_pri, want_pri, cooling);
+        if final_pri {
+            new_pri.insert(g.ptr);
+        } else if should_keep_zone_during_cooldown(was_sec, want_sec, cooling) {
+            new_sec.insert(g.ptr);
         }
     }
 
     let to_rally: Vec<(usize, f32, f32)> = st
         .guards
         .iter()
-        .filter(|g| new_squad.contains(&g.ptr) && !st.rally_squad.contains(&g.ptr))
+        .filter(|g| new_pri.contains(&g.ptr) && !st.rally_squad.contains(&g.ptr))
         .map(|g| (g.ptr, g.x, g.y))
         .collect();
     let to_home: Vec<(usize, f32, f32)> = st
         .guards
         .iter()
-        .filter(|g| st.rally_squad.contains(&g.ptr) && !new_squad.contains(&g.ptr))
+        .filter(|g| {
+            (st.rally_squad.contains(&g.ptr) || st.secondary_squad.contains(&g.ptr))
+                && !new_pri.contains(&g.ptr)
+                && !new_sec.contains(&g.ptr)
+        })
         .map(|g| (g.ptr, g.x, g.y))
         .collect();
 
-    if st.rally_squad.len() != new_squad.len() || !to_rally.is_empty() || !to_home.is_empty() {
+    if st.rally_squad.len() != new_pri.len()
+        || st.secondary_squad.len() != new_sec.len()
+        || !to_rally.is_empty()
+        || !to_home.is_empty()
+    {
+        let tag = st
+            .rally
+            .as_ref()
+            .map(|r| r.source)
+            .or_else(|| st.rally_prev.as_ref().map(|r| r.source))
+            .unwrap_or("home");
         log_line(&format!(
-            "Squad ({}): total={n} reserve={reserve} dispatch={} (homeT={home_threat:.0}, rallyT={rally_threat:.0})",
-            rally.source,
-            new_squad.len()
+            "Squad ({tag}): total={n} home={reserve} new={} old={} (homeT={home_threat:.0}, newT={pri_threat:.0}, oldT={sec_threat:.0})",
+            new_pri.len(),
+            new_sec.len()
         ));
     }
-    st.rally_squad = new_squad;
+    st.rally_squad = new_pri;
+    st.secondary_squad = new_sec;
     (to_rally, to_home)
 }
 
 fn set_rally_point(st: &mut State, x: f32, y: f32, manual: bool, source: &'static str) {
     let max_idle = if manual { 60.0 } else { 30.0 };
+    if let Some(old) = st.rally.take() {
+        let moved = (old.x - x).hypot(old.y - y);
+        if moved >= 12.0 * PX_PER_TILE {
+            let r_rad_sq = (st.cfg.rally_engage_radius_tiles * PX_PER_TILE).powi(2);
+            let old_has_enemy = st
+                .enemies
+                .iter()
+                .any(|e| (e.x - old.x).powi(2) + (e.y - old.y).powi(2) <= r_rad_sq);
+            if old_has_enemy {
+                let mut demoted = old;
+                demoted.idle_sec = 0.0;
+                demoted.max_idle_sec = 20.0;
+                demoted.manual = false;
+                log_line(&format!(
+                    "Rally DEMOTED (old): ({:.0},{:.0}) kept with 0..3 rearguard",
+                    demoted.x, demoted.y
+                ));
+                st.rally_prev = Some(demoted);
+            } else {
+                st.rally_prev = None;
+            }
+        }
+    }
     st.rally = Some(RallyPoint {
         x,
         y,
@@ -1124,6 +1209,7 @@ unsafe fn clear_flying_guards(base: usize, center: Option<(f32, f32, f32)>) -> u
                 st.drone_target.clear();
                 st.enemy_assigned.clear();
                 st.rally_squad.clear();
+                st.secondary_squad.clear();
                 st.portal_transit.clear();
                 st.portal_cooldown.clear();
                 if center.is_none() {
@@ -1294,10 +1380,10 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
         }
     }
 
-    // Update rally idle expiration (auto-return home when battle is over)
+    // Update primary & secondary rally idle expiration (auto-return home when cleared)
+    let r_rad_sq = (st.cfg.rally_engage_radius_tiles * PX_PER_TILE).powi(2);
     let mut recall_now = false;
     if let Some(ref mut r) = st.rally {
-        let r_rad_sq = (st.cfg.rally_engage_radius_tiles * PX_PER_TILE).powi(2);
         let has_enemy = st
             .enemies
             .iter()
@@ -1312,8 +1398,32 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
         }
     }
     if recall_now {
-        log_line("Rally CLEARED (idle timeout) -> returning home via portal.");
-        st.rally = None;
+        if let Some(promoted) = st.rally_prev.take() {
+            log_line("Rally CLEARED (idle) -> promoting old rally to primary.");
+            st.rally = Some(promoted);
+        } else {
+            log_line("Rally CLEARED (idle timeout) -> returning home via portal.");
+            st.rally = None;
+        }
+    }
+    let mut clear_prev = false;
+    if let Some(ref mut r) = st.rally_prev {
+        let has_enemy = st
+            .enemies
+            .iter()
+            .any(|e| (e.x - r.x).powi(2) + (e.y - r.y).powi(2) <= r_rad_sq);
+        if has_enemy {
+            r.idle_sec = 0.0;
+        } else {
+            r.idle_sec += dt_since_last;
+            if r.idle_sec >= r.max_idle_sec {
+                clear_prev = true;
+            }
+        }
+    }
+    if clear_prev {
+        log_line("Old rally CLEARED (empty) -> merging all drones to new rally / home.");
+        st.rally_prev = None;
     }
 
     // Prune stale drone assignments & stall blacklist
@@ -1482,14 +1592,21 @@ unsafe fn run_through_wall_defense(base: usize) {
         }
         let radius_px = st.active_radius as f32 * PX_PER_TILE;
         let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
+        let prev_pos = st.rally_prev.as_ref().map(|r| (r.x, r.y));
         let home_pos = shelter_center_px(st.shelter_bbox);
         let guards = st.guards.clone();
         let mut actions: Vec<(usize, usize, usize, f32, f32, f32, bool)> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
             let in_rally = st.rally_squad.contains(&g.ptr);
+            let in_sec = st.secondary_squad.contains(&g.ptr);
             let (ax, ay, ar) = if in_rally {
                 match rally_pos {
+                    Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
+                    None => (g.x, g.y, radius_px),
+                }
+            } else if in_sec {
+                match prev_pos {
                     Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
                     None => (g.x, g.y, radius_px),
                 }
@@ -1529,7 +1646,7 @@ unsafe fn run_through_wall_defense(base: usize) {
                     actions.push((g.ptr, ec, drone_ptr, ex, ey, g.dmg, is_tesla));
                     if let Some(suppressed) = st.hit_log_limiter.allow(st.cfg.hit_log_enabled, st.cfg.hit_log_interval_sec) {
                         let dist_t = dist_px / PX_PER_TILE;
-                        let sq = if in_rally { "rally" } else { "home" };
+                        let sq = if in_rally { "new" } else if in_sec { "old" } else { "home" };
                         let kind = if los { "LOS" } else { "WALL" };
                         logs.push(format!(
                             "Attack [{sq}/{kind}]: {} ({:.1},{:.1}) -> {}:{:.1} ({:.1},{:.1}) d={dist_t:.1}t dmg={:.1} atk_r={:.1}t wall_r={:.1}t suppressed={suppressed}",
@@ -1624,6 +1741,11 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
                         Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
                         None => (gx, gy, radius_px),
                     }
+                } else if st.secondary_squad.contains(&mob) {
+                    match st.rally_prev.as_ref().map(|r| (r.x, r.y)) {
+                        Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
+                        None => (gx, gy, radius_px),
+                    }
                 } else {
                     match shelter_center_px(st.shelter_bbox) {
                         Some((hx, hy)) => (hx, hy, radius_px),
@@ -1695,9 +1817,14 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         st.mob_to_drone.insert(mob, key);
                     }
                     let in_rally = st.rally_squad.contains(&mob);
-                    let rpos = st.rally.as_ref().map(|r| (r.x, r.y));
+                    let in_sec = st.secondary_squad.contains(&mob);
+                    let rpos = if in_sec {
+                        st.rally_prev.as_ref().map(|r| (r.x, r.y))
+                    } else {
+                        st.rally.as_ref().map(|r| (r.x, r.y))
+                    };
                     let hpos = shelter_center_px(st.shelter_bbox);
-                    let (ax, ay, ar) = if in_rally {
+                    let (ax, ay, ar) = if in_rally || in_sec {
                         match rpos {
                             Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
                             None => (0.0, 0.0, -1.0),
@@ -1718,7 +1845,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         })
                     });
                     let tr = st.portal_transit.get(&mob).copied();
-                    (tp, rpos, hpos, in_rally, tr)
+                    (tp, rpos, hpos, in_rally || in_sec, tr)
                 } else {
                     (None, None, None, false, None)
                 };
@@ -1867,9 +1994,10 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
                                 && my <= (y1 + 6.0) * PX_PER_TILE
                         })
                         .unwrap_or(false);
-                    if st.rally.is_some() && (near_cur || in_home) {
-                        log_line("F10 hotkey -> RECALL home via portal.");
+                    if (st.rally.is_some() || st.rally_prev.is_some()) && (near_cur || in_home) {
+                        log_line("F10 hotkey -> RECALL all squads home via portal.");
                         st.rally = None;
+                        st.rally_prev = None;
                     } else {
                         set_rally_point(st, mx, my, true, "F10");
                     }
@@ -1973,7 +2101,17 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
             let rtag = st
                 .rally
                 .as_ref()
-                .map(|r| format!("{}({:.0},{:.0},sq={})", r.source, r.x, r.y, st.rally_squad.len()))
+                .map(|r| {
+                    if let Some(ref p) = st.rally_prev {
+                        format!(
+                            "new={}:{:.0},{:.0}(sq={}) old={}:{:.0},{:.0}(sq={})",
+                            r.source, r.x, r.y, st.rally_squad.len(),
+                            p.source, p.x, p.y, st.secondary_squad.len()
+                        )
+                    } else {
+                        format!("{}({:.0},{:.0},sq={})", r.source, r.x, r.y, st.rally_squad.len())
+                    }
+                })
                 .unwrap_or_else(|| "home".to_owned());
             Some(format!(
                 "Perf: fps={fps:.1} tier={} scan={}us guards={} enemies={} shelter={} radius={} mode={rtag}",
@@ -2163,14 +2301,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.570 installed (base=0x{base:08X}, cost-based portal route planner + TargetSelect + LOS Spark VFX)."
+            "Flight Tech v0.580 installed (base=0x{base:08X}, dual-rally priority + lean old-rally guard + portal planner + LOS Spark VFX)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.570).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.580).");
     install_hook_once();
     0
 }
