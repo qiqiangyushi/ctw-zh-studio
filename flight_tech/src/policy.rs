@@ -1339,9 +1339,9 @@ mod tests {
         assert_eq!(fired, 1);
 
         // Moving 2 tiles clears stalled timer cleanly.
-        assert!(!st.update(mob, 98.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
-        assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
-        assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
+        assert!(!st.update(mob, 98.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.5, STUCK_PORTAL_SEC));
+        assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.5, STUCK_PORTAL_SEC));
+        assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.5, STUCK_PORTAL_SEC));
     }
 
     #[test]
