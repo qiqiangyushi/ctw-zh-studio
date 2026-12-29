@@ -1,14 +1,20 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.550.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.570.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
-//! hysteresis, portal cooldown stability, LOS attack range, immortal-target blacklisting,
-//! config hot-reload parsing, and hit-log rate limiting in milliseconds without launching the game.
+//! hysteresis, portal route planning, portal cooldown stability, LOS attack range,
+//! immortal-target blacklisting, config hot-reload parsing, and hit-log rate limiting.
 
 use std::collections::HashMap;
 
 pub const PX_PER_TILE: f32 = 60.0;
 pub const STALL_HIT_LIMIT: u8 = 3;
 pub const STALL_BLACKLIST_SEC: f32 = 10.0;
+pub const PORTAL_HOP_COST_TILES: f32 = 2.0;
+pub const WALL_PENALTY_TILES: f32 = 16.0;
+pub const MIN_PORTAL_SAVING_TILES: f32 = 3.0;
+pub const PORTAL_MIN_PAIR_SEP_TILES: f32 = 2.0;
+pub const PORTAL_MAX_SRC_DIST_TILES: f32 = 14.0;
+pub const PORTAL_MAX_DST_DIST_TILES: f32 = 14.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightConfig {
@@ -246,6 +252,65 @@ pub fn should_keep_zone_during_cooldown(was_rally: bool, want_rally: bool, cooli
     } else {
         want_rally
     }
+}
+
+/// Cost-based portal route planner (handles long hops AND short wall-blocked hops like #3 -> #1).
+/// Returns `Some((src_idx, dst_idx, best_cost_tiles, direct_cost_tiles))` when a portal pair
+/// beats direct flight by at least `MIN_PORTAL_SAVING_TILES`.
+pub fn plan_portal_route<F>(
+    gx: f32,
+    gy: f32,
+    dx: f32,
+    dy: f32,
+    portals: &[(f32, f32)],
+    mut has_los: F,
+) -> Option<(usize, usize, f32, f32)>
+where
+    F: FnMut(f32, f32, f32, f32) -> bool,
+{
+    if portals.len() < 2 {
+        return None;
+    }
+    let direct_d = (dx - gx).hypot(dy - gy) / PX_PER_TILE;
+    // Skip portal overhead only if already right next to destination with clear sightline.
+    let direct_los = has_los(gx, gy, dx, dy);
+    if direct_los && direct_d <= 6.0 {
+        return None;
+    }
+    let direct_cost = direct_d + if direct_los { 0.0 } else { WALL_PENALTY_TILES };
+
+    let mut best: Option<(usize, usize, f32)> = None;
+    for (i, &(px, py)) in portals.iter().enumerate() {
+        let d_src = (px - gx).hypot(py - gy) / PX_PER_TILE;
+        if d_src > PORTAL_MAX_SRC_DIST_TILES {
+            continue;
+        }
+        let src_los_pen = if has_los(gx, gy, px, py) { 0.0 } else { WALL_PENALTY_TILES * 0.5 };
+        let src_cost = d_src + src_los_pen;
+        if src_cost + PORTAL_HOP_COST_TILES >= direct_cost - MIN_PORTAL_SAVING_TILES {
+            continue;
+        }
+        for (j, &(qx, qy)) in portals.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if (qx - px).hypot(qy - py) / PX_PER_TILE < PORTAL_MIN_PAIR_SEP_TILES {
+                continue;
+            }
+            let d_dst = (dx - qx).hypot(dy - qy) / PX_PER_TILE;
+            if d_dst > PORTAL_MAX_DST_DIST_TILES {
+                continue;
+            }
+            let dst_los_pen = if has_los(qx, qy, dx, dy) { 0.0 } else { WALL_PENALTY_TILES };
+            let total = src_cost + PORTAL_HOP_COST_TILES + d_dst + dst_los_pen;
+            if total <= direct_cost - MIN_PORTAL_SAVING_TILES
+                && best.as_ref().map(|b| total < b.2).unwrap_or(true)
+            {
+                best = Some((i, j, total));
+            }
+        }
+    }
+    best.map(|(i, j, c)| (i, j, c, direct_cost))
 }
 
 /// Detects immortal/unresponsive targets (e.g. a `beetle` whose HP stays unchanged across hits)
@@ -537,5 +602,67 @@ mod tests {
         assert!(!should_keep_zone_during_cooldown(false, true, true));
         assert!(!should_keep_zone_during_cooldown(true, false, false));
         assert!(should_keep_zone_during_cooldown(false, true, false));
+    }
+
+    #[test]
+    fn portal_planner_takes_short_hop_around_solid_wall() {
+        // Real screenshot layout: puddle drone (116.5,54), Portal #3 (120.5,53.5),
+        // Portal #1 (122.5,59.5), zombie behind dirt wall (120.0,59.5).
+        let portals = [
+            (120.5 * PX_PER_TILE, 53.5 * PX_PER_TILE), // #3
+            (122.5 * PX_PER_TILE, 59.5 * PX_PER_TILE), // #1
+        ];
+        let plan = plan_portal_route(
+            116.5 * PX_PER_TILE,
+            54.0 * PX_PER_TILE,
+            120.0 * PX_PER_TILE,
+            59.5 * PX_PER_TILE,
+            &portals,
+            |ax, ay, bx, by| {
+                // Direct puddle -> zombie is blocked; portal #3 entrance and #1 exit have LOS.
+                let is_direct = (ay / PX_PER_TILE) < 55.0 && (by / PX_PER_TILE) > 58.0;
+                !is_direct
+            },
+        );
+        let (src, dst, best_c, direct_c) = plan.expect("should route #3 -> #1 around wall");
+        assert_eq!((src, dst), (0, 1));
+        assert!(best_c + MIN_PORTAL_SAVING_TILES <= direct_c);
+    }
+
+    #[test]
+    fn portal_planner_skips_detour_in_open_air() {
+        let portals = [
+            (120.5 * PX_PER_TILE, 53.5 * PX_PER_TILE),
+            (122.5 * PX_PER_TILE, 59.5 * PX_PER_TILE),
+        ];
+        let plan = plan_portal_route(
+            116.5 * PX_PER_TILE,
+            54.0 * PX_PER_TILE,
+            120.0 * PX_PER_TILE,
+            59.5 * PX_PER_TILE,
+            &portals,
+            |_, _, _, _| true, // clear LOS everywhere
+        );
+        assert!(plan.is_none(), "should fly directly in open air without portal detour");
+    }
+
+    #[test]
+    fn portal_planner_handles_long_map_jump() {
+        let portals = [
+            (100.5 * PX_PER_TILE, 43.5 * PX_PER_TILE), // home
+            (23.5 * PX_PER_TILE, 44.5 * PX_PER_TILE),  // far left portal
+            (122.5 * PX_PER_TILE, 59.5 * PX_PER_TILE), // cave portal
+        ];
+        let plan = plan_portal_route(
+            102.0 * PX_PER_TILE,
+            45.0 * PX_PER_TILE,
+            25.0 * PX_PER_TILE,
+            44.0 * PX_PER_TILE,
+            &portals,
+            |_, _, _, _| true,
+        );
+        let (src, dst, best_c, direct_c) = plan.expect("should warp home -> far left");
+        assert_eq!((src, dst), (0, 1));
+        assert!(best_c < direct_c * 0.2);
     }
 }

@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.560.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.570.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -26,8 +26,8 @@
 mod policy;
 
 use policy::{
-    can_attack_target, should_keep_zone_during_cooldown, DispatchHysteresis, FlightConfig,
-    HitLogLimiter, StallBlacklist, PX_PER_TILE,
+    can_attack_target, plan_portal_route, should_keep_zone_during_cooldown, DispatchHysteresis,
+    FlightConfig, HitLogLimiter, StallBlacklist, PX_PER_TILE,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -745,10 +745,10 @@ unsafe fn scan_portals(base: usize) -> Vec<PortalSnap> {
     out
 }
 
-/// Assign portal-entry transits for drones that must cross >22 tiles and have a portal pair
-/// linking their side to the destination side. Drones with a transit glide into the source
-/// portal and emerge from the linked destination portal.
-fn assign_portal_transits(st: &mut State) {
+/// Assign cost-planned portal-entry transits for drones heading to a locked target (including
+/// crossed-swords `TargetSelect` enemies), rally point, or home shelter. Handles both long map
+/// jumps AND short wall-blocked hops (e.g. Portal #3 -> Portal #1 around solid dirt).
+unsafe fn assign_portal_transits(base: usize, st: &mut State) {
     if st.guards.is_empty() {
         return;
     }
@@ -757,14 +757,22 @@ fn assign_portal_transits(st: &mut State) {
     let live: HashSet<usize> = st.guards.iter().map(|g| g.ptr).collect();
     st.portal_transit.retain(|k, _| live.contains(k));
     st.portal_cooldown.retain(|k, _| live.contains(k));
-    if st.portals.is_empty() {
+    if st.portals.len() < 2 {
         return;
     }
 
+    let portal_coords: Vec<(f32, f32)> = st.portals.iter().map(|p| (p.x, p.y)).collect();
     let mut cancel: Vec<usize> = Vec::new();
-    let mut add: Vec<(usize, PortalTransit)> = Vec::new();
+    let mut add: Vec<(usize, PortalTransit, String)> = Vec::new();
     for g in &st.guards {
-        let dest = if st.rally_squad.contains(&g.ptr) {
+        // Priority 1: locked enemy target (incl. player-clicked crossed-swords target).
+        // Priority 2: rally point (if in rally squad) or home shelter center.
+        let target_dest = st.drone_target.get(&g.ptr).and_then(|&ec| {
+            st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0).map(|e| (e.x, e.y))
+        });
+        let dest = if let Some(td) = target_dest {
+            td
+        } else if st.rally_squad.contains(&g.ptr) {
             match rally {
                 Some(r) => r,
                 None => continue,
@@ -778,55 +786,46 @@ fn assign_portal_transits(st: &mut State) {
         let d_dest = (dest.0 - g.x).hypot(dest.1 - g.y);
         if let Some(tr) = st.portal_transit.get(&g.ptr) {
             let dst_ok = (tr.dst_x - dest.0).hypot(tr.dst_y - dest.1) <= PORTAL_EXIT_MATCH_PX;
-            if d_dest <= PORTAL_WARP_DIST_PX
-                || !dst_ok
-                || (tr.src_x - g.x).hypot(tr.src_y - g.y) > PORTAL_ENTER_RADIUS_PX * 1.5
-            {
+            let src_gone = (tr.src_x - g.x).hypot(tr.src_y - g.y) > PORTAL_ENTER_RADIUS_PX * 1.5;
+            let close_with_los = d_dest <= st.cfg.attack_range_tiles * PX_PER_TILE
+                && has_line_of_sight(base, g.x, g.y, dest.0, dest.1);
+            if close_with_los || !dst_ok || src_gone {
                 cancel.push(g.ptr);
             }
-            continue;
-        }
-        if d_dest <= PORTAL_WARP_DIST_PX {
             continue;
         }
         if st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0 {
             continue;
         }
-        let mut best: Option<(f32, PortalTransit)> = None;
-        for p in &st.portals {
-            let d_src = (p.x - g.x).hypot(p.y - g.y);
-            if d_src > PORTAL_ENTER_RADIUS_PX {
-                continue;
-            }
-            for q in &st.portals {
-                let d_dst = (q.x - dest.0).hypot(q.y - dest.1);
-                if d_dst > PORTAL_EXIT_MATCH_PX {
-                    continue;
-                }
-                if (q.x - p.x).hypot(q.y - p.y) < PX_PER_TILE * 0.5 {
-                    continue;
-                }
-                let score = d_src + d_dst;
-                if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
-                    best = Some((
-                        score,
-                        PortalTransit { src_x: p.x, src_y: p.y, dst_x: q.x, dst_y: q.y },
-                    ));
-                }
-            }
-        }
-        if let Some((_, tr)) = best {
-            add.push((g.ptr, tr));
+        if let Some((si, di, best_c, direct_c)) = plan_portal_route(
+            g.x,
+            g.y,
+            dest.0,
+            dest.1,
+            &portal_coords,
+            |ax, ay, bx, by| has_line_of_sight(base, ax, ay, bx, by),
+        ) {
+            let (px, py) = portal_coords[si];
+            let (qx, qy) = portal_coords[di];
+            let msg = format!(
+                "Portal plan: drone ({:.1},{:.1}) -> in({:.1},{:.1}) -> out({:.1},{:.1}) -> dest({:.1},{:.1}) [cost={best_c:.1}t vs direct={direct_c:.1}t]",
+                g.x / PX_PER_TILE,
+                g.y / PX_PER_TILE,
+                px / PX_PER_TILE,
+                py / PX_PER_TILE,
+                qx / PX_PER_TILE,
+                qy / PX_PER_TILE,
+                dest.0 / PX_PER_TILE,
+                dest.1 / PX_PER_TILE,
+            );
+            add.push((g.ptr, PortalTransit { src_x: px, src_y: py, dst_x: qx, dst_y: qy }, msg));
         }
     }
     for ptr in cancel {
         st.portal_transit.remove(&ptr);
     }
-    for (ptr, tr) in add {
-        log_line(&format!(
-            "Portal enter: drone -> portal ({:.0},{:.0}) -> exit ({:.0},{:.0})",
-            tr.src_x, tr.src_y, tr.dst_x, tr.dst_y
-        ));
+    for (ptr, tr, msg) in add {
+        log_line(&msg);
         st.portal_transit.insert(ptr, tr);
     }
 }
@@ -1337,7 +1336,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
 
     let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
     let (to_rally, to_home) = rebalance_squads(st, false);
-    assign_portal_transits(st);
+    assign_portal_transits(base, st);
     st.last_scan_us = qpc_elapsed_us(t0, qpc_now());
     (rally_pos, to_rally, to_home)
 }
@@ -1875,7 +1874,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
                         set_rally_point(st, mx, my, true, "F10");
                     }
                     let (tr, th) = rebalance_squads(st, true);
-                    assign_portal_transits(st);
+                    assign_portal_transits(base, st);
                     Some((st.rally.as_ref().map(|r| (r.x, r.y)), tr, th, shelter_center_px(st.shelter_bbox)))
                 } else {
                     None
@@ -2081,7 +2080,7 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
                         st.portals = scan_portals(base);
                     }
                     let (tr, th) = rebalance_squads(st, true);
-                    assign_portal_transits(st);
+                    assign_portal_transits(base, st);
                     Some((tr, th, shelter_center_px(st.shelter_bbox)))
                 } else {
                     None
@@ -2164,14 +2163,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.560 installed (base=0x{base:08X}, TargetSelect priority + LOS+Spark beam VFX + stall blacklist)."
+            "Flight Tech v0.570 installed (base=0x{base:08X}, cost-based portal route planner + TargetSelect + LOS Spark VFX)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.560).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.570).");
     install_hook_once();
     0
 }
