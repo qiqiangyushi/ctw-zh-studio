@@ -1,4 +1,4 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.640.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.650.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
 //! hysteresis, portal route planning, portal cooldown stability, LOS attack range,
@@ -17,7 +17,7 @@ pub const PORTAL_MIN_PAIR_SEP_TILES: f32 = 2.0;
 pub const PORTAL_MAX_SRC_DIST_TILES: f32 = 14.0;
 pub const PORTAL_MAX_DST_DIST_TILES: f32 = 14.0;
 pub const STUCK_DIST_TILES: f32 = 0.5;
-pub const STUCK_PORTAL_SEC: f32 = 1.5;
+pub const STUCK_PORTAL_SEC: f32 = 1.0;
 pub const STUCK_PIT_SEC: f32 = 3.5;
 /// Tight inner pad around the green shelter box to count *actual* home-breach threats.
 /// (Using the full +10t targeting pad caused passing mobs outside the wall to pin all drones at home.)
@@ -58,6 +58,9 @@ pub struct FlightConfig {
     pub loot_scan_radius_tiles: f32,
     /// Distance (tiles) at which a drone scoops a drop directly into the warehouse.
     pub loot_pickup_radius_tiles: f32,
+    /// Chain-aggro radius (tiles) around the drone itself so after killing a wild mob it
+    /// keeps sweeping nearby monster clusters instead of stopping short (bounded by a 40t leash).
+    pub chain_aggro_radius_tiles: f32,
 }
 
 impl Default for FlightConfig {
@@ -77,6 +80,7 @@ impl Default for FlightConfig {
             loot_enabled: true,
             loot_scan_radius_tiles: 28.0,
             loot_pickup_radius_tiles: 4.5,
+            chain_aggro_radius_tiles: 16.0,
         }
     }
 }
@@ -206,6 +210,14 @@ impl FlightConfig {
                         }
                     }
                 }
+                "chain_aggro_radius_tiles" => {
+                    if let Ok(x) = val.parse::<f32>() {
+                        if x.is_finite() {
+                            cfg.chain_aggro_radius_tiles = x.clamp(0.0, 30.0);
+                            applied += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -231,7 +243,8 @@ impl FlightConfig {
              hit_log_interval_sec={}\n\
              loot_enabled={}\n\
              loot_scan_radius_tiles={}\n\
-             loot_pickup_radius_tiles={}\n",
+             loot_pickup_radius_tiles={}\n\
+             chain_aggro_radius_tiles={}\n",
             self.outer_pad_tiles,
             self.attack_range_tiles,
             self.through_wall_radius_tiles,
@@ -246,12 +259,13 @@ impl FlightConfig {
             if self.loot_enabled { 1 } else { 0 },
             self.loot_scan_radius_tiles,
             self.loot_pickup_radius_tiles,
+            self.chain_aggro_radius_tiles,
         )
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "pad={:.0}t atk_r={:.1}t wall_r={:.1}t rally_r={:.0}t portal_cd={:.1}s dispatch_hold={:.1}s atk_cd={:.2}s dmg=({:.1}/{:.1}) hit_log={}({:.1}s) loot={}({:.0}t/{:.1}t)",
+            "pad={:.0}t atk_r={:.1}t wall_r={:.1}t rally_r={:.0}t portal_cd={:.1}s dispatch_hold={:.1}s atk_cd={:.2}s dmg=({:.1}/{:.1}) hit_log={}({:.1}s) loot={}({:.0}t/{:.1}t) chain={:.0}t",
             self.outer_pad_tiles,
             self.attack_range_tiles,
             self.through_wall_radius_tiles,
@@ -266,6 +280,7 @@ impl FlightConfig {
             if self.loot_enabled { "on" } else { "off" },
             self.loot_scan_radius_tiles,
             self.loot_pickup_radius_tiles,
+            self.chain_aggro_radius_tiles,
         )
     }
 }
@@ -1014,6 +1029,35 @@ pub fn choose_drone_task(is_tesla: bool, has_enemy: bool, has_loot: bool) -> Dro
     }
 }
 
+/// Decide whether an enemy is inside a drone's engage zone, including chain-aggro
+/// around the drone's own current position (bounded by `leash_r` from its anchor).
+pub fn in_chain_engage_zone(
+    ex: f32,
+    ey: f32,
+    ax: f32,
+    ay: f32,
+    anchor_r: f32,
+    gx: f32,
+    gy: f32,
+    chain_r: f32,
+    leash_r: f32,
+) -> bool {
+    let adx = ex - ax;
+    let ady = ey - ay;
+    let ad2 = adx * adx + ady * ady;
+    if ad2 <= anchor_r * anchor_r {
+        return true;
+    }
+    if chain_r > 0.0 && ad2 <= leash_r * leash_r {
+        let gdx = ex - gx;
+        let gdy = ey - gy;
+        if gdx * gdx + gdy * gdy <= chain_r * chain_r {
+            return true;
+        }
+    }
+    false
+}
+
 /// Lower score = higher priority. Drops close to lava get 4x priority so orange drones save them first.
 pub fn score_loot_drop(dist_sq: f32, near_lava: bool, already_claimed_by_other: bool) -> f32 {
     let mut s = dist_sq;
@@ -1062,7 +1106,7 @@ mod tests {
         let def = FlightConfig::default();
         assert_eq!(def.through_wall_radius_tiles, 0.0);
         let (reparsed, count) = FlightConfig::parse(&def.to_cfg_string());
-        assert_eq!(count, 14);
+        assert_eq!(count, 15);
         assert_eq!(reparsed, def);
     }
 
@@ -1368,5 +1412,23 @@ mod tests {
         let claimed = score_loot_drop((2.0 * PX_PER_TILE).powi(2), true, true);
         assert!(lava_mid < safe_close, "lava drop must take priority");
         assert!(safe_close < claimed, "claimed drop should spread to another drone");
+    }
+
+    #[test]
+    fn chain_aggro_reaches_nearby_cluster_within_leash() {
+        let t = PX_PER_TILE;
+        // Home anchor at (100, 45), radius=16t; drone killed a mob at (88, 45);
+        // next cluster sits at (76, 45) — 24t from home (outside 16t) but only 12t from drone!
+        assert!(in_chain_engage_zone(
+            76.0 * t, 45.0 * t,
+            100.0 * t, 45.0 * t, 16.0 * t,
+            88.0 * t, 45.0 * t, 16.0 * t, 40.0 * t
+        ));
+        // Enemy beyond 40t leash (at x=50) should NOT pull the drone forever across the map.
+        assert!(!in_chain_engage_zone(
+            50.0 * t, 45.0 * t,
+            100.0 * t, 45.0 * t, 16.0 * t,
+            60.0 * t, 45.0 * t, 16.0 * t, 40.0 * t
+        ));
     }
 }

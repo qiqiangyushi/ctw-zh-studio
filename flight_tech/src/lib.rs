@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.640.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.650.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -27,9 +27,10 @@ mod policy;
 
 use policy::{
     allocate_squads, can_attack_target, choose_drone_task, find_nearest_open_tile,
-    is_segment_clear_px, plan_portal_route, score_loot_drop, should_keep_zone_during_cooldown,
-    AirPathCache, DispatchHysteresis, DroneTask, FlightConfig, HitLogLimiter, StallBlacklist,
-    StuckTracker, HOME_THREAT_PAD_TILES, PX_PER_TILE, STUCK_PIT_SEC, STUCK_PORTAL_SEC,
+    in_chain_engage_zone, is_segment_clear_px, plan_portal_route, score_loot_drop,
+    should_keep_zone_during_cooldown, AirPathCache, DispatchHysteresis, DroneTask, FlightConfig,
+    HitLogLimiter, StallBlacklist, StuckTracker, HOME_THREAT_PAD_TILES, PX_PER_TILE,
+    STUCK_PIT_SEC, STUCK_PORTAL_SEC,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -820,12 +821,24 @@ unsafe fn assign_portal_transits(base: usize, st: &mut State) {
     let mut cancel: Vec<usize> = Vec::new();
     let mut add: Vec<(usize, PortalTransit, String)> = Vec::new();
     for g in &st.guards {
-        // Priority 1: locked enemy target (incl. player-clicked crossed-swords target).
-        // Priority 2: rally point (if in rally squad) or home shelter center.
-        let target_dest = st.drone_target.get(&g.ptr).and_then(|&ec| {
-            st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0).map(|e| (e.x, e.y))
-        });
-        let dest = if let Some(td) = target_dest {
+        // Priority 1: rally point if far from new rally (abandon stale enclosed dungeon targets!).
+        // Priority 2: locked enemy target (incl. player-clicked crossed-swords target).
+        // Priority 3: home shelter center.
+        let rally_far = if st.rally_squad.contains(&g.ptr) {
+            rally.filter(|&(rx, ry)| (rx - g.x).hypot(ry - g.y) > 14.0 * PX_PER_TILE)
+        } else {
+            None
+        };
+        let target_dest = if rally_far.is_some() {
+            None
+        } else {
+            st.drone_target.get(&g.ptr).and_then(|&ec| {
+                st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0).map(|e| (e.x, e.y))
+            })
+        };
+        let dest = if let Some(rf) = rally_far {
+            rf
+        } else if let Some(td) = target_dest {
             td
         } else if st.rally_squad.contains(&g.ptr) {
             match rally {
@@ -1133,6 +1146,13 @@ fn set_rally_point(st: &mut State, x: f32, y: f32, manual: bool, source: &'stati
     if let Some(old) = st.rally.take() {
         let moved = (old.x - x).hypot(old.y - y);
         if moved >= 12.0 * PX_PER_TILE {
+            // Clear stale dungeon targets & portal cooldowns on manual redirect so trapped drones exit immediately!
+            if manual {
+                st.drone_target.clear();
+                st.enemy_assigned.clear();
+                st.portal_cooldown.clear();
+                st.portal_transit.clear();
+            }
             let r_rad_sq = (st.cfg.rally_engage_radius_tiles * PX_PER_TILE).powi(2);
             let old_has_enemy = st
                 .enemies
@@ -1570,7 +1590,8 @@ fn pick_smart_target(
         clear_drone_target(st, drone_key);
         return None;
     }
-    let max_d2 = radius_px * radius_px;
+    let chain_r = st.cfg.chain_aggro_radius_tiles * PX_PER_TILE;
+    let leash_r = radius_px.max(40.0 * PX_PER_TILE);
     let prev = st.drone_target.get(&drone_key).copied();
     let mut prev_score: Option<f32> = None;
     let mut best: Option<(usize, f32, f32, f32, String, f32)> = None;
@@ -1588,12 +1609,8 @@ fn pick_smart_target(
             if gdx * gdx + gdy * gdy > SELECTED_TARGET_RANGE_PX * SELECTED_TARGET_RANGE_PX {
                 continue;
             }
-        } else {
-            let adx = e.x - ax;
-            let ady = e.y - ay;
-            if adx * adx + ady * ady > max_d2 {
-                continue;
-            }
+        } else if !in_chain_engage_zone(e.x, e.y, ax, ay, radius_px, gx, gy, chain_r, leash_r) {
+            continue;
         }
         let is_cur = prev == Some(e.ptr);
         let assigned = st.enemy_assigned.get(&e.ptr).copied().unwrap_or(0);
@@ -2218,9 +2235,20 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                             None => (0.0, 0.0, -1.0),
                         }
                     };
+                    let chain_r = st.cfg.chain_aggro_radius_tiles * PX_PER_TILE;
+                    let leash_r = ar.max(40.0 * PX_PER_TILE);
+                    let cur_g = st.guards.iter().find(|g| g.ptr == mob).map(|g| (g.x, g.y));
                     let tp = st.drone_target.get(&mob).and_then(|&ec| {
                         st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0).and_then(|e| {
-                            if e.is_selected || ar < 0.0 || (e.x - ax).hypot(e.y - ay) <= ar {
+                            if e.is_selected || ar < 0.0 {
+                                Some((e.x, e.y))
+                            } else if let Some((gx, gy)) = cur_g {
+                                if in_chain_engage_zone(e.x, e.y, ax, ay, ar, gx, gy, chain_r, leash_r) {
+                                    Some((e.x, e.y))
+                                } else {
+                                    None
+                                }
+                            } else if (e.x - ax).hypot(e.y - ay) <= ar {
                                 Some((e.x, e.y))
                             } else {
                                 None
@@ -2830,14 +2858,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.640 installed (base=0x{base:08X}, calm idle + cave portal exit + lava vacuum loot + full squad dispatch)."
+            "Flight Tech v0.650 installed (base=0x{base:08X}, chain-aggro + dungeon portal exit + calm idle + lava vacuum loot)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.640).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.650).");
     install_hook_once();
     0
 }
