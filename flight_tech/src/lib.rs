@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.520.
+//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.530.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -142,7 +142,7 @@ const PORTAL_EXIT_MATCH_PX: f32 = 12.0 * PX_PER_TILE;
 const PORTAL_ARRIVE_PX: f32 = 0.6 * PX_PER_TILE;
 const PORTAL_GLIDE_SPEED: f32 = 300.0;
 const GLIDE_SPEED: f32 = 240.0;
-const PORTAL_COOLDOWN_SEC: f32 = 5.0;
+const PORTAL_COOLDOWN_SEC: f32 = 8.0;
 const RALLY_OUTSIDE_MIN_PX: f32 = 20.0 * PX_PER_TILE;
 const AUTO_RALLY_MIN_PX: f32 = 14.0 * PX_PER_TILE;
 const CROWD_PENALTY_SQ: f32 = (18.0 * PX_PER_TILE) * (18.0 * PX_PER_TILE);
@@ -759,21 +759,34 @@ fn assign_portal_transits(st: &mut State) {
     }
 }
 
-unsafe fn warp_squad_via_portal(base: usize, targets: &[(usize, f32, f32)], dest_x: f32, dest_y: f32, tag: &str) {
+unsafe fn warp_squad_via_portal(
+    base: usize,
+    targets: &[(usize, f32, f32)],
+    dest_x: f32,
+    dest_y: f32,
+    tag: &str,
+    force: bool,
+) {
     let mut warped = 0usize;
     for (idx, &(c, gx, gy)) in targets.iter().enumerate() {
         let d = (dest_x - gx).hypot(dest_y - gy);
         if d <= PORTAL_WARP_DIST_PX {
             continue;
         }
-        let in_transit = {
+        let blocked = {
             if let Ok(guard) = STATE.try_lock() {
-                guard.as_ref().map(|st| st.portal_transit.contains_key(&c)).unwrap_or(false)
+                guard
+                    .as_ref()
+                    .map(|st| {
+                        st.portal_transit.contains_key(&c)
+                            || (!force && st.portal_cooldown.get(&c).copied().unwrap_or(0.0) > 0.0)
+                    })
+                    .unwrap_or(false)
             } else {
                 false
             }
         };
-        if in_transit {
+        if blocked {
             continue;
         }
         if !is_creature_still_live(base, c) {
@@ -786,6 +799,12 @@ unsafe fn warp_squad_via_portal(base: usize, targets: &[(usize, f32, f32)], dest
         let ny = (dest_y + oy).max(60.0);
         set_creature_pos(c, tf, nx, ny);
         set_creature_target_cell(c, dest_x, dest_y);
+        if let Ok(mut guard) = STATE.try_lock() {
+            if let Some(st) = guard.as_mut() {
+                st.portal_cooldown.insert(c, PORTAL_COOLDOWN_SEC);
+                clear_drone_target(st, c);
+            }
+        }
         warped += 1;
     }
     if warped > 0 {
@@ -795,22 +814,28 @@ unsafe fn warp_squad_via_portal(base: usize, targets: &[(usize, f32, f32)], dest
     }
 }
 
-/// RTS Dynamic Reserve + Threat Matching + 1:1 Role Mixing scheduler.
+/// RTS Dynamic Reserve + Threat Matching + 1:1 Role Mixing scheduler with per-drone cooldown.
+/// When `force == false`, drones on `portal_cooldown` keep their current zone (stops ping-ponging!).
 /// Returns `(to_rally, to_home)` warp lists for drones switching zones across >22 tiles.
-fn rebalance_squads(st: &mut State) -> (Vec<(usize, f32, f32)>, Vec<(usize, f32, f32)>) {
+fn rebalance_squads(st: &mut State, force: bool) -> (Vec<(usize, f32, f32)>, Vec<(usize, f32, f32)>) {
     let n = st.guards.len();
     if n == 0 {
         st.rally_squad.clear();
         return (Vec::new(), Vec::new());
     }
     let Some(ref rally) = st.rally else {
-        let home_list: Vec<(usize, f32, f32)> = st
-            .guards
-            .iter()
-            .filter(|g| st.rally_squad.contains(&g.ptr))
-            .map(|g| (g.ptr, g.x, g.y))
-            .collect();
-        st.rally_squad.clear();
+        let mut new_squad: HashSet<usize> = HashSet::new();
+        let mut home_list: Vec<(usize, f32, f32)> = Vec::new();
+        for g in &st.guards {
+            if st.rally_squad.contains(&g.ptr) {
+                if !force && st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0 {
+                    new_squad.insert(g.ptr);
+                } else {
+                    home_list.push((g.ptr, g.x, g.y));
+                }
+            }
+        }
+        st.rally_squad = new_squad;
         return (Vec::new(), home_list);
     };
 
@@ -859,16 +884,28 @@ fn rebalance_squads(st: &mut State) -> (Vec<(usize, f32, f32)>, Vec<(usize, f32,
     turrets.sort_by_key(|g| g.ptr);
     teslas.sort_by_key(|g| g.ptr);
 
-    let mut new_squad: HashSet<usize> = HashSet::with_capacity(target_dispatch);
+    let mut desired: HashSet<usize> = HashSet::with_capacity(target_dispatch);
     let (mut ti, mut si) = (0usize, 0usize);
-    while new_squad.len() < target_dispatch && (ti < turrets.len() || si < teslas.len()) {
+    while desired.len() < target_dispatch && (ti < turrets.len() || si < teslas.len()) {
         if ti < turrets.len() {
-            new_squad.insert(turrets[ti].ptr);
+            desired.insert(turrets[ti].ptr);
             ti += 1;
         }
-        if new_squad.len() < target_dispatch && si < teslas.len() {
-            new_squad.insert(teslas[si].ptr);
+        if desired.len() < target_dispatch && si < teslas.len() {
+            desired.insert(teslas[si].ptr);
             si += 1;
+        }
+    }
+
+    // Apply per-drone cooldown lock when !force so drones never flash back and forth
+    let mut new_squad: HashSet<usize> = HashSet::with_capacity(desired.len());
+    for g in &st.guards {
+        let was_rally = st.rally_squad.contains(&g.ptr);
+        let want_rally = desired.contains(&g.ptr);
+        let cooling = !force && st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0;
+        let final_rally = if cooling { was_rally } else { want_rally };
+        if final_rally {
+            new_squad.insert(g.ptr);
         }
     }
 
@@ -1215,7 +1252,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
     }
 
     let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
-    let (to_rally, to_home) = rebalance_squads(st);
+    let (to_rally, to_home) = rebalance_squads(st, false);
     assign_portal_transits(st);
     st.last_scan_us = qpc_elapsed_us(t0, qpc_now());
     (rally_pos, to_rally, to_home)
@@ -1685,7 +1722,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
                     } else {
                         set_rally_point(st, mx, my, true, "F10");
                     }
-                    let (tr, th) = rebalance_squads(st);
+                    let (tr, th) = rebalance_squads(st, true);
                     assign_portal_transits(st);
                     Some((st.rally.as_ref().map(|r| (r.x, r.y)), tr, th, shelter_center_px(st.shelter_bbox)))
                 } else {
@@ -1697,10 +1734,10 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         };
         if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_info {
             if let Some((rx, ry)) = rally_opt {
-                warp_squad_via_portal(base, &to_rally, rx, ry, "F10-out");
+                warp_squad_via_portal(base, &to_rally, rx, ry, "F10-out", true);
             }
             if let Some((hx, hy)) = home_opt {
-                warp_squad_via_portal(base, &to_home, hx, hy, "F10-home");
+                warp_squad_via_portal(base, &to_home, hx, hy, "F10-home", true);
             }
         }
     } else if !f10 {
@@ -1794,10 +1831,10 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
 
     if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_data {
         if let Some((rx, ry)) = rally_opt {
-            warp_squad_via_portal(base, &to_rally, rx, ry, "out");
+            warp_squad_via_portal(base, &to_rally, rx, ry, "out", false);
         }
         if let Some((hx, hy)) = home_opt {
-            warp_squad_via_portal(base, &to_home, hx, hy, "home");
+            warp_squad_via_portal(base, &to_home, hx, hy, "home", false);
         }
     }
     if let Some(msg) = tier_msg {
@@ -1876,7 +1913,7 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
                     if src == "portal" && base != 0 {
                         st.portals = scan_portals(base);
                     }
-                    let (tr, th) = rebalance_squads(st);
+                    let (tr, th) = rebalance_squads(st, true);
                     assign_portal_transits(st);
                     Some((tr, th, shelter_center_px(st.shelter_bbox)))
                 } else {
@@ -1887,9 +1924,9 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
             }
         };
         if let Some((to_rally, to_home, home_opt)) = warp_info {
-            warp_squad_via_portal(base, &to_rally, tx, ty, src);
+            warp_squad_via_portal(base, &to_rally, tx, ty, src, true);
             if let Some((hx, hy)) = home_opt {
-                warp_squad_via_portal(base, &to_home, hx, hy, "home");
+                warp_squad_via_portal(base, &to_home, hx, hy, "home", true);
             }
         }
     }
@@ -1954,14 +1991,14 @@ fn install_hook_once() {
         }
 
         log_line(&format!(
-            "Flight Tech v0.520 installed (base=0x{base:08X}, AI-position glide + anchor targeting + portal transit + horn/portal/F10/dwarfs rally)."
+            "Flight Tech v0.530 installed (base=0x{base:08X}, 8s portal/squad hysteresis + AI-position glide + anchor targeting)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.520).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.530).");
     install_hook_once();
     0
 }
