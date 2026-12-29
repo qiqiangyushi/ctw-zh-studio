@@ -1282,7 +1282,7 @@ pub fn read_selected_charinv_worker() -> Option<SelectedWorkerInfo> {
         if wa < 0x10000 || *((wa + OFF_WORKER_ACTIVE) as *const u8) == 0 {
             return None;
         }
-        let cget: CryptedF32GetFn =
+        let cget: CryptedGetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
         let hp = cget((wa + OFF_WORKER_HEALT_ENC) as *const c_void);
         let max_hp = cget((wa + OFF_WORKER_HEALT_MAX_ENC) as *const c_void);
@@ -1343,9 +1343,9 @@ pub fn set_worker_hp(worker_ptr: usize, target_hp: f32, also_set_max: bool) -> R
     let val = target_hp.clamp(1.0, 9999.0);
     let base = exe_base();
     unsafe {
-        let cget: CryptedF32GetFn =
+        let cget: CryptedGetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
-        let cset: CryptedF32SetFn =
+        let cset: CryptedSetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
         let before = cget((worker_ptr + OFF_WORKER_HEALT_ENC) as *const c_void);
         let mx = cget((worker_ptr + OFF_WORKER_HEALT_MAX_ENC) as *const c_void);
@@ -1368,9 +1368,9 @@ pub fn set_worker_satiety(worker_ptr: usize, target: f32) -> Result<String, Stri
     let val = target.clamp(0.0, 100.0);
     let base = exe_base();
     unsafe {
-        let cget: CryptedF32GetFn =
+        let cget: CryptedGetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
-        let cset: CryptedF32SetFn =
+        let cset: CryptedSetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
         let before = cget((worker_ptr + OFF_WORKER_SATIETY_ENC) as *const c_void);
         cset((worker_ptr + OFF_WORKER_SATIETY_ENC) as *mut c_void, val);
@@ -1403,9 +1403,9 @@ pub fn set_worker_skill(worker_ptr: usize, skill_idx: usize, target: f32) -> Res
         };
         let zh = skill_zh_name(&raw);
         let label = if !zh.is_empty() { zh } else if !raw.is_empty() { raw.as_str() } else { "技能" };
-        let cget: CryptedF32GetFn =
+        let cget: CryptedGetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
-        let cset: CryptedF32SetFn =
+        let cset: CryptedSetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
         let before = cget((entry + 0x04) as *const c_void);
         cset((entry + 0x04) as *mut c_void, val);
@@ -1425,9 +1425,9 @@ pub fn set_worker_all_skills(worker_ptr: usize, delta_or_set: Option<f32>, set_v
             return Err("未找到该角色的技能表".to_string());
         }
         let scnt = ((se - sb) / SKILL_ITEM_STRIDE).min(32);
-        let cget: CryptedF32GetFn =
+        let cget: CryptedGetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_GET) as *const c_void);
-        let cset: CryptedF32SetFn =
+        let cset: CryptedSetF32Fn =
             std::mem::transmute((base + RVA_CRYPTED_F32_SET) as *const c_void);
         let mut updated = 0usize;
         for si in 0..scnt {
