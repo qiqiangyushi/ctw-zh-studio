@@ -5,8 +5,15 @@
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+}
 
 use crate::ai_bridge::{extract_json_str, json_escape};
 
@@ -17,81 +24,90 @@ const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
-#[link(name = "winhttp")]
-extern "system" {
-    fn WinHttpOpen(
-        psz_agent: *const u16,
-        dw_access_type: u32,
-        psz_proxy: *const u16,
-        psz_proxy_bypass: *const u16,
-        dw_flags: u32,
-    ) -> *mut c_void;
-    fn WinHttpSetTimeouts(
-        h_internet: *mut c_void,
-        n_resolve: i32,
-        n_connect: i32,
-        n_send: i32,
-        n_receive: i32,
-    ) -> i32;
-    fn WinHttpConnect(
-        h_session: *mut c_void,
-        pswz_server_name: *const u16,
-        n_server_port: u16,
-        dw_reserved: u32,
-    ) -> *mut c_void;
-    fn WinHttpOpenRequest(
-        h_connect: *mut c_void,
-        pwsz_verb: *const u16,
-        pwsz_object_name: *const u16,
-        pwsz_version: *const u16,
-        pwsz_referrer: *const u16,
-        ppwsz_accept_types: *const *const u16,
-        dw_flags: u32,
-    ) -> *mut c_void;
-    fn WinHttpAddRequestHeaders(
-        h_request: *mut c_void,
-        lpsz_headers: *const u16,
-        dw_headers_length: u32,
-        dw_modifiers: u32,
-    ) -> i32;
-    fn WinHttpSendRequest(
-        h_request: *mut c_void,
-        lpsz_headers: *const u16,
-        dw_headers_length: u32,
-        lp_optional: *const c_void,
-        dw_optional_length: u32,
-        dw_total_length: u32,
-        dw_context: usize,
-    ) -> i32;
-    fn WinHttpReceiveResponse(h_request: *mut c_void, lp_reserved: *mut c_void) -> i32;
-    fn WinHttpQueryHeaders(
-        h_request: *mut c_void,
-        dw_info_level: u32,
-        pwsz_name: *const u16,
-        lp_buffer: *mut c_void,
-        lpdw_buffer_length: *mut u32,
-        lpdw_index: *mut u32,
-    ) -> i32;
-    fn WinHttpQueryDataAvailable(h_request: *mut c_void, lpdw_bytes: *mut u32) -> i32;
-    fn WinHttpReadData(
-        h_request: *mut c_void,
-        lp_buffer: *mut c_void,
-        dw_bytes_to_read: u32,
-        lpdw_bytes_read: *mut u32,
-    ) -> i32;
-    fn WinHttpCloseHandle(h_internet: *mut c_void) -> i32;
+type WinHttpOpenFn = unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void;
+type WinHttpSetTimeoutsFn = unsafe extern "system" fn(*mut c_void, i32, i32, i32, i32) -> i32;
+type WinHttpConnectFn = unsafe extern "system" fn(*mut c_void, *const u16, u16, u32) -> *mut c_void;
+type WinHttpOpenRequestFn = unsafe extern "system" fn(*mut c_void, *const u16, *const u16, *const u16, *const u16, *const *const u16, u32) -> *mut c_void;
+type WinHttpAddRequestHeadersFn = unsafe extern "system" fn(*mut c_void, *const u16, u32, u32) -> i32;
+type WinHttpSendRequestFn = unsafe extern "system" fn(*mut c_void, *const u16, u32, *const c_void, u32, u32, usize) -> i32;
+type WinHttpReceiveResponseFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+type WinHttpQueryHeadersFn = unsafe extern "system" fn(*mut c_void, u32, *const u16, *mut c_void, *mut u32, *mut u32) -> i32;
+type WinHttpQueryDataAvailableFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+type WinHttpReadDataFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
+type WinHttpCloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+struct WinHttpApi {
+    open: WinHttpOpenFn,
+    set_timeouts: WinHttpSetTimeoutsFn,
+    connect: WinHttpConnectFn,
+    open_request: WinHttpOpenRequestFn,
+    add_headers: WinHttpAddRequestHeadersFn,
+    send_request: WinHttpSendRequestFn,
+    receive_response: WinHttpReceiveResponseFn,
+    query_headers: WinHttpQueryHeadersFn,
+    query_avail: WinHttpQueryDataAvailableFn,
+    read_data: WinHttpReadDataFn,
+    close_handle: WinHttpCloseHandleFn,
+}
+
+unsafe impl Sync for WinHttpApi {}
+unsafe impl Send for WinHttpApi {}
+
+/// Explicitly loads Microsoft's real `%SystemRoot%\SysWOW64\winhttp.dll` (on WOW64 x86),
+/// completely bypassing any third-party proxy `winhttp.dll` placed inside the game directory.
+fn winhttp_api() -> Result<&'static WinHttpApi, String> {
+    static API: OnceLock<Result<WinHttpApi, String>> = OnceLock::new();
+    let r = API.get_or_init(|| unsafe {
+        let mut buf = [0u16; 260];
+        let n = GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32);
+        if n == 0 || (n as usize) >= buf.len() {
+            return Err("无法定位系统目录".to_string());
+        }
+        let sys_dir = String::from_utf16_lossy(&buf[..n as usize]);
+        let full = to_wide(&format!("{}\\winhttp.dll", sys_dir.trim_end_matches('\\')));
+        let hmod = LoadLibraryW(full.as_ptr());
+        if hmod == 0 {
+            return Err("加载系统 winhttp.dll 失败".to_string());
+        }
+        macro_rules! proc_fn {
+            ($name:literal, $ty:ty) => {{
+                let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr());
+                match p {
+                    Some(f) => std::mem::transmute::<_, $ty>(f),
+                    None => return Err(format!("系统 winhttp.dll 缺少 {}", $name)),
+                }
+            }};
+        }
+        Ok(WinHttpApi {
+            open: proc_fn!("WinHttpOpen", WinHttpOpenFn),
+            set_timeouts: proc_fn!("WinHttpSetTimeouts", WinHttpSetTimeoutsFn),
+            connect: proc_fn!("WinHttpConnect", WinHttpConnectFn),
+            open_request: proc_fn!("WinHttpOpenRequest", WinHttpOpenRequestFn),
+            add_headers: proc_fn!("WinHttpAddRequestHeaders", WinHttpAddRequestHeadersFn),
+            send_request: proc_fn!("WinHttpSendRequest", WinHttpSendRequestFn),
+            receive_response: proc_fn!("WinHttpReceiveResponse", WinHttpReceiveResponseFn),
+            query_headers: proc_fn!("WinHttpQueryHeaders", WinHttpQueryHeadersFn),
+            query_avail: proc_fn!("WinHttpQueryDataAvailable", WinHttpQueryDataAvailableFn),
+            read_data: proc_fn!("WinHttpReadData", WinHttpReadDataFn),
+            close_handle: proc_fn!("WinHttpCloseHandle", WinHttpCloseHandleFn),
+        })
+    });
+    r.as_ref().map_err(|e| e.clone())
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-struct HandleGuard(*mut c_void);
+struct HandleGuard {
+    h: *mut c_void,
+    close: WinHttpCloseHandleFn,
+}
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.h.is_null() {
             unsafe {
-                WinHttpCloseHandle(self.0);
+                (self.close)(self.h);
             }
         }
     }
@@ -429,13 +445,14 @@ pub fn chat_completion(
     question: &str,
     world_state: Option<&str>,
 ) -> Result<String, String> {
+    let api = winhttp_api()?;
     let (secure, host, port, path) = parse_url(&acc.base_url)?;
     let body = build_chat_body(&acc.model, history, question, world_state);
     let body_bytes = body.as_bytes();
 
     unsafe {
-        let agent = to_wide("CTW-ZH-Overlay/0.232");
-        let h_sess = WinHttpOpen(
+        let agent = to_wide("CTW-ZH-Overlay/0.233");
+        let h_sess = (api.open)(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             std::ptr::null(),
@@ -445,20 +462,20 @@ pub fn chat_completion(
         if h_sess.is_null() {
             return Err("WinHttpOpen 失败".to_string());
         }
-        let _sg = HandleGuard(h_sess);
-        WinHttpSetTimeouts(h_sess, 5000, 8000, 15000, 35000);
+        let _sg = HandleGuard { h: h_sess, close: api.close_handle };
+        (api.set_timeouts)(h_sess, 5000, 8000, 15000, 35000);
 
         let w_host = to_wide(&host);
-        let h_conn = WinHttpConnect(h_sess, w_host.as_ptr(), port, 0);
+        let h_conn = (api.connect)(h_sess, w_host.as_ptr(), port, 0);
         if h_conn.is_null() {
             return Err(format!("无法连接服务器 {host}:{port}"));
         }
-        let _cg = HandleGuard(h_conn);
+        let _cg = HandleGuard { h: h_conn, close: api.close_handle };
 
         let verb = to_wide("POST");
         let w_path = to_wide(&path);
         let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
-        let h_req = WinHttpOpenRequest(
+        let h_req = (api.open_request)(
             h_conn,
             verb.as_ptr(),
             w_path.as_ptr(),
@@ -470,21 +487,21 @@ pub fn chat_completion(
         if h_req.is_null() {
             return Err("WinHttpOpenRequest 失败".to_string());
         }
-        let _rg = HandleGuard(h_req);
+        let _rg = HandleGuard { h: h_req, close: api.close_handle };
 
         let hdrs = format!(
             "Content-Type: application/json; charset=utf-8\r\nAuthorization: Bearer {}\r\n",
             acc.api_key
         );
         let w_hdrs = to_wide(&hdrs);
-        WinHttpAddRequestHeaders(
+        (api.add_headers)(
             h_req,
             w_hdrs.as_ptr(),
             u32::MAX,
             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
         );
 
-        let sent = WinHttpSendRequest(
+        let sent = (api.send_request)(
             h_req,
             std::ptr::null(),
             0,
@@ -496,13 +513,13 @@ pub fn chat_completion(
         if sent == 0 {
             return Err(format!("发送请求失败（请检查网络/接口地址 {host}）"));
         }
-        if WinHttpReceiveResponse(h_req, std::ptr::null_mut()) == 0 {
+        if (api.receive_response)(h_req, std::ptr::null_mut()) == 0 {
             return Err("等待 AI 服务器响应超时".to_string());
         }
 
         let mut status: u32 = 0;
         let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
+        (api.query_headers)(
             h_req,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             std::ptr::null(),
@@ -514,13 +531,13 @@ pub fn chat_completion(
         let mut raw = Vec::with_capacity(4096);
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(h_req, &mut avail) == 0 || avail == 0 {
+            if (api.query_avail)(h_req, &mut avail) == 0 || avail == 0 {
                 break;
             }
             let chunk = (avail as usize).min(16384);
             let mut buf = vec![0u8; chunk];
             let mut read: u32 = 0;
-            if WinHttpReadData(h_req, buf.as_mut_ptr() as *mut c_void, chunk as u32, &mut read) == 0
+            if (api.read_data)(h_req, buf.as_mut_ptr() as *mut c_void, chunk as u32, &mut read) == 0
                 || read == 0
             {
                 break;
