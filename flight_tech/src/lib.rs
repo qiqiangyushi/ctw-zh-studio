@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.660.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.670.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -2618,14 +2618,9 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
                 None
             }
         };
-        if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_info {
-            if let Some((rx, ry)) = rally_opt {
-                warp_squad_via_portal(base, &to_rally, rx, ry, "F10-out", true);
-            }
-            if let Some((hx, hy)) = home_opt {
-                warp_squad_via_portal(base, &to_home, hx, hy, "F10-home", true);
-            }
-        }
+        // No direct cross-map teleport: drones either enter a real cost-planned portal via
+        // `assign_portal_transits` or smoothly glide over terrain via corner-safe 8-dir A*.
+        let _ = warp_info;
     } else if !f10 {
         F10_HELD.store(false, Ordering::SeqCst);
     }
@@ -2741,14 +2736,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
     }
 
     let did_snap = warp_data.is_some();
-    if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_data {
-        if let Some((rx, ry)) = rally_opt {
-            warp_squad_via_portal(base, &to_rally, rx, ry, "out", false);
-        }
-        if let Some((hx, hy)) = home_opt {
-            warp_squad_via_portal(base, &to_home, hx, hy, "home", false);
-        }
-    }
+    let _ = warp_data;
     if let Some(msg) = tier_msg {
         log_line(&msg);
     }
@@ -2838,12 +2826,7 @@ unsafe extern "thiscall" fn hook_game_cast_magic(
                 None
             }
         };
-        if let Some((to_rally, to_home, home_opt)) = warp_info {
-            warp_squad_via_portal(base, &to_rally, tx, ty, src, true);
-            if let Some((hx, hy)) = home_opt {
-                warp_squad_via_portal(base, &to_home, hx, hy, "home", true);
-            }
-        }
+        let _ = warp_info;
     }
     ret
 }
@@ -2912,14 +2895,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.660 installed (base=0x{base:08X}, crossed-swords global rally + chain-aggro + dungeon portal exit)."
+            "Flight Tech v0.670 installed (base=0x{base:08X}, no direct warp: A* flight or real portal entry + crossed-swords rally)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.660).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.670).");
     install_hook_once();
     0
 }
