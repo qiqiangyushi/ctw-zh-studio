@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.530.
+//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.540.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -23,6 +23,12 @@
 //!     360-deg origin radius, anti-overkill spreading, hysteresis, FPS governor (`HIGH/MID/LOW`).
 //!   * **`叉号` (`flight_dismiss`)** exact `CastMagic` `+0x5C` clear + **`F9`** whole-map clear.
 
+mod policy;
+
+use policy::{
+    can_through_wall_hit, should_keep_zone_during_cooldown, DispatchHysteresis, FlightConfig,
+    HitLogLimiter, PX_PER_TILE,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
 use std::fs::OpenOptions;
@@ -30,6 +36,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use hudhook::mh::{MH_CreateHook, MH_EnableHook, MH_Initialize, MH_STATUS};
 use windows_sys::Win32::Foundation::HMODULE;
@@ -129,24 +136,18 @@ const ID_FISH: u32 = 0x0000_2000;
 
 const SIG_RADIUS_TURRET: i32 = 30;
 const SIG_RADIUS_TESLA: i32 = 32;
-const OUTER_PAD_TILES: f32 = 10.0;
-const PX_PER_TILE: f32 = 60.0;
-const ATTACK_COOLDOWN_SEC: f32 = 0.6;
-const DMG_TURRET: f32 = 10.0;
-const DMG_TESLA: f32 = 8.0;
 const DISMISS_RADIUS_TILES: f32 = 14.0;
-const RALLY_ENGAGE_RADIUS_TILES: f32 = 28.0;
 const PORTAL_WARP_DIST_PX: f32 = 22.0 * PX_PER_TILE;
 const PORTAL_ENTER_RADIUS_PX: f32 = 12.0 * PX_PER_TILE;
 const PORTAL_EXIT_MATCH_PX: f32 = 12.0 * PX_PER_TILE;
 const PORTAL_ARRIVE_PX: f32 = 0.6 * PX_PER_TILE;
 const PORTAL_GLIDE_SPEED: f32 = 300.0;
 const GLIDE_SPEED: f32 = 240.0;
-const PORTAL_COOLDOWN_SEC: f32 = 8.0;
 const RALLY_OUTSIDE_MIN_PX: f32 = 20.0 * PX_PER_TILE;
 const AUTO_RALLY_MIN_PX: f32 = 14.0 * PX_PER_TILE;
 const CROWD_PENALTY_SQ: f32 = (18.0 * PX_PER_TILE) * (18.0 * PX_PER_TILE);
 const HYSTERESIS_RATIO: f32 = 0.80;
+const CFG_RELOAD_INTERVAL_SEC: f32 = 1.0;
 
 type WorldGetResPtrFn = unsafe extern "thiscall" fn(*const c_void, i32) -> *const c_void;
 type MonstersUpdateFn = unsafe extern "thiscall" fn(*mut c_void, f32);
@@ -257,8 +258,12 @@ struct State {
     snap_timer: f32,
     attack_timer: f32,
     perf_log_timer: f32,
+    cfg_check_timer: f32,
+    cfg_last_mtime: Option<SystemTime>,
+    cfg: FlightConfig,
+    dispatch_hyst: DispatchHysteresis,
+    hit_log_limiter: HitLogLimiter,
     last_scan_us: u64,
-    hit_log_count: u32,
     lock_log_count: u32,
     mm_frames: u32,
     last_logged_bbox: Option<(i32, i32, i32, i32, i32)>,
@@ -303,8 +308,12 @@ fn default_state() -> State {
         snap_timer: 0.25,
         attack_timer: 0.0,
         perf_log_timer: 0.0,
+        cfg_check_timer: 0.0,
+        cfg_last_mtime: None,
+        cfg: FlightConfig::default(),
+        dispatch_hyst: DispatchHysteresis::default(),
+        hit_log_limiter: HitLogLimiter::default(),
         last_scan_us: 0,
-        hit_log_count: 0,
         lock_log_count: 0,
         mm_frames: 0,
         last_logged_bbox: None,
@@ -343,6 +352,43 @@ fn log_path() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("flight_tech.log")))
         .unwrap_or_else(|| PathBuf::from("flight_tech.log"))
+}
+
+fn cfg_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("flight_tech.cfg")))
+        .unwrap_or_else(|| PathBuf::from("flight_tech.cfg"))
+}
+
+fn maybe_reload_cfg(st: &mut State, create_if_missing: bool) -> Option<String> {
+    let path = cfg_path();
+    if !path.exists() {
+        if create_if_missing {
+            let def = FlightConfig::default();
+            if std::fs::write(&path, def.to_cfg_string()).is_ok() {
+                st.cfg_last_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                st.cfg = def;
+                return Some(format!("Config created: {} ({})", path.display(), st.cfg.summary()));
+            }
+        }
+        return None;
+    }
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if !create_if_missing && mtime.is_some() && mtime == st.cfg_last_mtime {
+        return None;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return None;
+    };
+    let (new_cfg, applied) = FlightConfig::parse(&text);
+    st.cfg_last_mtime = mtime;
+    if new_cfg != st.cfg || create_if_missing {
+        st.cfg = new_cfg;
+        Some(format!("Config reloaded ({applied} keys): {}", st.cfg.summary()))
+    } else {
+        None
+    }
 }
 
 fn log_line(msg: &str) {
@@ -801,7 +847,8 @@ unsafe fn warp_squad_via_portal(
         set_creature_target_cell(c, dest_x, dest_y);
         if let Ok(mut guard) = STATE.try_lock() {
             if let Some(st) = guard.as_mut() {
-                st.portal_cooldown.insert(c, PORTAL_COOLDOWN_SEC);
+                let cd = st.cfg.portal_cooldown_sec;
+                st.portal_cooldown.insert(c, cd);
                 clear_drone_target(st, c);
             }
         }
@@ -824,6 +871,7 @@ fn rebalance_squads(st: &mut State, force: bool) -> (Vec<(usize, f32, f32)>, Vec
         return (Vec::new(), Vec::new());
     }
     let Some(ref rally) = st.rally else {
+        st.dispatch_hyst.reset();
         let mut new_squad: HashSet<usize> = HashSet::new();
         let mut home_list: Vec<(usize, f32, f32)> = Vec::new();
         for g in &st.guards {
@@ -841,7 +889,7 @@ fn rebalance_squads(st: &mut State, force: bool) -> (Vec<(usize, f32, f32)>, Vec
 
     let rx = rally.x;
     let ry = rally.y;
-    let r_rad_sq = (RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE).powi(2);
+    let r_rad_sq = (st.cfg.rally_engage_radius_tiles * PX_PER_TILE).powi(2);
 
     let mut home_threat = 0.0f32;
     let mut rally_threat = 0.0f32;
@@ -868,7 +916,10 @@ fn rebalance_squads(st: &mut State, force: bool) -> (Vec<(usize, f32, f32)>, Vec
 
     let avail = n.saturating_sub(reserve);
     let rally_need = ((rally_threat * 1.5).ceil() as usize).max(2);
-    let target_dispatch = avail.min(rally_need);
+    let raw_dispatch = avail.min(rally_need);
+    let target_dispatch = st
+        .dispatch_hyst
+        .resolve(raw_dispatch, avail, force, st.cfg.dispatch_hold_sec);
 
     // 1:1 alternating role mixing (stable sorted by pointer)
     let mut turrets: Vec<&GuardSnap> = st
@@ -903,7 +954,7 @@ fn rebalance_squads(st: &mut State, force: bool) -> (Vec<(usize, f32, f32)>, Vec
         let was_rally = st.rally_squad.contains(&g.ptr);
         let want_rally = desired.contains(&g.ptr);
         let cooling = !force && st.portal_cooldown.get(&g.ptr).copied().unwrap_or(0.0) > 0.0;
-        let final_rally = if cooling { was_rally } else { want_rally };
+        let final_rally = should_keep_zone_during_cooldown(was_rally, want_rally, cooling);
         if final_rally {
             new_squad.insert(g.ptr);
         }
@@ -1091,22 +1142,23 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
     st.portals = portals;
 
     let (bx0, by0, bx1, by1) = if let Some((x0, y0, x1, y1, rooms)) = st.shelter_bbox {
+        let pad = st.cfg.outer_pad_tiles;
         let half_span = ((x1 - x0).abs().max((y1 - y0).abs()) * 0.5).ceil() as i32;
-        let radius = (half_span + OUTER_PAD_TILES as i32).clamp(16, st.tier.radius_cap_tiles());
+        let radius = (half_span + pad as i32).clamp(16, st.tier.radius_cap_tiles());
         st.active_radius = radius;
         let sig = (x0 as i32, y0 as i32, x1 as i32, y1 as i32, radius);
         if st.last_logged_bbox != Some(sig) {
             st.last_logged_bbox = Some(sig);
             log_line(&format!(
-                "Shelter ({rooms} rooms): X[{x0:.0}..{x1:.0}] Y[{y0:.0}..{y1:.0}] -> radius={radius} (tier={}, pad=+{OUTER_PAD_TILES:.0})",
+                "Shelter ({rooms} rooms): X[{x0:.0}..{x1:.0}] Y[{y0:.0}..{y1:.0}] -> radius={radius} (tier={}, pad=+{pad:.0})",
                 st.tier.label()
             ));
         }
         (
-            (x0.min(x1) - OUTER_PAD_TILES) * PX_PER_TILE,
-            (y0.min(y1) - OUTER_PAD_TILES) * PX_PER_TILE,
-            (x0.max(x1) + OUTER_PAD_TILES) * PX_PER_TILE,
-            (y0.max(y1) + OUTER_PAD_TILES) * PX_PER_TILE,
+            (x0.min(x1) - pad) * PX_PER_TILE,
+            (y0.min(y1) - pad) * PX_PER_TILE,
+            (x0.max(x1) + pad) * PX_PER_TILE,
+            (y0.max(y1) + pad) * PX_PER_TILE,
         )
     } else {
         st.active_radius = 24.min(st.tier.radius_cap_tiles());
@@ -1151,9 +1203,9 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
             if nm == "flying_turret_drone" || nm == "flying_tesla_drone" {
                 let Some((cx, cy)) = get_creature_pos(c, c_tf) else { continue };
                 if nm == "flying_turret_drone" {
-                    st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: DMG_TURRET, name: "flying_turret_drone" });
+                    st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: st.cfg.dmg_turret, name: "flying_turret_drone" });
                 } else {
-                    st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: DMG_TESLA, name: "flying_tesla_drone" });
+                    st.guards.push(GuardSnap { ptr: c, x: cx, y: cy, dmg: st.cfg.dmg_tesla, name: "flying_tesla_drone" });
                 }
                 continue;
             }
@@ -1219,7 +1271,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
     // Update rally idle expiration (auto-return home when battle is over)
     let mut recall_now = false;
     if let Some(ref mut r) = st.rally {
-        let r_rad_sq = (RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE).powi(2);
+        let r_rad_sq = (st.cfg.rally_engage_radius_tiles * PX_PER_TILE).powi(2);
         let has_enemy = st
             .enemies
             .iter()
@@ -1364,9 +1416,10 @@ unsafe fn run_through_wall_defense(base: usize) {
         let mut hits: Vec<(usize, f32)> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
-            let (ax, ay, ar) = if st.rally_squad.contains(&g.ptr) {
+            let in_rally = st.rally_squad.contains(&g.ptr);
+            let (ax, ay, ar) = if in_rally {
                 match rally_pos {
-                    Some((rx, ry)) => (rx, ry, RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE),
+                    Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
                     None => (g.x, g.y, radius_px),
                 }
             } else {
@@ -1376,7 +1429,8 @@ unsafe fn run_through_wall_defense(base: usize) {
                 }
             };
             if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, ax, ay, ar, true) {
-                if (ex - g.x).hypot(ey - g.y) > radius_px {
+                let dist_px = (ex - g.x).hypot(ey - g.y);
+                if !can_through_wall_hit(dist_px, radius_px, &st.cfg) {
                     continue;
                 }
                 let mut should_hit = false;
@@ -1388,17 +1442,20 @@ unsafe fn run_through_wall_defense(base: usize) {
                 }
                 if should_hit {
                     hits.push((ec, g.dmg));
-                    if st.hit_log_count < 15 {
-                        st.hit_log_count += 1;
-                        let dist_t = ((ex - g.x).hypot(ey - g.y)) / PX_PER_TILE;
+                    if let Some(suppressed) = st.hit_log_limiter.allow(st.cfg.hit_log_enabled, st.cfg.hit_log_interval_sec) {
+                        let dist_t = dist_px / PX_PER_TILE;
+                        let sq = if in_rally { "rally" } else { "home" };
                         logs.push(format!(
-                            "Through-wall hit: {} at ({:.0},{:.0}) -> {}:{:.1} at ({ex:.0},{ey:.0}) d={dist_t:.1}t dmg={:.1}",
+                            "Through-wall hit [{sq}]: {} ({:.1},{:.1}) -> {}:{:.1} ({:.1},{:.1}) d={dist_t:.1}t dmg={:.1} wall_r={:.0}t suppressed={suppressed}",
                             g.name,
-                            g.x,
-                            g.y,
+                            g.x / PX_PER_TILE,
+                            g.y / PX_PER_TILE,
                             ename,
                             (ehp - g.dmg).max(0.0),
-                            g.dmg
+                            ex / PX_PER_TILE,
+                            ey / PX_PER_TILE,
+                            g.dmg,
+                            st.cfg.through_wall_radius_tiles
                         ));
                     }
                 }
@@ -1474,7 +1531,7 @@ unsafe extern "thiscall" fn hook_drone_get_enemy(this: *mut c_void) -> *mut c_vo
                 let radius_px = st.active_radius as f32 * PX_PER_TILE;
                 let (ax, ay, ar) = if st.rally_squad.contains(&mob) {
                     match st.rally.as_ref().map(|r| (r.x, r.y)) {
-                        Some((rx, ry)) => (rx, ry, RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE),
+                        Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
                         None => (gx, gy, radius_px),
                     }
                 } else {
@@ -1549,7 +1606,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     let hpos = shelter_center_px(st.shelter_bbox);
                     let (ax, ay, ar) = if in_rally {
                         match rpos {
-                            Some((rx, ry)) => (rx, ry, RALLY_ENGAGE_RADIUS_TILES * PX_PER_TILE),
+                            Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
                             None => (0.0, 0.0, -1.0),
                         }
                     } else {
@@ -1663,8 +1720,9 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                 set_creature_target_cell(mob, dx, dy);
                 if let Ok(mut guard) = STATE.try_lock() {
                     if let Some(st) = guard.as_mut() {
+                        let cd = st.cfg.portal_cooldown_sec;
                         st.portal_transit.remove(&mob);
-                        st.portal_cooldown.insert(mob, PORTAL_COOLDOWN_SEC);
+                        st.portal_cooldown.insert(mob, cd);
                     }
                 }
                 log_line(&format!(
@@ -1744,10 +1802,20 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         F10_HELD.store(false, Ordering::SeqCst);
     }
 
-    let (frames, do_attack, tier_msg, perf_msg, warp_data) = {
+    let (frames, do_attack, cfg_msg, tier_msg, perf_msg, warp_data) = {
         let Ok(mut guard) = STATE.try_lock() else { return };
         let st = guard.get_or_insert_with(default_state);
         st.mm_frames = st.mm_frames.saturating_add(1);
+        st.dispatch_hyst.tick(clamped_dt);
+        st.hit_log_limiter.tick(clamped_dt);
+
+        st.cfg_check_timer += clamped_dt;
+        let cfg_msg = if st.cfg_check_timer >= CFG_RELOAD_INTERVAL_SEC {
+            st.cfg_check_timer = 0.0;
+            maybe_reload_cfg(st, false)
+        } else {
+            None
+        };
 
         if !st.portal_cooldown.is_empty() {
             st.portal_cooldown.retain(|_, v| {
@@ -1798,7 +1866,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         };
 
         st.attack_timer += clamped_dt;
-        let atk = if st.attack_timer >= ATTACK_COOLDOWN_SEC {
+        let atk = if st.attack_timer >= st.cfg.attack_cooldown_sec {
             st.attack_timer = 0.0;
             true
         } else {
@@ -1826,8 +1894,12 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
             None
         };
 
-        (st.mm_frames, atk, tier_msg, perf_msg, warp_data)
+        (st.mm_frames, atk, cfg_msg, tier_msg, perf_msg, warp_data)
     };
+
+    if let Some(msg) = cfg_msg {
+        log_line(&msg);
+    }
 
     if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_data {
         if let Some((rx, ry)) = rally_opt {
@@ -1990,15 +2062,21 @@ fn install_hook_once() {
             }
         }
 
+        if let Ok(mut guard) = STATE.try_lock() {
+            let st = guard.get_or_insert_with(default_state);
+            if let Some(msg) = maybe_reload_cfg(st, true) {
+                log_line(&msg);
+            }
+        }
         log_line(&format!(
-            "Flight Tech v0.530 installed (base=0x{base:08X}, 8s portal/squad hysteresis + AI-position glide + anchor targeting)."
+            "Flight Tech v0.540 installed (base=0x{base:08X}, hot-reload cfg + dispatch hysteresis + wall_r gate + rate-limited hit log)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.530).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.540).");
     install_hook_once();
     0
 }
