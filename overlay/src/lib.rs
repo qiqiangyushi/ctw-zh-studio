@@ -398,6 +398,10 @@ struct OverlayApp {
     ai_fab_dragging: bool,
     ai_fab_drag_off: [f32; 2],
     ai_fab_tex: Option<imgui::TextureId>,
+    fusion_fab_tex: Option<imgui::TextureId>,
+    fusion_pos: Option<[f32; 2]>,
+    fusion_dragging: bool,
+    fusion_drag_off: [f32; 2],
     ai_theme_idx: u8,
     item_bar_pos: Option<[f32; 2]>,
     item_bar_dragging: bool,
@@ -498,7 +502,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.233 就绪（登录页 4 主题完整适配 + 背包增减条移至问号正下方 + 系统 WinHTTP 直连 + 顶栏融合开关）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.234 就绪（古金四色玻璃「智能融合」徽章 + 本机桥接引导优化）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -508,6 +512,10 @@ impl OverlayApp {
             ai_fab_dragging: false,
             ai_fab_drag_off: [0.0, 0.0],
             ai_fab_tex: None,
+            fusion_fab_tex: None,
+            fusion_pos: None,
+            fusion_dragging: false,
+            fusion_drag_off: [0.0, 0.0],
             ai_theme_idx: load_ai_theme(),
             item_bar_pos: None,
             item_bar_dragging: false,
@@ -806,7 +814,7 @@ impl OverlayApp {
                         (0u8, "DeepSeek"),
                         (1u8, "OpenAI"),
                         (2u8, "智谱GLM"),
-                        (3u8, "本机桥接"),
+                        (3u8, "本机桥接(需脚本)"),
                         (4u8, "自定义"),
                     ]
                     .iter()
@@ -848,7 +856,8 @@ impl OverlayApp {
                         drop(_mw);
                     } else {
                         drop(_lw);
-                        ui.text_disabled("本机桥接模式：对接 127.0.0.1:18765（支持语音/截屏识图）");
+                        ui.text_disabled("本机桥接模式：需先运行 start_ai_bridge.bat（支持语音/截屏）。");
+                        ui.text_disabled("没有桥接脚本？请点上方 DeepSeek / OpenAI / 智谱GLM 填 Key 直连。");
                     }
                     ui.spacing();
                     let _cs = ui.push_style_color(imgui::StyleColor::Button, th.send_btn);
@@ -895,7 +904,12 @@ impl OverlayApp {
                                 a.display_tag()
                             ));
                             ui.same_line();
-                            if ui.button(format!("切换##aisw_{i}")) {
+                            let sw_lbl = if is_cur {
+                                format!("进入对话##aisw_{i}")
+                            } else {
+                                format!("切换##aisw_{i}")
+                            };
+                            if ui.button(sw_lbl) {
                                 act_sw = Some(i);
                             }
                             ui.same_line();
@@ -1087,6 +1101,19 @@ impl OverlayApp {
                                 );
                                 ui.text_wrapped(&self.ai_bridge.output);
                                 drop(_te);
+                                if self.ai_auth.current().map(|a| a.is_bridge).unwrap_or(false) {
+                                    ui.spacing();
+                                    let _cs = ui.push_style_color(imgui::StyleColor::Button, th.send_btn);
+                                    let _csh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.send_hover);
+                                    let _cst = ui.push_style_color(imgui::StyleColor::Text, th.btn_text);
+                                    if ui.button("改用 API Key 直连##ai_switch_api") {
+                                        self.ai_auth.apply_preset(0);
+                                        self.ai_auth.show_login = true;
+                                    }
+                                    drop(_cst);
+                                    drop(_csh);
+                                    drop(_cs);
+                                }
                             }
                         }
                         if self.ai_bridge.auto_scroll {
@@ -1233,7 +1260,7 @@ impl OverlayApp {
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
 
-    /// 紧靠左上角原版 4 策略木栏右侧的精简「智能融合」快捷开关（仅在进存档后显示）。
+    /// 左上角原版策略栏旁与 AI 按钮同款古金四色玻璃「智能融合」圆形徽章（仅进存档后显示，左键开/关，中键拖动）。
     fn draw_fusion_quick_chip(&mut self, ui: &Ui) {
         if self.warehouse_cache.is_none() && self.frame_count % 60 != 0 {
             return;
@@ -1245,53 +1272,113 @@ impl OverlayApp {
             return;
         }
         let ds = ui.io().display_size;
-        let scale = (ds[1] / 1440.0).clamp(0.65, 1.45);
-        let active = SMART_AI_ENABLED.load(Ordering::Relaxed)
+        let scale = (ds[1] / 1440.0).clamp(0.62, 1.5);
+        let size = (82.0 * scale).round().clamp(52.0, 118.0);
+        let max_x = (ds[0] - size - 6.0).max(6.0);
+        let max_y = (ds[1] - size - 6.0).max(6.0);
+        // Sits cleanly right of the native green gear icon (x=425, cy=111 at 2560x1440), zero overlap.
+        let def_x = (440.0 * scale).clamp(6.0, max_x);
+        let def_y = (111.0 * scale - size * 0.5).clamp(6.0, max_y);
+        let mut pos = self.fusion_pos.unwrap_or([def_x, def_y]);
+        pos[0] = pos[0].clamp(6.0, max_x);
+        pos[1] = pos[1].clamp(6.0, max_y);
+
+        if self.fusion_dragging {
+            if ui.is_mouse_down(imgui::MouseButton::Middle) {
+                let mp = ui.io().mouse_pos;
+                pos[0] = (mp[0] - self.fusion_drag_off[0]).clamp(6.0, max_x);
+                pos[1] = (mp[1] - self.fusion_drag_off[1]).clamp(6.0, max_y);
+                self.fusion_pos = Some(pos);
+            } else {
+                self.fusion_dragging = false;
+            }
+        }
+
+        let active_mode = SMART_AI_ENABLED.load(Ordering::Relaxed)
             && AI_SKILL_POLICY.load(Ordering::Relaxed) == 4;
-        let th = ai_theme_palette(self.ai_theme_idx);
-        let chip_w = (96.0 * scale).round().clamp(78.0, 120.0);
-        let chip_h = (32.0 * scale).round().clamp(26.0, 40.0);
-        let px = (420.0 * scale).clamp(8.0, (ds[0] - chip_w - 8.0).max(8.0));
-        let py = (108.0 * scale).clamp(8.0, (ds[1] - chip_h - 8.0).max(8.0));
+        let tex_opt = self.fusion_fab_tex;
         let _c_bg = ui.push_style_color(imgui::StyleColor::WindowBg, [0.0, 0.0, 0.0, 0.0]);
         let _c_bd = ui.push_style_color(imgui::StyleColor::Border, [0.0, 0.0, 0.0, 0.0]);
         let _v_wb = ui.push_style_var(imgui::StyleVar::WindowBorderSize(0.0));
         let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([0.0, 0.0]));
-        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(14.0));
-        let (bc, bh, tc) = if active {
-            (th.send_btn, th.send_hover, th.btn_text)
-        } else {
-            (th.win_bg, th.frame_hover, th.text)
-        };
-        let _cb = ui.push_style_color(imgui::StyleColor::Button, bc);
-        let _cbh = ui.push_style_color(imgui::StyleColor::ButtonHovered, bh);
-        let _cba = ui.push_style_color(imgui::StyleColor::ButtonActive, bh);
-        let _ct = ui.push_style_color(imgui::StyleColor::Text, tc);
-        ui.window("##ctw_fusion_chip")
-            .position([px, py], Condition::Always)
-            .size([chip_w, chip_h], Condition::Always)
+
+        let mut clicked = false;
+        let mut hovered = false;
+        ui.window("##ctw_fusion_medallion")
+            .position(pos, Condition::Always)
+            .size([size, size], Condition::Always)
             .title_bar(false)
             .resizable(false)
             .scroll_bar(false)
             .movable(false)
             .build(|| {
-                let lbl = if active { "智能融合:开" } else { "智能融合" };
-                if ui.button_with_size(lbl, [chip_w, chip_h]) {
-                    if active {
-                        AI_SKILL_POLICY.store(0, Ordering::Relaxed);
-                        self.report(Ok("已切回：默认均衡（原版权重）".to_string()));
-                    } else {
-                        AI_SKILL_POLICY.store(4, Ordering::Relaxed);
-                        SMART_AI_ENABLED.store(true, Ordering::Relaxed);
-                        self.report(Ok("已开启：智能融合（护门+探索者+补刀+低血避战）".to_string()));
-                    }
+                let win_pos = ui.window_pos();
+                let center = [win_pos[0] + size * 0.5, win_pos[1] + size * 0.5];
+                clicked = ui.invisible_button("##fusion_medallion_btn", [size, size]);
+                hovered = ui.is_item_hovered();
+                let pressed = ui.is_item_active();
+                let dl = ui.get_window_draw_list();
+                let draw_r = if pressed { size * 0.45 } else { size * 0.485 };
+
+                // Subtle dark wooden socket backdrop so it blends natively with TaskEqualizer bar.
+                dl.add_circle(center, draw_r + 2.0, [0.22f32, 0.14, 0.07, 0.85])
+                    .filled(true)
+                    .num_segments(48)
+                    .build();
+
+                // Radiant golden halo when Smart Fusion is active (or hovered).
+                if active_mode {
+                    dl.add_circle(center, draw_r + 2.6, [1.0f32, 0.84, 0.30, 0.82])
+                        .thickness(2.6)
+                        .num_segments(48)
+                        .build();
+                } else if hovered {
+                    dl.add_circle(center, draw_r + 2.0, [0.95f32, 0.86, 0.55, 0.50])
+                        .thickness(2.0)
+                        .num_segments(48)
+                        .build();
                 }
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(
-                        "点击一键切换「智能融合」矮人 AI 模式\n（完整 5 种策略与滑块对照见 F8 → 策略）",
-                    );
+
+                let p_min = [center[0] - draw_r, center[1] - draw_r];
+                let p_max = [center[0] + draw_r, center[1] + draw_r];
+                if let Some(tex_id) = tex_opt {
+                    let tint = if pressed {
+                        [0.88f32, 0.82, 0.72, 1.0]
+                    } else if active_mode {
+                        [1.0f32, 1.0, 1.0, 1.0]
+                    } else {
+                        [0.58f32, 0.56, 0.54, 0.90]
+                    };
+                    dl.add_image(tex_id, p_min, p_max).col(tint).build();
+                } else {
+                    dl.add_circle(center, draw_r - 2.0, [0.76f32, 0.62, 0.28, 1.0])
+                        .filled(true)
+                        .num_segments(48)
+                        .build();
+                }
+                if hovered {
+                    let st_txt = if active_mode { "已开启" } else { "已关闭" };
+                    ui.tooltip_text(format!(
+                        "智能融合矮人策略：{st_txt}\n左键开/关 · 中键拖动微调\n（护门+探索者+补刀+低血避战 · 详见 F8 策略）"
+                    ));
                 }
             });
+
+        if clicked {
+            if active_mode {
+                AI_SKILL_POLICY.store(0, Ordering::Relaxed);
+                self.report(Ok("已切回：默认均衡（原版权重）".to_string()));
+            } else {
+                AI_SKILL_POLICY.store(4, Ordering::Relaxed);
+                SMART_AI_ENABLED.store(true, Ordering::Relaxed);
+                self.report(Ok("已开启：智能融合（护门+探索者+补刀+低血避战）".to_string()));
+            }
+        }
+        if hovered && ui.is_mouse_clicked(imgui::MouseButton::Middle) {
+            let mp = ui.io().mouse_pos;
+            self.fusion_dragging = true;
+            self.fusion_drag_off = [mp[0] - pos[0], mp[1] - pos[1]];
+        }
     }
 
     /// 选中物品后，在「作坊/仓库」或「商店」的 (i) 按钮左侧出现的紧凑增减胶囊条
@@ -1801,6 +1888,14 @@ impl ImguiRenderLoop for OverlayApp {
             }
             Err(e) => log_line(&format!("AI medallion texture load failed (using vector fallback): {e:?}")),
         }
+        const FUSION_MEDALLION_RGBA: &[u8] = include_bytes!("../assets/fusion_medallion_160.rgba");
+        match render_context.load_texture(FUSION_MEDALLION_RGBA, 160, 160) {
+            Ok(tid) => {
+                self.fusion_fab_tex = Some(tid);
+                log_line("Loaded circular antique-gold Fusion medallion texture (160x160 RGBA).");
+            }
+            Err(e) => log_line(&format!("Fusion medallion texture load failed: {e:?}")),
+        }
         match install_game_hooks() {
             Ok(msg) => {
                 self.hook_status = msg.clone();
@@ -1815,7 +1910,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.233 initialized.");
+        log_line("D3D11 ImGui overlay v0.234 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1895,7 +1990,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.233")
+        ui.window("CTW增强 游戏内实时控制台 v0.234")
             .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
@@ -1921,7 +2016,7 @@ impl ImguiRenderLoop for OverlayApp {
                 let row_cur = ui.cursor_pos();
                 let row_w = ui.content_region_avail()[0];
                 let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
-                ui.text("▼  CTW增强 游戏内实时控制台 v0.233");
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.234");
                 drop(_tc_t);
 
                 // Far right: 4-dot theme switcher + close button ×
@@ -2583,7 +2678,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.233)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.234)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
