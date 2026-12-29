@@ -1,4 +1,4 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.600.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.610.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
 //! hysteresis, portal route planning, portal cooldown stability, LOS attack range,

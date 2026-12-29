@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.600.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.610.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -93,6 +93,11 @@ const OFF_MM_CREATURES_END: usize = 0x10;
 const OFF_CREATURE_TRANSFORM: usize = 0x74;
 const OFF_CREATURE_NAME_SSO: usize = 0x158;
 const OFF_BASEMOB_RADIUS: usize = 0x1F4;
+// Byte-verified in AI::UpdateCommon (0x00223EF0..0x00223F5F):
+// When mob+0x27D != 0 && mob+0x4DE != 0, entering any solid front block not in mob+0x3E0
+// calls this->Kill() + AI::Kill() instantly, completely ignoring healt=3000.
+// Native flying/ghost entities clear this byte to 0 (e.g. 0x270A37, 0x2D0BBD, 0x6DC0A2).
+const OFF_CREATURE_KILL_IN_BLOCK: usize = 0x4DE;
 const OFF_CREATURE_BATTLE_ENTITY: usize = 0x568;
 // Byte-verified in IEnemyBase::TargetSelect (0x003EAED0) & Monster::Kill (0x005CAFB7):
 // *(u8*)(IEnemyBase + 0x08) == *(u8*)(Creature + 0x570) is the crossed-swords attack mark.
@@ -1874,6 +1879,11 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
             let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
             if mob >= 0x10000 {
                 *((mob + OFF_BASEMOB_RADIUS) as *mut i32) = radius;
+                let kill_in_block = (mob + OFF_CREATURE_KILL_IN_BLOCK) as *mut u8;
+                if *kill_in_block != 0 {
+                    *kill_in_block = 0;
+                    log_line("Cleared kill-in-block flag (mob+0x4DE: 1 -> 0) on drone.");
+                }
                 let tf = *((mob + OFF_CREATURE_TRANSFORM) as *const usize);
                 if let Some(tr) = transit {
                     transit_goal = Some((mob, tf, tr.src_x, tr.src_y, tr.dst_x, tr.dst_y));
@@ -2356,14 +2366,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.600 installed (base=0x{base:08X}, tight home threat + manual min-1 + quiet Pit escape + Spark VFX)."
+            "Flight Tech v0.610 installed (base=0x{base:08X}, anti-block-crush +0x4DE=0 + tight home threat + manual min-1 + Spark VFX)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.600).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.610).");
     install_hook_once();
     0
 }
