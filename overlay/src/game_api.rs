@@ -933,12 +933,26 @@ pub fn read_selected_dialog_item() -> Option<SelectedDialogItem> {
             }
         }
 
-        // 3. InventoryDialog (Game::IsInventoryDialogOpen 0x00449770 / FillingCraftTable 0x004E0571)
-        if found.is_none() {
+        // 3. InventoryDialog (作坊/仓库: Game::ShowInventoryDialog 0x00458B67 sets state==0x0B & Game+0x1D8)
+        if found.is_none() && *((game + 0xF0) as *const i32) == 0x0B {
             let inv = *((game + 0x1D8) as *const usize);
             if inv >= 0x10000 {
-                let rid = *((inv + 0x15C) as *const i32);
-                if rid >= 0 && (rid as usize) < res_count {
+                // Check CraftTablePanel product first (recipe selected), else warehouse item (+0x15C).
+                let mut rid = -1i32;
+                let table = *((inv + 0x1B8) as *const usize);
+                if table >= 0x10000 {
+                    let prod = *((table + 0x08) as *const i32);
+                    if prod >= 0 && (prod as usize) < res_count {
+                        rid = prod;
+                    }
+                }
+                if rid < 0 {
+                    let sel = *((inv + 0x15C) as *const i32);
+                    if sel >= 0 && (sel as usize) < res_count {
+                        rid = sel;
+                    }
+                }
+                if rid >= 0 {
                     found = Some((rid, "作坊/仓库"));
                 }
             }

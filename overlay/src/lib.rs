@@ -399,6 +399,7 @@ struct OverlayApp {
     item_bar_pos: Option<[f32; 2]>,
     item_bar_dragging: bool,
     item_bar_drag_off: [f32; 2],
+    last_logged_sel_id: Option<(i32, &'static str)>,
     hover_bar_text: String,
     last_hover_world: Option<String>,
     locked_world_state: Option<String>,
@@ -490,7 +491,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.225 就绪（作坊/仓库/商店/装备选中物品即显快捷增减条 + 中文搜物品）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.226 就绪（增减条贴合问号(i)左侧 + 支持配方与库存）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -503,6 +504,7 @@ impl OverlayApp {
             item_bar_pos: load_item_bar_pos(),
             item_bar_dragging: false,
             item_bar_drag_off: [0.0, 0.0],
+            last_logged_sel_id: None,
             hover_bar_text: "悬停：空 | 坐标 (0,0)".to_string(),
             last_hover_world: None,
             locked_world_state: None,
@@ -1035,19 +1037,30 @@ impl OverlayApp {
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
 
-    /// 作坊/仓库/商店打开并选中任意物品时，自动浮现的快捷数量增减胶囊条（同步 4 套主题，中键拖动记忆位置）。
+    /// 选中物品后，紧贴底部 (i) 按钮左侧出现的紧凑数量增减胶囊条（同步 4 套主题，中键拖动记忆位置）。
     fn draw_selected_item_bar(&mut self, ui: &Ui) {
         let Some(item) = read_selected_dialog_item() else {
             self.item_bar_dragging = false;
+            self.last_logged_sel_id = None;
             return;
         };
+        let key = (item.id, item.source);
+        if self.last_logged_sel_id != Some(key) {
+            self.last_logged_sel_id = Some(key);
+            log_line(&format!(
+                "SelectedItem [{}]: id={} name={} zh={} count={}",
+                item.source, item.id, item.name, item.zh, item.count
+            ));
+        }
+
         let ds = ui.io().display_size;
-        let bar_w = 430.0f32;
-        let bar_h = 40.0f32;
-        let max_x = (ds[0] - bar_w - 6.0).max(4.0);
-        let max_y = (ds[1] - bar_h - 6.0).max(4.0);
-        let def_x = ((ds[0] - bar_w) * 0.5).clamp(4.0, max_x);
-        let def_y = (ds[1] * 0.87).clamp(4.0, max_y);
+        let bar_w = 248.0f32;
+        let bar_h = 34.0f32;
+        let max_x = (ds[0] - bar_w - 4.0).max(4.0);
+        let max_y = (ds[1] - bar_h - 4.0).max(4.0);
+        // Verified from user 2560x1440 screenshot: round gold (i) button left edge = 0.6697*w, center_y = 0.8590*h.
+        let def_x = (ds[0] * 0.666 - bar_w).clamp(4.0, max_x);
+        let def_y = (ds[1] * 0.859 - bar_h * 0.5).clamp(4.0, max_y);
         let mut pos = self.item_bar_pos.unwrap_or([def_x, def_y]);
         pos[0] = pos[0].clamp(4.0, max_x);
         pos[1] = pos[1].clamp(4.0, max_y);
@@ -1071,10 +1084,11 @@ impl OverlayApp {
         let _c_bh = ui.push_style_color(imgui::StyleColor::ButtonHovered, th.clr_hover);
         let _c_ba = ui.push_style_color(imgui::StyleColor::ButtonActive, th.clr_hover);
         let _c_tx = ui.push_style_color(imgui::StyleColor::Text, th.text);
-        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(12.0));
-        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(7.0));
-        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([10.0, 7.0]));
-        let _v_sp = ui.push_style_var(imgui::StyleVar::ItemSpacing([5.0, 4.0]));
+        let _v_wr = ui.push_style_var(imgui::StyleVar::WindowRounding(10.0));
+        let _v_fr = ui.push_style_var(imgui::StyleVar::FrameRounding(6.0));
+        let _v_wp = ui.push_style_var(imgui::StyleVar::WindowPadding([6.0, 5.0]));
+        let _v_fp = ui.push_style_var(imgui::StyleVar::FramePadding([5.0, 3.0]));
+        let _v_sp = ui.push_style_var(imgui::StyleVar::ItemSpacing([4.0, 3.0]));
 
         let mut delta_act: Option<i32> = None;
         let mut bar_hovered = false;
@@ -1086,22 +1100,30 @@ impl OverlayApp {
             .scroll_bar(false)
             .movable(false)
             .build(|| {
-                let wp = ui.window_pos();
-                if th.ribbon {
-                    draw_4color_ribbon(ui, wp, bar_w);
-                }
-                let _tc = ui.push_style_color(imgui::StyleColor::Text, th.user_text);
-                ui.text(format!("{} ({})", item.zh, item.count));
-                drop(_tc);
-                if ui.is_item_hovered() {
-                    ui.tooltip_text(format!(
-                        "{} · ID={} ({})\n中键拖动调整位置",
-                        item.source, item.id, item.name
-                    ));
-                }
+                let mut first = true;
                 for (lbl, target) in [
                     ("-10", (item.count - 10).max(0)),
                     ("-1", (item.count - 1).max(0)),
+                ] {
+                    if !first {
+                        ui.same_line();
+                    }
+                    first = false;
+                    if ui.button(format!("{lbl}##qib_{lbl}")) {
+                        delta_act = Some(target);
+                    }
+                }
+                ui.same_line();
+                let _tc = ui.push_style_color(imgui::StyleColor::Text, th.user_text);
+                ui.text(format!("{}", item.count));
+                drop(_tc);
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(format!(
+                        "{} · {} ({})\n中键拖动微调位置",
+                        item.source, item.zh, item.name
+                    ));
+                }
+                for (lbl, target) in [
                     ("+1", (item.count + 1).min(99_999)),
                     ("+10", (item.count + 10).min(99_999)),
                     ("999", 999),
@@ -1277,7 +1299,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.225 initialized.");
+        log_line("D3D11 ImGui overlay v0.226 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1353,7 +1375,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.225")
+        ui.window("CTW增强 游戏内实时控制台 v0.226")
             .title_bar(false)
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
@@ -1379,7 +1401,7 @@ impl ImguiRenderLoop for OverlayApp {
                 let row_cur = ui.cursor_pos();
                 let row_w = ui.content_region_avail()[0];
                 let _tc_t = ui.push_style_color(imgui::StyleColor::Text, th.text);
-                ui.text("▼  CTW增强 游戏内实时控制台 v0.225");
+                ui.text("▼  CTW增强 游戏内实时控制台 v0.226");
                 drop(_tc_t);
 
                 // Far right: 4-dot theme switcher + close button ×
@@ -2041,7 +2063,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.225)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.226)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
