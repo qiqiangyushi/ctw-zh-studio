@@ -23,6 +23,9 @@ jobs:
         with:
           workspaces: flight_tech
 
+      - name: Run offline simulation unit tests
+        run: cargo test --lib --target i686-pc-windows-msvc --manifest-path flight_tech/Cargo.toml
+
       - name: Build 32-bit x86 flight_tech.dll
         run: cargo build --release --target i686-pc-windows-msvc --manifest-path flight_tech/Cargo.toml
 
