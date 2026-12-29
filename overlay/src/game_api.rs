@@ -76,7 +76,8 @@ const OFF_SKILLS_BEGIN: usize = 0x08;           // SkillItem* begin (Skills::Fin
 const OFF_SKILLS_END: usize = 0x0C;             // SkillItem* end
 const SKILL_ITEM_STRIDE: usize = 0x2C;          // 44 bytes (magic 0x2E8BA2E9 >> 3)
 const OFF_SKILL_DESC_NAME: usize = 0x50;        // std::string on Skill* (Skills::FindSkillByName 0x6DF0FF)
-const OFF_DLG_LAYOUT_OBJ: usize = 0x108;        // Dialog base root engLayoutObject* (0x385070)
+const OFF_DLG_LAYOUT_OBJ: usize = 0x118;        // Dialog base root IControl*/engLayoutObject* (0x385F13)
+const OFF_DLG_LAYOUT_ALT: usize = 0x12C;        // Dialog base overlay container (0x3850BA)
 const OFF_LAYOUT_VAR_NAME: usize = 0x68;        // std::string (engLayoutObject::GetVarName 0x961C40)
 const OFF_LAYOUT_SIZE: usize = 0x88;            // [f32; 2] (engLayoutObject::GetSize 0x961C10)
 const OFF_LAYOUT_GLOBAL_POS: usize = 0xF8;      // [f32; 2] (engLayoutObject::GetGlobalPos 0x961B30)
@@ -1188,19 +1189,74 @@ pub fn read_active_dialog_anchor(ds: [f32; 2]) -> DialogAnchor {
             };
         }
         let root = *((dlg + OFF_DLG_LAYOUT_OBJ) as *const usize);
+        let alt = *((dlg + OFF_DLG_LAYOUT_ALT) as *const usize);
         let mut best_rect: Option<[f32; 4]> = None;
         let mut info_rect: Option<[f32; 4]> = None;
         let mut diag: Vec<String> = Vec::new();
         let mut visited = 0usize;
+        let mut sz_dbg = [0.0f32; 2];
+        let mut sc_dbg = [0.0f32; 2];
+
+        // Byte-verified CraftWorld.exe dialog centering math (0x385F13..0x385FFB):
+        //   size  = root->vtable[+0x94]()  -> &[f32; 2]
+        //   scale = root->vtable[+0x84]()  -> &[f32; 2]
+        //   x0 = floor(sw/2) - floor(size.x * scale.x * 0.5 + 0.5)
+        //   y0 = floor(sh/2) - floor(size.y * scale.y * 0.5 + 0.5)
+        type Vec2GetterFn = unsafe extern "thiscall" fn(*const c_void) -> *const [f32; 2];
         if root >= 0x10000 {
-            walk_layout_tree(root, ds, 0, &mut visited, &mut best_rect, &mut info_rect, &mut diag);
+            let vtbl = *(root as *const usize);
+            if vtbl >= 0x10000 {
+                let get_sz_p = *((vtbl + 0x94) as *const usize);
+                let get_sc_p = *((vtbl + 0x84) as *const usize);
+                if get_sz_p >= 0x10000 && get_sc_p >= 0x10000 {
+                    let get_sz: Vec2GetterFn = std::mem::transmute(get_sz_p as *const c_void);
+                    let get_sc: Vec2GetterFn = std::mem::transmute(get_sc_p as *const c_void);
+                    let szp = get_sz(root as *const c_void);
+                    let scp = get_sc(root as *const c_void);
+                    if !szp.is_null() && !scp.is_null() {
+                        let sz = *szp;
+                        let sc = *scp;
+                        sz_dbg = sz;
+                        sc_dbg = sc;
+                        if sz[0].is_finite()
+                            && sz[1].is_finite()
+                            && sc[0].is_finite()
+                            && sc[1].is_finite()
+                        {
+                            let rw = sz[0].abs() * sc[0].abs();
+                            let rh = sz[1].abs() * sc[1].abs();
+                            if rw >= 180.0
+                                && rh >= 180.0
+                                && rw <= ds[0] * 1.15
+                                && rh <= ds[1] * 1.15
+                            {
+                                let x0 = (ds[0] * 0.5).floor() - (rw * 0.5 + 0.5).floor();
+                                let y0 = (ds[1] * 0.5).floor() - (rh * 0.5 + 0.5).floor();
+                                best_rect = Some([x0, y0, x0 + rw, y0 + rh]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut tree_rect = None;
+            walk_layout_tree(root, ds, 0, &mut visited, &mut tree_rect, &mut info_rect, &mut diag);
+            if best_rect.is_none() {
+                best_rect = tree_rect;
+            }
+        }
+        if best_rect.is_none() && alt >= 0x10000 {
+            walk_layout_tree(alt, ds, 0, &mut visited, &mut best_rect, &mut info_rect, &mut diag);
         }
         // One-shot diagnostic log per (state, dlg) so exact live UI rects are visible.
         static LAST_LAYOUT_KEY: AtomicUsize = AtomicUsize::new(0);
         let key = dlg ^ ((state as usize) << 1) ^ ((ds[0] as usize) << 3);
         if LAST_LAYOUT_KEY.swap(key, Ordering::Relaxed) != key {
             crate::log_line(&format!(
-                "UiLayoutDiag: state=0x{state:X} dlg=0x{dlg:X} root=0x{root:X} ds=({:.0},{:.0}) rect={:?} info={:?} nodes=[{}]",
+                "UiLayoutDiag: state=0x{state:X} dlg=0x{dlg:X} root118=0x{root:X} alt12c=0x{alt:X} sz=({:.0},{:.0}) sc=({:.2},{:.2}) ds=({:.0},{:.0}) rect={:?} info={:?} nodes=[{}]",
+                sz_dbg[0],
+                sz_dbg[1],
+                sc_dbg[0],
+                sc_dbg[1],
                 ds[0],
                 ds[1],
                 best_rect.map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32]),
