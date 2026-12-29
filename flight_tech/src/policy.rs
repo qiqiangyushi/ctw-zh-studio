@@ -743,8 +743,12 @@ mod tests {
         let (home, new_q, old_q) = allocate_squads(10, 0.0, 20.0, 15.0, true, true, true);
         assert_eq!((home, new_q, old_q), (2, 6, 2));
 
-        // Tight home emergency (avail=2) -> new rally gets both, old gets 0!
+        // Tight home emergency (7 * 0.35 -> 3 + 2 * 1.2 -> 3 => reserve=6, avail=1) -> new gets 1, old gets 0!
         let (home, new_q, old_q) = allocate_squads(7, 2.0, 10.0, 10.0, true, true, true);
+        assert_eq!((home, new_q, old_q), (6, 1, 0));
+
+        // Moderate home threat (reserve=5, avail=2) -> new gets both, old gets 0!
+        let (home, new_q, old_q) = allocate_squads(7, 1.0, 10.0, 10.0, true, true, true);
         assert_eq!((home, new_q, old_q), (5, 2, 0));
 
         // When new rally is cleared and old still has threat, old takes over remaining avail!
