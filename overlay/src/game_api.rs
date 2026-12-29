@@ -898,24 +898,37 @@ pub fn read_selected_dialog_item() -> Option<SelectedDialogItem> {
         if game < 0x10000 {
             return None;
         }
+        let state = *((game + 0xF0) as *const i32);
+        let shop = *((game + 0x1C4) as *const usize);
+        let ch = *((game + 0x4C) as *const usize);
+        let inv = *((game + 0x1D8) as *const usize);
+        let (tbl, prod08, sel15c) = if inv >= 0x10000 {
+            let t = *((inv + 0x1B8) as *const usize);
+            let p = if t >= 0x10000 {
+                *((t + 0x08) as *const i32)
+            } else {
+                -999
+            };
+            let s = *((inv + 0x15C) as *const i32);
+            (t, p, s)
+        } else {
+            (0, -999, -999)
+        };
         let mut found: Option<(i32, &'static str)> = None;
 
         // 1. ShopDialog (Game::UpdateShopDialog 0x004614ED / ShopDialog::ChangeCountSelected 0x006D0A70)
-        if *((game + 0xF0) as *const i32) == 5 {
-            let shop = *((game + 0x1C4) as *const usize);
-            if shop >= 0x10000 {
-                let tab = *((shop + 0x204) as *const i32);
-                let sel = *((shop + 0x210) as *const i32);
-                if (0..12).contains(&tab) && sel >= 0 {
-                    let vb = *((shop + (tab as usize) * 24 + 0x15C) as *const usize);
-                    let ve = *((shop + (tab as usize) * 24 + 0x160) as *const usize);
-                    if vb >= 0x10000 && ve > vb {
-                        let len = (ve - vb) / 4;
-                        if (sel as usize) < len {
-                            let rid = *((vb + (sel as usize) * 4) as *const i32);
-                            if rid >= 0 && (rid as usize) < res_count {
-                                found = Some((rid, "商店"));
-                            }
+        if state == 5 && shop >= 0x10000 {
+            let tab = *((shop + 0x204) as *const i32);
+            let sel = *((shop + 0x210) as *const i32);
+            if (0..12).contains(&tab) && sel >= 0 {
+                let vb = *((shop + (tab as usize) * 24 + 0x15C) as *const usize);
+                let ve = *((shop + (tab as usize) * 24 + 0x160) as *const usize);
+                if vb >= 0x10000 && ve > vb {
+                    let len = (ve - vb) / 4;
+                    if (sel as usize) < len {
+                        let rid = *((vb + (sel as usize) * 4) as *const i32);
+                        if rid >= 0 && (rid as usize) < res_count {
+                            found = Some((rid, "商店"));
                         }
                     }
                 }
@@ -923,39 +936,52 @@ pub fn read_selected_dialog_item() -> Option<SelectedDialogItem> {
         }
 
         // 2. CharInvDialog (装备界面: Game::ShowCharInvDialog 0x00457CEA / OnEvent 0x00331442)
-        if found.is_none() && *((game + 0xF0) as *const i32) == 0x0A {
-            let ch = *((game + 0x4C) as *const usize);
-            if ch >= 0x10000 {
-                let rid = *((ch + 0x158) as *const i32);
-                if rid >= 0 && (rid as usize) < res_count {
-                    found = Some((rid, "装备"));
-                }
+        if found.is_none() && state == 0x0A && ch >= 0x10000 {
+            let rid = *((ch + 0x158) as *const i32);
+            if rid >= 0 && (rid as usize) < res_count {
+                found = Some((rid, "装备"));
             }
         }
 
-        // 3. InventoryDialog (作坊/仓库: Game::ShowInventoryDialog 0x00458B67 sets state==0x0B & Game+0x1D8)
-        if found.is_none() && *((game + 0xF0) as *const i32) == 0x0B {
-            let inv = *((game + 0x1D8) as *const usize);
-            if inv >= 0x10000 {
-                // Check CraftTablePanel product first (recipe selected), else warehouse item (+0x15C).
-                let mut rid = -1i32;
-                let table = *((inv + 0x1B8) as *const usize);
-                if table >= 0x10000 {
-                    let prod = *((table + 0x08) as *const i32);
-                    if prod >= 0 && (prod as usize) < res_count {
-                        rid = prod;
-                    }
-                }
-                if rid < 0 {
-                    let sel = *((inv + 0x15C) as *const i32);
-                    if sel >= 0 && (sel as usize) < res_count {
-                        rid = sel;
-                    }
-                }
-                if rid >= 0 {
-                    found = Some((rid, "作坊/仓库"));
-                }
+        // 3. InventoryDialog (Game::IsInventoryDialogOpen 0x00449770 checks only Game+0x1D8 != 0!)
+        if found.is_none() && inv >= 0x10000 {
+            let mut rid = -1i32;
+            if prod08 >= 0 && (prod08 as usize) < res_count {
+                rid = prod08;
             }
+            if rid < 0 && sel15c >= 0 && (sel15c as usize) < res_count {
+                rid = sel15c;
+            }
+            if rid >= 0 {
+                found = Some((rid, "作坊/仓库"));
+            }
+        }
+
+        // Change-only diagnostic log so exact live dialog state/offsets are immediately visible.
+        static LAST_DIAG_HASH: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let sig = (state as u32)
+            .wrapping_mul(31)
+            .wrapping_add(inv as u32)
+            .wrapping_mul(31)
+            .wrapping_add(shop as u32)
+            .wrapping_mul(31)
+            .wrapping_add(ch as u32)
+            .wrapping_mul(31)
+            .wrapping_add(sel15c as u32)
+            .wrapping_mul(31)
+            .wrapping_add(prod08 as u32);
+        if LAST_DIAG_HASH.swap(sig, std::sync::atomic::Ordering::Relaxed) != sig
+            && (inv >= 0x10000 || state == 5 || state == 0x0A || state == 0x0B)
+        {
+            let ch_sel = if ch >= 0x10000 && state == 0x0A {
+                *((ch + 0x158) as *const i32)
+            } else {
+                -999
+            };
+            crate::log_line(&format!(
+                "DialogDiag: state=0x{state:X} inv=0x{inv:X} sel15c={sel15c} tbl=0x{tbl:X} prod08={prod08} shop=0x{shop:X} ch=0x{ch:X} ch158={ch_sel} res_cnt={res_count}"
+            ));
         }
 
         let (res_id, source) = found?;
