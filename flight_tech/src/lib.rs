@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.680.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.690.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -2460,8 +2460,9 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                                 }
                             }
                         } else {
-                            // Totally sealed (no air path or open sky): feed native target cell & stay safe.
-                            set_creature_target_cell(mob, tx, ty);
+                            // Totally sealed (no open path): hover calmly right here instead of
+                            // feeding unreachable coordinates that make native flying AI oscillate!
+                            set_creature_target_cell(mob, gx, gy);
                         }
                     } else {
                         set_creature_target_cell(mob, gx, gy);
@@ -2518,9 +2519,14 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                 let (escaped, should_log) = {
                     if let Ok(mut guard) = STATE.try_lock() {
                         if let Some(st) = guard.as_mut() {
-                            let esc = st.stuck_tracker.update(mob, gx, gy, clamped_dt, STUCK_PIT_SEC);
-                            let lg = esc && st.hit_log_limiter.allow(st.cfg.hit_log_enabled, 5.0).is_some();
-                            (esc, lg)
+                            if st.air_path_cache.is_unreachable(mob) {
+                                st.stuck_tracker.reset(mob);
+                                (false, false)
+                            } else {
+                                let esc = st.stuck_tracker.update(mob, gx, gy, clamped_dt, STUCK_PIT_SEC);
+                                let lg = esc && st.hit_log_limiter.allow(st.cfg.hit_log_enabled, 5.0).is_some();
+                                (esc, lg)
+                            }
                         } else {
                             (false, false)
                         }
@@ -2906,14 +2912,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.680 installed (base=0x{base:08X}, 2-pass narrow-pocket A* + close-corner hit + 6t lava loot urgency)."
+            "Flight Tech v0.690 installed (base=0x{base:08X}, calm hover on unreachable target + no underground pit ping-pong)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.680).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.690).");
     install_hook_once();
     0
 }

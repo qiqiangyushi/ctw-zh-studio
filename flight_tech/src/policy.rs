@@ -927,6 +927,7 @@ struct CachedAirPath {
     goal_cell: (i32, i32),
     waypoints: Vec<(i32, i32)>,
     replan_timer: f32,
+    unreachable: bool,
 }
 
 /// Per-drone cached A* air-path tracker so pathfinding runs rarely and stays virtually free.
@@ -962,6 +963,7 @@ impl AirPathCache {
             goal_cell: goal,
             waypoints: Vec::new(),
             replan_timer: AIR_PATH_REPLAN_SEC,
+            unreachable: false,
         });
         entry.replan_timer += dt;
 
@@ -986,12 +988,21 @@ impl AirPathCache {
         if entry.waypoints.is_empty() || goal_shifted || next_blocked || entry.replan_timer >= AIR_PATH_REPLAN_SEC {
             entry.goal_cell = goal;
             entry.replan_timer = 0.0;
+            let under_roof = is_solid(sx, (sy - 1).max(0)) || is_solid(sx, (sy - 2).max(0));
             if let Some(p) = find_air_path(sx, sy, goal.0, goal.1, map_w, map_h, is_solid) {
                 entry.waypoints = p;
-            } else if let Some(sky) = sky_over_ridge_waypoint(sx, sy, goal.0, goal.1, map_w, map_h, is_solid) {
-                entry.waypoints = vec![sky];
+                entry.unreachable = false;
+            } else if !under_roof {
+                if let Some(sky) = sky_over_ridge_waypoint(sx, sy, goal.0, goal.1, map_w, map_h, is_solid) {
+                    entry.waypoints = vec![sky];
+                    entry.unreachable = false;
+                } else {
+                    entry.waypoints.clear();
+                    entry.unreachable = true;
+                }
             } else {
                 entry.waypoints.clear();
+                entry.unreachable = true;
             }
         }
 
@@ -1010,6 +1021,10 @@ impl AirPathCache {
             (chosen.0 as f32 + 0.5) * PX_PER_TILE,
             (chosen.1 as f32 + 0.5) * PX_PER_TILE,
         ))
+    }
+
+    pub fn is_unreachable(&self, mob: usize) -> bool {
+        self.entries.get(&mob).map(|e| e.unreachable).unwrap_or(false)
     }
 
     pub fn reset(&mut self, mob: usize) {
