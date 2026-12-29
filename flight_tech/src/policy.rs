@@ -1,4 +1,4 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.620.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.630.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
 //! hysteresis, portal route planning, portal cooldown stability, LOS attack range,
@@ -52,6 +52,12 @@ pub struct FlightConfig {
     pub hit_log_enabled: bool,
     /// Minimum seconds between emitted `Attack hit:` log lines.
     pub hit_log_interval_sec: f32,
+    /// Enable/disable drone loot rescue & direct warehouse deposit.
+    pub loot_enabled: bool,
+    /// Search radius (tiles) around drone anchor (home/rally) for dropped loot.
+    pub loot_scan_radius_tiles: f32,
+    /// Distance (tiles) at which a drone scoops a drop directly into the warehouse.
+    pub loot_pickup_radius_tiles: f32,
 }
 
 impl Default for FlightConfig {
@@ -68,6 +74,9 @@ impl Default for FlightConfig {
             dmg_tesla: 8.0,
             hit_log_enabled: true,
             hit_log_interval_sec: 2.0,
+            loot_enabled: true,
+            loot_scan_radius_tiles: 28.0,
+            loot_pickup_radius_tiles: 2.5,
         }
     }
 }
@@ -175,6 +184,28 @@ impl FlightConfig {
                         }
                     }
                 }
+                "loot_enabled" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.loot_enabled = b;
+                        applied += 1;
+                    }
+                }
+                "loot_scan_radius_tiles" => {
+                    if let Ok(x) = val.parse::<f32>() {
+                        if x.is_finite() {
+                            cfg.loot_scan_radius_tiles = x.clamp(6.0, 60.0);
+                            applied += 1;
+                        }
+                    }
+                }
+                "loot_pickup_radius_tiles" => {
+                    if let Ok(x) = val.parse::<f32>() {
+                        if x.is_finite() {
+                            cfg.loot_pickup_radius_tiles = x.clamp(1.0, 6.0);
+                            applied += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -197,7 +228,10 @@ impl FlightConfig {
              dmg_turret={}\n\
              dmg_tesla={}\n\
              hit_log_enabled={}\n\
-             hit_log_interval_sec={}\n",
+             hit_log_interval_sec={}\n\
+             loot_enabled={}\n\
+             loot_scan_radius_tiles={}\n\
+             loot_pickup_radius_tiles={}\n",
             self.outer_pad_tiles,
             self.attack_range_tiles,
             self.through_wall_radius_tiles,
@@ -209,12 +243,15 @@ impl FlightConfig {
             self.dmg_tesla,
             if self.hit_log_enabled { 1 } else { 0 },
             self.hit_log_interval_sec,
+            if self.loot_enabled { 1 } else { 0 },
+            self.loot_scan_radius_tiles,
+            self.loot_pickup_radius_tiles,
         )
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "pad={:.0}t atk_r={:.1}t wall_r={:.1}t rally_r={:.0}t portal_cd={:.1}s dispatch_hold={:.1}s atk_cd={:.2}s dmg=({:.1}/{:.1}) hit_log={}({:.1}s)",
+            "pad={:.0}t atk_r={:.1}t wall_r={:.1}t rally_r={:.0}t portal_cd={:.1}s dispatch_hold={:.1}s atk_cd={:.2}s dmg=({:.1}/{:.1}) hit_log={}({:.1}s) loot={}({:.0}t/{:.1}t)",
             self.outer_pad_tiles,
             self.attack_range_tiles,
             self.through_wall_radius_tiles,
@@ -226,6 +263,9 @@ impl FlightConfig {
             self.dmg_tesla,
             if self.hit_log_enabled { "on" } else { "off" },
             self.hit_log_interval_sec,
+            if self.loot_enabled { "on" } else { "off" },
+            self.loot_scan_radius_tiles,
+            self.loot_pickup_radius_tiles,
         )
     }
 }
@@ -941,6 +981,47 @@ impl AirPathCache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DroneTask {
+    Combat,
+    Loot,
+    Idle,
+}
+
+/// Role split:
+/// - Blue (`is_tesla == true`): Combat first; only rescue loot when NO enemies remain.
+/// - Orange (`is_tesla == false`): Loot rescue first (grab drops immediately before lava!);
+///   fall back to Combat when no loot is waiting.
+pub fn choose_drone_task(is_tesla: bool, has_enemy: bool, has_loot: bool) -> DroneTask {
+    if is_tesla {
+        if has_enemy {
+            DroneTask::Combat
+        } else if has_loot {
+            DroneTask::Loot
+        } else {
+            DroneTask::Idle
+        }
+    } else if has_loot {
+        DroneTask::Loot
+    } else if has_enemy {
+        DroneTask::Combat
+    } else {
+        DroneTask::Idle
+    }
+}
+
+/// Lower score = higher priority. Drops close to lava get 4x priority so orange drones save them first.
+pub fn score_loot_drop(dist_sq: f32, near_lava: bool, already_claimed_by_other: bool) -> f32 {
+    let mut s = dist_sq;
+    if near_lava {
+        s *= 0.25;
+    }
+    if already_claimed_by_other {
+        s += (24.0 * PX_PER_TILE) * (24.0 * PX_PER_TILE);
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,5 +1337,27 @@ mod tests {
                 || ((y == 10 || y == 16) && (5..=12).contains(&x))
         };
         assert!(find_air_path(8, 13, 18, 13, 30, 25, &sealed).is_none());
+    }
+
+    #[test]
+    fn role_split_blue_combat_first_orange_loot_first_with_lava_priority() {
+        // Blue (tesla): combat > loot
+        assert_eq!(choose_drone_task(true, true, true), DroneTask::Combat);
+        assert_eq!(choose_drone_task(true, true, false), DroneTask::Combat);
+        assert_eq!(choose_drone_task(true, false, true), DroneTask::Loot);
+        assert_eq!(choose_drone_task(true, false, false), DroneTask::Idle);
+
+        // Orange (turret): loot > combat (snaps to fresh drops right after blue kills enemy!)
+        assert_eq!(choose_drone_task(false, true, true), DroneTask::Loot);
+        assert_eq!(choose_drone_task(false, false, true), DroneTask::Loot);
+        assert_eq!(choose_drone_task(false, true, false), DroneTask::Combat);
+        assert_eq!(choose_drone_task(false, false, false), DroneTask::Idle);
+
+        // Unclaimed drop near lava beats closer safe drop; claimed drop gets pushed back.
+        let safe_close = score_loot_drop((5.0 * PX_PER_TILE).powi(2), false, false);
+        let lava_mid = score_loot_drop((8.0 * PX_PER_TILE).powi(2), true, false);
+        let claimed = score_loot_drop((2.0 * PX_PER_TILE).powi(2), true, true);
+        assert!(lava_mid < safe_close, "lava drop must take priority");
+        assert!(safe_close < claimed, "claimed drop should spread to another drone");
     }
 }

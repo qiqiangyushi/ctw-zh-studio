@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.620.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.630.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -26,10 +26,10 @@
 mod policy;
 
 use policy::{
-    allocate_squads, can_attack_target, find_nearest_open_tile, is_segment_clear_px,
-    plan_portal_route, should_keep_zone_during_cooldown, AirPathCache, DispatchHysteresis,
-    FlightConfig, HitLogLimiter, StallBlacklist, StuckTracker, HOME_THREAT_PAD_TILES, PX_PER_TILE,
-    STUCK_PIT_SEC, STUCK_PORTAL_SEC,
+    allocate_squads, can_attack_target, choose_drone_task, find_nearest_open_tile,
+    is_segment_clear_px, plan_portal_route, score_loot_drop, should_keep_zone_during_cooldown,
+    AirPathCache, DispatchHysteresis, DroneTask, FlightConfig, HitLogLimiter, StallBlacklist,
+    StuckTracker, HOME_THREAT_PAD_TILES, PX_PER_TILE, STUCK_PIT_SEC, STUCK_PORTAL_SEC,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -65,6 +65,18 @@ const RVA_SEARCHER_LINE_VIEW: usize = 0x006C_6B30;
 const RVA_WORLD_PROBE_FRONT: usize = 0x008A_8530;
 const OFF_WORLD_WIDTH: usize = 0x47C;
 const OFF_WORLD_HEIGHT: usize = 0x480; // bool __cdecl(World*, i32 x0, i32 y0, const [i32;2]* dst)
+// Byte-verified in Water::IsLava (0x007F80F0), ImpPet::Update (0x004D7924..0x004D7C93):
+const OFF_WORLD_LAVA_ID: usize = 0x1AC;
+const OFF_WORLD_DYNAMIC_BEGIN: usize = 0x188;
+const OFF_WORLD_DYNAMIC_END: usize = 0x18C;
+const OFF_DE_ACTIVE: usize = 0xD4;
+const OFF_DE_TASK_ATTR: usize = 0x120;
+const OFF_DE_BUSY: usize = 0x160;
+const OFF_DE_RES_ID: usize = 0x17C;
+const RVA_WORLD_GET_FRONT_TYPE_ID: usize = 0x0089_93D0;
+const RVA_WORLD_CHANGE_RES_COUNT: usize = 0x0088_67B0;
+const RVA_TASK_SET_VALID: usize = 0x0072_E5C0;
+const RVA_DE_SET_HIDE_TIMER: usize = 0x003B_CB10;
 const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050;
 const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770;
 const RVA_TRANSFORM_SET_POS: usize = 0x007C_9E20;
@@ -159,6 +171,7 @@ const PORTAL_ENTER_RADIUS_PX: f32 = 12.0 * PX_PER_TILE;
 const PORTAL_EXIT_MATCH_PX: f32 = 12.0 * PX_PER_TILE;
 const PORTAL_ARRIVE_PX: f32 = 0.6 * PX_PER_TILE;
 const PORTAL_GLIDE_SPEED: f32 = 300.0;
+const LOOT_GLIDE_SPEED: f32 = 300.0;
 const GLIDE_SPEED: f32 = 240.0;
 const RALLY_OUTSIDE_MIN_PX: f32 = 20.0 * PX_PER_TILE;
 const AUTO_RALLY_MIN_PX: f32 = 14.0 * PX_PER_TILE;
@@ -182,6 +195,10 @@ type DroneSparkFn = unsafe extern "thiscall" fn(*mut c_void, *const [f32; 2], f3
 type LineViewFn = unsafe extern "cdecl" fn(*const c_void, i32, i32, *const [i32; 2]) -> bool;
 type ProbeFrontExcludeTFn =
     unsafe extern "thiscall" fn(*const c_void, i32, i32, i32, i32, *const [i32; 2]) -> bool;
+type GetFrontTypeIdFn = unsafe extern "thiscall" fn(*const c_void, i32, i32) -> i32;
+type ChangeResCountFn = unsafe extern "thiscall" fn(*mut c_void, i32, i32, i32, i32);
+type TaskSetValidFn = unsafe extern "thiscall" fn(*mut c_void, u8);
+type DeSetHideTimerFn = unsafe extern "thiscall" fn(*mut c_void, f32, f32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PerfTier {
@@ -221,6 +238,16 @@ struct GuardSnap {
     y: f32,
     dmg: f32,
     name: &'static str,
+}
+
+#[derive(Clone)]
+struct LootSnap {
+    de_ptr: usize,
+    res_id: i32,
+    x: f32,
+    y: f32,
+    near_lava: bool,
+    name: String,
 }
 
 #[derive(Clone)]
@@ -265,9 +292,12 @@ struct State {
     ignored: HashSet<usize>,
     guards: Vec<GuardSnap>,
     enemies: Vec<EnemySnap>,
+    loot: Vec<LootSnap>,
     drone_target: HashMap<usize, usize>,
+    drone_loot: HashMap<usize, usize>,
     mob_to_drone: HashMap<usize, usize>,
     enemy_assigned: HashMap<usize, u32>,
+    loot_assigned: HashMap<usize, u32>,
     stall_bl: StallBlacklist,
     stuck_tracker: StuckTracker,
     air_path_cache: AirPathCache,
@@ -321,9 +351,12 @@ fn default_state() -> State {
         ignored: HashSet::new(),
         guards: Vec::with_capacity(64),
         enemies: Vec::with_capacity(128),
+        loot: Vec::with_capacity(128),
         drone_target: HashMap::with_capacity(64),
+        drone_loot: HashMap::with_capacity(64),
         mob_to_drone: HashMap::with_capacity(64),
         enemy_assigned: HashMap::with_capacity(64),
+        loot_assigned: HashMap::with_capacity(64),
         stall_bl: StallBlacklist::default(),
         stuck_tracker: StuckTracker::default(),
         air_path_cache: AirPathCache::default(),
@@ -1463,6 +1496,26 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
     st.stuck_tracker.retain_live(&live_guards);
     st.air_path_cache.retain_live(&live_guards);
 
+    // Scan dropped loot (DynamicEntity vector at world+0x188) for orange/blue loot rescue.
+    st.loot.clear();
+    if st.cfg.loot_enabled {
+        let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
+        if world >= 0x10000 {
+            scan_world_loot(base, world, st);
+        }
+    }
+    if st.loot.is_empty() {
+        st.drone_loot.clear();
+        st.loot_assigned.clear();
+    } else {
+        let live_loot: HashSet<usize> = st.loot.iter().map(|l| l.de_ptr).collect();
+        st.drone_loot.retain(|m, de| live_guards.contains(m) && live_loot.contains(de));
+        st.loot_assigned.clear();
+        for &de in st.drone_loot.values() {
+            *st.loot_assigned.entry(de).or_insert(0) += 1;
+        }
+    }
+
     let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
     let (to_rally, to_home) = rebalance_squads(st, false);
     assign_portal_transits(base, st);
@@ -1590,6 +1643,246 @@ unsafe fn trigger_drone_spark(base: usize, drone_ptr: usize, ex: f32, ey: f32, i
     spark_fn(drone_ptr as *mut c_void, &pos, r, g, b);
 }
 
+unsafe fn is_tile_near_lava(base: usize, world: *const c_void, cx: i32, cy: i32) -> bool {
+    let lava_id = *((world as usize + OFF_WORLD_LAVA_ID) as *const i32);
+    if lava_id < 0 {
+        return false;
+    }
+    let get_type: GetFrontTypeIdFn = std::mem::transmute(base + RVA_WORLD_GET_FRONT_TYPE_ID);
+    for dy in -1..=2 {
+        for dx in -1..=1 {
+            if get_type(world, cx + dx, cy + dy) == lava_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn scan_world_loot(base: usize, world: usize, st: &mut State) {
+    let res_begin = *((world + OFF_WORLD_RES_BEGIN) as *const usize);
+    let res_end = *((world + OFF_WORLD_RES_END) as *const usize);
+    if res_begin < 0x10000 || res_end <= res_begin {
+        return;
+    }
+    let res_cnt = (res_end - res_begin) / CRAFT_RESOURCE_STRIDE;
+    if res_cnt == 0 || res_cnt > 8192 {
+        return;
+    }
+    let begin = *((world + OFF_WORLD_DYNAMIC_BEGIN) as *const usize);
+    let end = *((world + OFF_WORLD_DYNAMIC_END) as *const usize);
+    if begin < 0x10000 || end <= begin {
+        return;
+    }
+    let cnt = ((end - begin) / 4).min(512);
+    for i in 0..cnt {
+        let de = *((begin + i * 4) as *const usize);
+        if de < 0x10000 {
+            continue;
+        }
+        if *((de + OFF_DE_ACTIVE) as *const u8) == 0 {
+            continue;
+        }
+        if *((de + OFF_DE_BUSY) as *const i32) != 0 {
+            continue;
+        }
+        let res_id = *((de + OFF_DE_RES_ID) as *const i32);
+        if res_id < 0 || res_id as usize >= res_cnt {
+            continue;
+        }
+        let tf = *((de + OFF_GO_TRANSFORM) as *const usize);
+        let Some((px, py)) = get_transform_pos(tf) else { continue };
+        let res_row = res_begin + res_id as usize * CRAFT_RESOURCE_STRIDE;
+        let name = read_msvc_string(res_row + OFF_RES_NAME_SSO).unwrap_or_default();
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("water")
+            || name.eq_ignore_ascii_case("sea_water")
+            || name.eq_ignore_ascii_case("lava")
+        {
+            continue;
+        }
+        let cx = (px / PX_PER_TILE).floor() as i32;
+        let cy = (py / PX_PER_TILE).floor() as i32;
+        let near_lava = is_tile_near_lava(base, world as *const c_void, cx, cy);
+        st.loot.push(LootSnap {
+            de_ptr: de,
+            res_id,
+            x: px,
+            y: py,
+            near_lava,
+            name,
+        });
+    }
+}
+
+fn pick_smart_loot(
+    st: &mut State,
+    drone_key: usize,
+    gx: f32,
+    gy: f32,
+    ax: f32,
+    ay: f32,
+    anchor_r: f32,
+) -> Option<(usize, f32, f32, bool, String)> {
+    let local_r = 12.0 * PX_PER_TILE;
+    let prev = st.drone_loot.get(&drone_key).copied();
+    let mut best: Option<(usize, f32, f32, bool, String, f32)> = None;
+    for l in &st.loot {
+        let dist_anchor = (l.x - ax).hypot(l.y - ay);
+        let dist_drone = (l.x - gx).hypot(l.y - gy);
+        if dist_anchor > anchor_r && dist_drone > local_r {
+            continue;
+        }
+        let assigned = st.loot_assigned.get(&l.de_ptr).copied().unwrap_or(0);
+        let claimed_other = if prev == Some(l.de_ptr) {
+            assigned > 1
+        } else {
+            assigned > 0
+        };
+        let sc = score_loot_drop(dist_drone * dist_drone, l.near_lava, claimed_other);
+        if best.as_ref().map(|b| sc < b.5).unwrap_or(true) {
+            best = Some((l.de_ptr, l.x, l.y, l.near_lava, l.name.clone(), sc));
+        }
+    }
+    let (de, lx, ly, nl, nm, _) = best?;
+    if prev != Some(de) {
+        if let Some(old) = prev {
+            if let Some(c) = st.loot_assigned.get_mut(&old) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        *st.loot_assigned.entry(de).or_insert(0) += 1;
+        st.drone_loot.insert(drone_key, de);
+    }
+    Some((de, lx, ly, nl, nm))
+}
+
+unsafe fn run_loot_rescue(base: usize) {
+    let (pickups, logs) = {
+        let Ok(mut guard) = STATE.try_lock() else { return };
+        let Some(st) = guard.as_mut() else { return };
+        if !st.cfg.loot_enabled || st.guards.is_empty() || st.loot.is_empty() {
+            return;
+        }
+        let pickup_px = st.cfg.loot_pickup_radius_tiles * PX_PER_TILE;
+        let scan_r = st.cfg.loot_scan_radius_tiles * PX_PER_TILE;
+        let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
+        let prev_pos = st.rally_prev.as_ref().map(|r| (r.x, r.y));
+        let home_pos = shelter_center_px(st.shelter_bbox);
+        let radius_px = st.active_radius as f32 * PX_PER_TILE;
+        let guards = st.guards.clone();
+        let mut pickups: Vec<(usize, usize, i32, f32, f32, bool, bool, String)> = Vec::new();
+        let mut claimed_now: HashSet<usize> = HashSet::new();
+        let mut logs: Vec<String> = Vec::new();
+
+        for g in guards {
+            let is_tesla = g.name == "flying_tesla_drone";
+            let in_rally = st.rally_squad.contains(&g.ptr);
+            let in_sec = st.secondary_squad.contains(&g.ptr);
+            let (ax, ay, ar) = if in_rally {
+                match rally_pos {
+                    Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
+                    None => (g.x, g.y, radius_px),
+                }
+            } else if in_sec {
+                match prev_pos {
+                    Some((rx, ry)) => (rx, ry, st.cfg.rally_engage_radius_tiles * PX_PER_TILE),
+                    None => (g.x, g.y, radius_px),
+                }
+            } else {
+                match home_pos {
+                    Some((hx, hy)) => (hx, hy, radius_px),
+                    None => (g.x, g.y, radius_px),
+                }
+            };
+            let has_enemy = st
+                .enemies
+                .iter()
+                .any(|e| e.hp > 0.0 && (e.is_selected || (e.x - ax).hypot(e.y - ay) <= ar));
+            let picked = pick_smart_loot(st, g.ptr, g.x, g.y, ax, ay, scan_r);
+            let has_loot = picked.is_some();
+            if choose_drone_task(is_tesla, has_enemy, has_loot) != DroneTask::Loot {
+                // Clear stale loot claim if drone switched back to combat.
+                if let Some(old) = st.drone_loot.remove(&g.ptr) {
+                    if let Some(c) = st.loot_assigned.get_mut(&old) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+                continue;
+            }
+            let Some((de_ptr, lx, ly, near_lava, lname)) = picked else { continue };
+            if claimed_now.contains(&de_ptr) {
+                continue;
+            }
+            if (lx - g.x).hypot(ly - g.y) <= pickup_px {
+                if let Some(ls) = st.loot.iter().find(|x| x.de_ptr == de_ptr) {
+                    let drone_ptr = st.mob_to_drone.get(&g.ptr).copied().unwrap_or(0);
+                    claimed_now.insert(de_ptr);
+                    pickups.push((de_ptr, drone_ptr, ls.res_id, lx, ly, is_tesla, near_lava, lname));
+                }
+            }
+        }
+        // Drop collected items immediately from cached snapshot.
+        if !claimed_now.is_empty() {
+            st.loot.retain(|l| !claimed_now.contains(&l.de_ptr));
+            st.drone_loot.retain(|_, de| !claimed_now.contains(de));
+            for de in &claimed_now {
+                st.loot_assigned.remove(de);
+            }
+        }
+        (pickups, logs)
+    };
+
+    if pickups.is_empty() {
+        return;
+    }
+    let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const usize);
+    if world < 0x10000 {
+        return;
+    }
+    let res_begin = *((world + OFF_WORLD_RES_BEGIN) as *const usize);
+    let res_end = *((world + OFF_WORLD_RES_END) as *const usize);
+    if res_begin < 0x10000 || res_end <= res_begin {
+        return;
+    }
+    let res_cnt = (res_end - res_begin) / CRAFT_RESOURCE_STRIDE;
+
+    let change_res: ChangeResCountFn = std::mem::transmute(base + RVA_WORLD_CHANGE_RES_COUNT);
+    let task_valid: TaskSetValidFn = std::mem::transmute(base + RVA_TASK_SET_VALID);
+    let set_hide: DeSetHideTimerFn = std::mem::transmute(base + RVA_DE_SET_HIDE_TIMER);
+    let mut emitted = logs;
+
+    for (de_ptr, drone_ptr, res_id, lx, ly, is_tesla, near_lava, lname) in pickups {
+        if de_ptr < 0x10000 || res_id < 0 || res_id as usize >= res_cnt {
+            continue;
+        }
+        if *((de_ptr + OFF_DE_ACTIVE) as *const u8) == 0 {
+            continue;
+        }
+        if *((de_ptr + OFF_DE_BUSY) as *const i32) != 0 {
+            continue;
+        }
+        // Mark busy FIRST so no dwarf, imp, or second drone can double-collect.
+        *((de_ptr + OFF_DE_BUSY) as *mut i32) = 3;
+        task_valid((de_ptr + OFF_DE_TASK_ATTR) as *mut c_void, 0);
+        change_res(world as *mut c_void, res_id, 1, 1, 0);
+        set_hide(de_ptr as *mut c_void, 0.25, 0.0);
+        if drone_ptr >= 0x10000 {
+            trigger_drone_spark(base, drone_ptr, lx, ly, is_tesla);
+        }
+        let role = if is_tesla { "tesla" } else { "turret" };
+        let tag = if near_lava { "/LAVA!" } else { "" };
+        emitted.push(format!(
+            "Loot rescue [{role}{tag}]: {lname} ({:.1},{:.1}) -> warehouse",
+            lx / PX_PER_TILE,
+            ly / PX_PER_TILE
+        ));
+    }
+    for m in emitted {
+        log_line(&m);
+    }
+}
+
 unsafe fn world_dims(base: usize) -> Option<(*const c_void, i32, i32)> {
     if base == 0 {
         return None;
@@ -1642,7 +1935,13 @@ unsafe fn run_through_wall_defense(base: usize) {
         let guards = st.guards.clone();
         let mut actions: Vec<(usize, usize, usize, f32, f32, f32, bool)> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
+        let mut killed_any = false;
         for g in guards {
+            let is_tesla = g.name == "flying_tesla_drone";
+            // Orange turret prioritizes loot rescue over combat when loot is waiting.
+            if !is_tesla && st.cfg.loot_enabled && st.drone_loot.contains_key(&g.ptr) {
+                continue;
+            }
             let in_rally = st.rally_squad.contains(&g.ptr);
             let in_sec = st.secondary_squad.contains(&g.ptr);
             let (ax, ay, ar) = if in_rally {
@@ -1682,6 +1981,9 @@ unsafe fn run_through_wall_defense(base: usize) {
                 if let Some(en) = st.enemies.iter_mut().find(|e| e.ptr == ec) {
                     if en.hp > 0.0 {
                         en.hp = (en.hp - g.dmg).max(0.0);
+                        if en.hp <= 0.0 {
+                            killed_any = true;
+                        }
                         should_hit = true;
                     }
                 }
@@ -1709,6 +2011,10 @@ unsafe fn run_through_wall_defense(base: usize) {
                     }
                 }
             }
+        }
+        // Trigger immediate loot snapshot on next frame when a kill happens (instant orange rescue!).
+        if killed_any && st.cfg.loot_enabled {
+            st.snap_timer = 99.0;
         }
         (actions, logs)
     };
@@ -1856,11 +2162,17 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         false
                     }
                 };
-                let (tpos, rpos, hpos, in_rally, tr) = if ours {
+                let (tpos, lpos, rpos, hpos, in_rally, is_tesla, tr) = if ours {
                     let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
                     if mob >= 0x10000 {
                         st.mob_to_drone.insert(mob, key);
                     }
+                    let is_tesla = st
+                        .guards
+                        .iter()
+                        .find(|g| g.ptr == mob)
+                        .map(|g| g.name == "flying_tesla_drone")
+                        .unwrap_or(false);
                     let in_rally = st.rally_squad.contains(&mob);
                     let in_sec = st.secondary_squad.contains(&mob);
                     let rpos = if in_sec {
@@ -1889,15 +2201,23 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                             }
                         })
                     });
+                    let lp = if st.cfg.loot_enabled {
+                        st.drone_loot
+                            .get(&mob)
+                            .and_then(|&de| st.loot.iter().find(|l| l.de_ptr == de))
+                            .map(|l| (l.x, l.y))
+                    } else {
+                        None
+                    };
                     let tr = st.portal_transit.get(&mob).copied();
-                    (tp, rpos, hpos, in_rally || in_sec, tr)
+                    (tp, lp, rpos, hpos, in_rally || in_sec, is_tesla, tr)
                 } else {
-                    (None, None, None, false, None)
+                    (None, None, None, None, false, false, None)
                 };
                 let stop = st.shelter_bbox.map(|(_, y0, _, y1, _)| y0.min(y1) * PX_PER_TILE);
-                (ours, st.active_radius, tpos, rpos, hpos, in_rally, stop, tr)
+                (ours, st.active_radius, tpos, lpos, rpos, hpos, in_rally, is_tesla, stop, tr)
             } else {
-                (false, 24, None, None, None, false, None, None)
+                (false, 24, None, None, None, None, false, false, None, None)
             }
         };
         if is_ours {
@@ -1924,24 +2244,38 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                 if let Some(tr) = transit {
                     transit_goal = Some((mob, tf, tr.src_x, tr.src_y, tr.dst_x, tr.dst_y));
                     glide_goal = Some((mob, tf, tr.src_x, tr.src_y, PORTAL_GLIDE_SPEED, 0.15 * PX_PER_TILE));
-                } else if let Some((tx, ty)) = target_pos {
-                    glide_goal = Some((mob, tf, tx, ty, GLIDE_SPEED, 2.2 * PX_PER_TILE));
-                } else if in_rally {
-                    if let Some((rx, ry)) = rally_pos {
-                        glide_goal = Some((mob, tf, rx, ry, GLIDE_SPEED, 2.8 * PX_PER_TILE));
-                    }
-                } else if let Some((hx, hy)) = home_pos {
-                    let cur = get_creature_pos(mob, tf);
-                    let far_home = cur
-                        .map(|(gx, gy)| (gx - hx).hypot(gy - hy) > 8.0 * PX_PER_TILE)
-                        .unwrap_or(false);
-                    if far_home {
-                        glide_goal = Some((mob, tf, hx, hy, GLIDE_SPEED, 3.0 * PX_PER_TILE));
-                    } else if let Some(top_y) = shelter_top_px {
-                        let max_sky_y = top_y - 10.0 * PX_PER_TILE;
-                        if let Some((gx, gy)) = cur {
-                            if gy < max_sky_y {
-                                glide_goal = Some((mob, tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0, 0.5 * PX_PER_TILE));
+                } else {
+                    match choose_drone_task(is_tesla, target_pos.is_some(), lpos.is_some()) {
+                        DroneTask::Loot => {
+                            if let Some((lx, ly)) = lpos {
+                                glide_goal = Some((mob, tf, lx, ly, LOOT_GLIDE_SPEED, 1.4 * PX_PER_TILE));
+                            }
+                        }
+                        DroneTask::Combat => {
+                            if let Some((tx, ty)) = target_pos {
+                                glide_goal = Some((mob, tf, tx, ty, GLIDE_SPEED, 2.2 * PX_PER_TILE));
+                            }
+                        }
+                        DroneTask::Idle => {
+                            if in_rally {
+                                if let Some((rx, ry)) = rally_pos {
+                                    glide_goal = Some((mob, tf, rx, ry, GLIDE_SPEED, 2.8 * PX_PER_TILE));
+                                }
+                            } else if let Some((hx, hy)) = home_pos {
+                                let cur = get_creature_pos(mob, tf);
+                                let far_home = cur
+                                    .map(|(gx, gy)| (gx - hx).hypot(gy - hy) > 8.0 * PX_PER_TILE)
+                                    .unwrap_or(false);
+                                if far_home {
+                                    glide_goal = Some((mob, tf, hx, hy, GLIDE_SPEED, 3.0 * PX_PER_TILE));
+                                } else if let Some(top_y) = shelter_top_px {
+                                    let max_sky_y = top_y - 10.0 * PX_PER_TILE;
+                                    if let Some((gx, gy)) = cur {
+                                        if gy < max_sky_y {
+                                            glide_goal = Some((mob, tf, gx, top_y - 6.0 * PX_PER_TILE, 80.0, 0.5 * PX_PER_TILE));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2294,6 +2628,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         log_line(&msg);
     }
 
+    let did_snap = warp_data.is_some();
     if let Some((rally_opt, to_rally, to_home, home_opt)) = warp_data {
         if let Some((rx, ry)) = rally_opt {
             warp_squad_via_portal(base, &to_rally, rx, ry, "out", false);
@@ -2310,6 +2645,9 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
     }
     if frames >= 25 && !CACHE_DONE.load(Ordering::Relaxed) {
         cache_dismiss_res_id(base);
+    }
+    if did_snap {
+        run_loot_rescue(base);
     }
     if do_attack {
         run_through_wall_defense(base);
@@ -2462,14 +2800,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.620 installed (base=0x{base:08X}, corner-safe A* + sky climb + anti-block-crush +0x4DE=0 + Spark VFX)."
+            "Flight Tech v0.630 installed (base=0x{base:08X}, blue=combat/orange=loot-rescue + A* + lava priority + Spark VFX)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.620).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.630).");
     install_hook_once();
     0
 }
