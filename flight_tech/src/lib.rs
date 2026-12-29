@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit helper DLL for **Flight Tech (`飞行科技`)** v0.540.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.550.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -26,8 +26,8 @@
 mod policy;
 
 use policy::{
-    can_through_wall_hit, should_keep_zone_during_cooldown, DispatchHysteresis, FlightConfig,
-    HitLogLimiter, PX_PER_TILE,
+    can_attack_target, should_keep_zone_during_cooldown, DispatchHysteresis, FlightConfig,
+    HitLogLimiter, StallBlacklist, PX_PER_TILE,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -57,6 +57,8 @@ const RVA_MONSTERS_UPDATE: usize = 0x005D_EFD0;
 const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0;
 const RVA_ALIEN_DRONE_GET_ENEMY: usize = 0x0026_4F40;
 const RVA_DRONE_HAS_COLLECT: usize = 0x0026_8290;
+const RVA_DRONE_SPARK: usize = 0x0026_9190; // void __thiscall(AlienDroneLogic*, const [f32;2]*, f32 r, f32 g, f32 b) (ret 0x10)
+const RVA_SEARCHER_LINE_VIEW: usize = 0x006C_6B30; // bool __cdecl(World*, i32 x0, i32 y0, const [i32;2]* dst)
 const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050;
 const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770;
 const RVA_TRANSFORM_SET_POS: usize = 0x007C_9E20;
@@ -161,6 +163,8 @@ type GetHealtFn = unsafe extern "thiscall" fn(*const c_void) -> f32;
 type OnAttackFn = unsafe extern "thiscall" fn(*mut c_void, *const c_void, f32, u32);
 type CheckIdFn = unsafe extern "thiscall" fn(*const c_void, u32) -> bool;
 type CreatureKillFn = unsafe extern "thiscall" fn(*mut c_void);
+type DroneSparkFn = unsafe extern "thiscall" fn(*mut c_void, *const [f32; 2], f32, f32, f32);
+type LineViewFn = unsafe extern "cdecl" fn(*const c_void, i32, i32, *const [i32; 2]) -> bool;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PerfTier {
@@ -244,7 +248,9 @@ struct State {
     guards: Vec<GuardSnap>,
     enemies: Vec<EnemySnap>,
     drone_target: HashMap<usize, usize>,
+    mob_to_drone: HashMap<usize, usize>,
     enemy_assigned: HashMap<usize, u32>,
+    stall_bl: StallBlacklist,
     rally_squad: HashSet<usize>,
     rally: Option<RallyPoint>,
     portals: Vec<PortalSnap>,
@@ -294,7 +300,9 @@ fn default_state() -> State {
         guards: Vec::with_capacity(64),
         enemies: Vec::with_capacity(128),
         drone_target: HashMap::with_capacity(64),
+        mob_to_drone: HashMap::with_capacity(64),
         enemy_assigned: HashMap::with_capacity(64),
+        stall_bl: StallBlacklist::default(),
         rally_squad: HashSet::with_capacity(64),
         rally: None,
         portals: Vec::new(),
@@ -1290,18 +1298,23 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
         st.rally = None;
     }
 
-    // Prune stale drone assignments
+    // Prune stale drone assignments & stall blacklist
     if st.enemies.is_empty() {
         st.drone_target.clear();
         st.enemy_assigned.clear();
+        let empty = HashSet::new();
+        st.stall_bl.retain_live(&empty);
     } else {
         let live: HashSet<usize> = st.enemies.iter().map(|e| e.ptr).collect();
-        st.drone_target.retain(|_, e| live.contains(e));
+        st.stall_bl.retain_live(&live);
+        st.drone_target.retain(|_, e| live.contains(e) && !st.stall_bl.is_blocked(*e));
         st.enemy_assigned.clear();
         for &e in st.drone_target.values() {
             *st.enemy_assigned.entry(e).or_insert(0) += 1;
         }
     }
+    let live_guards: HashSet<usize> = st.guards.iter().map(|g| g.ptr).collect();
+    st.mob_to_drone.retain(|m, _| live_guards.contains(m));
 
     let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
     let (to_rally, to_home) = rebalance_squads(st, false);
@@ -1356,6 +1369,9 @@ fn pick_smart_target(
         if skip_lethal && e.hp <= 0.0 {
             continue;
         }
+        if st.stall_bl.is_blocked(e.ptr) {
+            continue;
+        }
         let adx = e.x - ax;
         let ady = e.y - ay;
         if adx * adx + ady * ady > max_d2 {
@@ -1402,8 +1418,34 @@ fn pick_smart_target(
     Some((chosen_ptr, cx, cy, chp, cname))
 }
 
+unsafe fn trigger_drone_spark(base: usize, drone_ptr: usize, ex: f32, ey: f32, is_tesla: bool) {
+    if base == 0 || drone_ptr < 0x10000 {
+        return;
+    }
+    let spark_fn: DroneSparkFn = std::mem::transmute(base + RVA_DRONE_SPARK);
+    let pos = [ex, ey];
+    let (r, g, b) = if is_tesla {
+        (0.18f32, 0.78f32, 1.0f32) // electric sapphire-cyan
+    } else {
+        (1.0f32, 0.55f32, 0.12f32) // molten orange turret
+    };
+    spark_fn(drone_ptr as *mut c_void, &pos, r, g, b);
+}
+
+unsafe fn has_line_of_sight(base: usize, gx: f32, gy: f32, ex: f32, ey: f32) -> bool {
+    let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const *const c_void);
+    if world.is_null() {
+        return false;
+    }
+    let line_view: LineViewFn = std::mem::transmute(base + RVA_SEARCHER_LINE_VIEW);
+    let sx = (gx / PX_PER_TILE).floor() as i32;
+    let sy = (gy / PX_PER_TILE).floor() as i32;
+    let dst = [(ex / PX_PER_TILE).floor() as i32, (ey / PX_PER_TILE).floor() as i32];
+    line_view(world, sx, sy, &dst)
+}
+
 unsafe fn run_through_wall_defense(base: usize) {
-    let (hits, logs) = {
+    let (actions, logs) = {
         let Ok(mut guard) = STATE.try_lock() else { return };
         let Some(st) = guard.as_mut() else { return };
         if st.guards.is_empty() || st.enemies.is_empty() {
@@ -1413,7 +1455,7 @@ unsafe fn run_through_wall_defense(base: usize) {
         let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
         let home_pos = shelter_center_px(st.shelter_bbox);
         let guards = st.guards.clone();
-        let mut hits: Vec<(usize, f32)> = Vec::new();
+        let mut actions: Vec<(usize, usize, usize, f32, f32, f32, bool)> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
         for g in guards {
             let in_rally = st.rally_squad.contains(&g.ptr);
@@ -1430,7 +1472,19 @@ unsafe fn run_through_wall_defense(base: usize) {
             };
             if let Some((ec, ex, ey, ehp, ename)) = pick_smart_target(st, g.ptr, g.x, g.y, ax, ay, ar, true) {
                 let dist_px = (ex - g.x).hypot(ey - g.y);
-                if !can_through_wall_hit(dist_px, radius_px, &st.cfg) {
+                let los = has_line_of_sight(base, g.x, g.y, ex, ey);
+                if !can_attack_target(dist_px, los, radius_px, &st.cfg) {
+                    continue;
+                }
+                let live_hp = read_creature_hp(base, ec).map(|(h, _)| h).unwrap_or(ehp);
+                let newly_blocked = st.stall_bl.observe_hit(ec, live_hp);
+                if newly_blocked {
+                    clear_drone_target(st, g.ptr);
+                    logs.push(format!(
+                        "Stall blacklist: {ename} ({:.1},{:.1}) hp={live_hp:.1} unchanged after 3 hits -> skip 10s",
+                        ex / PX_PER_TILE,
+                        ey / PX_PER_TILE
+                    ));
                     continue;
                 }
                 let mut should_hit = false;
@@ -1441,12 +1495,15 @@ unsafe fn run_through_wall_defense(base: usize) {
                     }
                 }
                 if should_hit {
-                    hits.push((ec, g.dmg));
+                    let drone_ptr = st.mob_to_drone.get(&g.ptr).copied().unwrap_or(0);
+                    let is_tesla = g.name == "flying_tesla_drone";
+                    actions.push((g.ptr, ec, drone_ptr, ex, ey, g.dmg, is_tesla));
                     if let Some(suppressed) = st.hit_log_limiter.allow(st.cfg.hit_log_enabled, st.cfg.hit_log_interval_sec) {
                         let dist_t = dist_px / PX_PER_TILE;
                         let sq = if in_rally { "rally" } else { "home" };
+                        let kind = if los { "LOS" } else { "WALL" };
                         logs.push(format!(
-                            "Through-wall hit [{sq}]: {} ({:.1},{:.1}) -> {}:{:.1} ({:.1},{:.1}) d={dist_t:.1}t dmg={:.1} wall_r={:.0}t suppressed={suppressed}",
+                            "Attack [{sq}/{kind}]: {} ({:.1},{:.1}) -> {}:{:.1} ({:.1},{:.1}) d={dist_t:.1}t dmg={:.1} atk_r={:.1}t wall_r={:.1}t suppressed={suppressed}",
                             g.name,
                             g.x / PX_PER_TILE,
                             g.y / PX_PER_TILE,
@@ -1455,17 +1512,21 @@ unsafe fn run_through_wall_defense(base: usize) {
                             ex / PX_PER_TILE,
                             ey / PX_PER_TILE,
                             g.dmg,
+                            st.cfg.attack_range_tiles,
                             st.cfg.through_wall_radius_tiles
                         ));
                     }
                 }
             }
         }
-        (hits, logs)
+        (actions, logs)
     };
 
-    for (ec, dmg) in hits {
+    for (mob, ec, drone_ptr, ex, ey, dmg, is_tesla) in actions {
         if is_creature_still_live(base, ec) {
+            if drone_ptr >= 0x10000 && is_creature_still_live(base, mob) {
+                trigger_drone_spark(base, drone_ptr, ex, ey, is_tesla);
+            }
             apply_enemy_damage(ec, dmg);
         }
     }
@@ -1601,6 +1662,9 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                 };
                 let (tpos, rpos, hpos, in_rally, tr) = if ours {
                     let mob = *((key + OFF_DRONE_OWNER_MOB) as *const usize);
+                    if mob >= 0x10000 {
+                        st.mob_to_drone.insert(mob, key);
+                    }
                     let in_rally = st.rally_squad.contains(&mob);
                     let rpos = st.rally.as_ref().map(|r| (r.x, r.y));
                     let hpos = shelter_center_px(st.shelter_bbox);
@@ -1655,7 +1719,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     transit_goal = Some((mob, tf, tr.src_x, tr.src_y, tr.dst_x, tr.dst_y));
                     glide_goal = Some((mob, tf, tr.src_x, tr.src_y, PORTAL_GLIDE_SPEED, 0.15 * PX_PER_TILE));
                 } else if let Some((tx, ty)) = target_pos {
-                    glide_goal = Some((mob, tf, tx, ty, GLIDE_SPEED, 2.8 * PX_PER_TILE));
+                    glide_goal = Some((mob, tf, tx, ty, GLIDE_SPEED, 2.2 * PX_PER_TILE));
                 } else if in_rally {
                     if let Some((rx, ry)) = rally_pos {
                         glide_goal = Some((mob, tf, rx, ry, GLIDE_SPEED, 2.8 * PX_PER_TILE));
@@ -1808,6 +1872,7 @@ unsafe extern "thiscall" fn hook_monsters_update(this: *mut c_void, dt: f32) {
         st.mm_frames = st.mm_frames.saturating_add(1);
         st.dispatch_hyst.tick(clamped_dt);
         st.hit_log_limiter.tick(clamped_dt);
+        st.stall_bl.tick(clamped_dt);
 
         st.cfg_check_timer += clamped_dt;
         let cfg_msg = if st.cfg_check_timer >= CFG_RELOAD_INTERVAL_SEC {
@@ -2069,14 +2134,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.540 installed (base=0x{base:08X}, hot-reload cfg + dispatch hysteresis + wall_r gate + rate-limited hit log)."
+            "Flight Tech v0.550 installed (base=0x{base:08X}, LOS+Spark beam VFX + stall blacklist + hot-reload cfg)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.540).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.550).");
     install_hook_once();
     0
 }

@@ -1,17 +1,23 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.540.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.550.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
-//! hysteresis, portal cooldown stability, through-wall range limits, config hot-reload
-//! parsing, and hit-log rate limiting in milliseconds without launching the game.
+//! hysteresis, portal cooldown stability, LOS attack range, immortal-target blacklisting,
+//! config hot-reload parsing, and hit-log rate limiting in milliseconds without launching the game.
+
+use std::collections::HashMap;
 
 pub const PX_PER_TILE: f32 = 60.0;
+pub const STALL_HIT_LIMIT: u8 = 3;
+pub const STALL_BLACKLIST_SEC: f32 = 10.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightConfig {
     /// Extra padding (tiles) around the detected shelter bbox for home targeting.
     pub outer_pad_tiles: f32,
-    /// Maximum distance (tiles) for silent through-wall direct damage. `0.0` disables it.
-    /// Targeting/chasing still uses `active_radius`, so drones fly closer before firing.
+    /// Maximum distance (tiles) for line-of-sight laser/lightning attack.
+    pub attack_range_tiles: f32,
+    /// Maximum distance (tiles) for silent through-wall direct damage. `0.0` (default) disables it
+    /// so drones scan through walls, fly into line-of-sight range, and fire with native Spark VFX.
     pub through_wall_radius_tiles: f32,
     /// Search radius (tiles) around the active rally point.
     pub rally_engage_radius_tiles: f32,
@@ -19,15 +25,15 @@ pub struct FlightConfig {
     pub portal_cooldown_sec: f32,
     /// Global hold window (sec) before reducing dispatched squad size (prevents oscillation).
     pub dispatch_hold_sec: f32,
-    /// Interval (sec) between through-wall direct-hit ticks.
+    /// Interval (sec) between attack/Spark pulses.
     pub attack_cooldown_sec: f32,
-    /// Direct damage dealt per hit by `flying_turret_drone`.
+    /// Damage dealt per pulse by `flying_turret_drone`.
     pub dmg_turret: f32,
-    /// Direct damage dealt per hit by `flying_tesla_drone`.
+    /// Damage dealt per pulse by `flying_tesla_drone`.
     pub dmg_tesla: f32,
-    /// Enable/disable `Through-wall hit:` log emission.
+    /// Enable/disable `Attack hit:` log emission.
     pub hit_log_enabled: bool,
-    /// Minimum seconds between emitted `Through-wall hit:` log lines.
+    /// Minimum seconds between emitted `Attack hit:` log lines.
     pub hit_log_interval_sec: f32,
 }
 
@@ -35,7 +41,8 @@ impl Default for FlightConfig {
     fn default() -> Self {
         Self {
             outer_pad_tiles: 10.0,
-            through_wall_radius_tiles: 8.0,
+            attack_range_tiles: 5.5,
+            through_wall_radius_tiles: 0.0,
             rally_engage_radius_tiles: 28.0,
             portal_cooldown_sec: 8.0,
             dispatch_hold_sec: 4.0,
@@ -69,6 +76,14 @@ impl FlightConfig {
                     if let Ok(x) = val.parse::<f32>() {
                         if x.is_finite() {
                             cfg.outer_pad_tiles = x.clamp(2.0, 30.0);
+                            applied += 1;
+                        }
+                    }
+                }
+                "attack_range_tiles" => {
+                    if let Ok(x) = val.parse::<f32>() {
+                        if x.is_finite() {
+                            cfg.attack_range_tiles = x.clamp(1.5, 16.0);
                             applied += 1;
                         }
                     }
@@ -151,9 +166,12 @@ impl FlightConfig {
 
     pub fn to_cfg_string(&self) -> String {
         format!(
-            "# Flight Tech v0.540 hot-reload config (checked every 1.0s)\n\
+            "# Flight Tech v0.550 hot-reload config (checked every 1.0s)\n\
              # Edit and save while in game; no restart required.\n\
+             # through_wall_radius_tiles=0 disables wall-clipping hits: drones scan through walls,\n\
+             # fly into clear line-of-sight (attack_range_tiles), and fire native Spark beam VFX.\n\
              outer_pad_tiles={}\n\
+             attack_range_tiles={}\n\
              through_wall_radius_tiles={}\n\
              rally_engage_radius_tiles={}\n\
              portal_cooldown_sec={}\n\
@@ -164,6 +182,7 @@ impl FlightConfig {
              hit_log_enabled={}\n\
              hit_log_interval_sec={}\n",
             self.outer_pad_tiles,
+            self.attack_range_tiles,
             self.through_wall_radius_tiles,
             self.rally_engage_radius_tiles,
             self.portal_cooldown_sec,
@@ -178,8 +197,9 @@ impl FlightConfig {
 
     pub fn summary(&self) -> String {
         format!(
-            "pad={:.0}t wall_hit={:.0}t rally_r={:.0}t portal_cd={:.1}s dispatch_hold={:.1}s atk_cd={:.2}s dmg=({:.1}/{:.1}) hit_log={}({:.1}s)",
+            "pad={:.0}t atk_r={:.1}t wall_r={:.1}t rally_r={:.0}t portal_cd={:.1}s dispatch_hold={:.1}s atk_cd={:.2}s dmg=({:.1}/{:.1}) hit_log={}({:.1}s)",
             self.outer_pad_tiles,
+            self.attack_range_tiles,
             self.through_wall_radius_tiles,
             self.rally_engage_radius_tiles,
             self.portal_cooldown_sec,
@@ -201,13 +221,22 @@ fn parse_bool(val: &str) -> Option<bool> {
     }
 }
 
-/// Pure check deciding whether a drone may deal silent through-wall direct damage.
-pub fn can_through_wall_hit(dist_px: f32, active_radius_px: f32, cfg: &FlightConfig) -> bool {
-    if cfg.through_wall_radius_tiles <= 0.0 || !dist_px.is_finite() {
+/// Pure check deciding whether a drone may fire at a target now.
+/// - With clear line-of-sight (`has_los == true`), allowed up to `attack_range_tiles`.
+/// - Without LOS (behind a wall), only allowed if `through_wall_radius_tiles > 0` and within it.
+pub fn can_attack_target(
+    dist_px: f32,
+    has_los: bool,
+    active_radius_px: f32,
+    cfg: &FlightConfig,
+) -> bool {
+    if !dist_px.is_finite() || dist_px > active_radius_px {
         return false;
     }
-    let wall_px = cfg.through_wall_radius_tiles * PX_PER_TILE;
-    dist_px <= active_radius_px && dist_px <= wall_px
+    if has_los && dist_px <= cfg.attack_range_tiles * PX_PER_TILE {
+        return true;
+    }
+    cfg.through_wall_radius_tiles > 0.0 && dist_px <= cfg.through_wall_radius_tiles * PX_PER_TILE
 }
 
 /// Keep a drone in its current zone while its portal cooldown is active (unless forced).
@@ -219,9 +248,66 @@ pub fn should_keep_zone_during_cooldown(was_rally: bool, want_rally: bool, cooli
     }
 }
 
-/// Global dispatch stabilizer: scales UP immediately for reinforcements, but holds current
-/// dispatch count for `hold_sec` before scaling DOWN so a single dead mob never triggers
-/// rapid portal ping-pong (`5 -> 4 -> 3 -> 4 -> 3 -> 2`).
+/// Detects immortal/unresponsive targets (e.g. a `beetle` whose HP stays unchanged across hits)
+/// and temporarily blacklists them so drones switch to killable enemies.
+#[derive(Clone, Debug, Default)]
+pub struct StallBlacklist {
+    /// enemy_ptr -> (hp_before_last_hit, consecutive_no_drop_hits)
+    hits: HashMap<usize, (f32, u8)>,
+    /// enemy_ptr -> remaining blacklist seconds
+    blocked: HashMap<usize, f32>,
+}
+
+impl StallBlacklist {
+    pub fn tick(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.blocked.retain(|_, rem| {
+            *rem -= dt;
+            *rem > 0.0
+        });
+    }
+
+    pub fn is_blocked(&self, ptr: usize) -> bool {
+        self.blocked.get(&ptr).copied().unwrap_or(0.0) > 0.0
+    }
+
+    /// Call on each fresh snapshot before hitting again: if a previously hit target is still
+    /// alive with HP unchanged (`>= prev_hp - 0.05`), increment its stale counter. After
+    /// `STALL_HIT_LIMIT` stalled hits, blacklist it for `STALL_BLACKLIST_SEC`.
+    /// Returns `true` when the target was newly blacklisted.
+    pub fn observe_hit(&mut self, ptr: usize, cur_hp: f32) -> bool {
+        if self.is_blocked(ptr) {
+            return false;
+        }
+        let Some((prev_hp, stale)) = self.hits.get(&ptr).copied() else {
+            self.hits.insert(ptr, (cur_hp, 0));
+            return false;
+        };
+        if cur_hp < prev_hp - 0.05 {
+            self.hits.insert(ptr, (cur_hp, 0));
+            return false;
+        }
+        let next = stale.saturating_add(1);
+        if next >= STALL_HIT_LIMIT {
+            self.hits.remove(&ptr);
+            self.blocked.insert(ptr, STALL_BLACKLIST_SEC);
+            true
+        } else {
+            self.hits.insert(ptr, (cur_hp, next));
+            false
+        }
+    }
+
+    pub fn retain_live(&mut self, live: &std::collections::HashSet<usize>) {
+        self.hits.retain(|k, _| live.contains(k));
+        self.blocked.retain(|k, _| live.contains(k));
+    }
+}
+
+/// Global dispatch stabilizer: scales UP immediately for reinforcements, refreshes hold timer
+/// while demand matches current squad size, and holds for `hold_sec` before scaling DOWN.
 #[derive(Clone, Debug, Default)]
 pub struct DispatchHysteresis {
     initialized: bool,
@@ -250,7 +336,6 @@ impl DispatchHysteresis {
             self.hold_timer = hold_sec.max(0.0);
             return clamped;
         }
-        // Clamp previous value in case total drones decreased or reserve increased strictly.
         let prev = self.last_dispatch.min(max_avail);
         if clamped > prev {
             self.last_dispatch = clamped;
@@ -271,7 +356,7 @@ impl DispatchHysteresis {
     }
 }
 
-/// Rate-limits `Through-wall hit:` logs instead of permanently stopping after 15 lines.
+/// Rate-limits `Attack hit:` logs instead of permanently stopping after 15 lines.
 #[derive(Clone, Debug, Default)]
 pub struct HitLogLimiter {
     cooldown: f32,
@@ -312,6 +397,7 @@ mod tests {
         let txt = r#"
             # comment
             ; semicolon comment
+            attack_range_tiles = 99
             through_wall_radius_tiles = 999
             outer_pad_tiles = 1
             portal_cooldown_sec = 12.5
@@ -324,7 +410,8 @@ mod tests {
             dmg_tesla = not_a_float
         "#;
         let (cfg, applied) = FlightConfig::parse(txt);
-        assert_eq!(applied, 7);
+        assert_eq!(applied, 8);
+        assert_eq!(cfg.attack_range_tiles, 16.0);
         assert_eq!(cfg.through_wall_radius_tiles, 32.0);
         assert_eq!(cfg.outer_pad_tiles, 2.0);
         assert_eq!(cfg.portal_cooldown_sec, 12.5);
@@ -334,11 +421,55 @@ mod tests {
         assert!(!cfg.hit_log_enabled);
         assert_eq!(cfg.hit_log_interval_sec, 0.2);
 
-        // Round-trip serialization preserves defaults cleanly.
         let def = FlightConfig::default();
+        assert_eq!(def.through_wall_radius_tiles, 0.0);
         let (reparsed, count) = FlightConfig::parse(&def.to_cfg_string());
-        assert_eq!(count, 10);
+        assert_eq!(count, 11);
         assert_eq!(reparsed, def);
+    }
+
+    #[test]
+    fn los_attack_requires_line_of_sight_and_range() {
+        let mut cfg = FlightConfig::default(); // attack_range=5.5t, through_wall=0.0t
+        let active_radius_px = 16.0 * PX_PER_TILE;
+
+        // Close target behind wall: CANNOT hit with default config.
+        assert!(!can_attack_target(2.0 * PX_PER_TILE, false, active_radius_px, &cfg));
+        // Distant target with LOS (14t): wait until drone flies inside 5.5t.
+        assert!(!can_attack_target(14.0 * PX_PER_TILE, true, active_radius_px, &cfg));
+        // Target inside 5.5t with clear LOS: FIRE with Spark VFX!
+        assert!(can_attack_target(5.0 * PX_PER_TILE, true, active_radius_px, &cfg));
+
+        // Optional hot-reload override restores through-wall hits up to configured radius.
+        cfg.through_wall_radius_tiles = 8.0;
+        assert!(can_attack_target(7.5 * PX_PER_TILE, false, active_radius_px, &cfg));
+        assert!(!can_attack_target(14.0 * PX_PER_TILE, false, active_radius_px, &cfg));
+    }
+
+    #[test]
+    fn stall_blacklist_drops_immortal_beetle_after_3_hits() {
+        let mut bl = StallBlacklist::default();
+        let beetle = 0x1000usize;
+        // First observation seeds prev_hp=1.0, next 3 unchanged hits blacklist it.
+        assert!(!bl.observe_hit(beetle, 1.0));
+        assert!(!bl.observe_hit(beetle, 1.0));
+        assert!(!bl.observe_hit(beetle, 1.0));
+        assert!(bl.observe_hit(beetle, 1.0));
+        assert!(bl.is_blocked(beetle));
+
+        // After 10s cooldown expires, it becomes eligible again.
+        bl.tick(5.0);
+        assert!(bl.is_blocked(beetle));
+        bl.tick(5.1);
+        assert!(!bl.is_blocked(beetle));
+
+        // Normal killable target whose HP drops never gets blacklisted.
+        let mob = 0x2000usize;
+        assert!(!bl.observe_hit(mob, 30.0));
+        assert!(!bl.observe_hit(mob, 20.0));
+        assert!(!bl.observe_hit(mob, 10.0));
+        assert!(!bl.observe_hit(mob, 2.0));
+        assert!(!bl.is_blocked(mob));
     }
 
     #[test]
@@ -353,7 +484,6 @@ mod tests {
         let pattern = [5usize, 4, 3, 4, 3, 5, 4, 2, 5];
         for tick in 0..3600 {
             hyst.tick(1.0 / 60.0);
-            // Oscillate desired demand every 0.5s (30 ticks), mimicking rapid wave churn.
             let desired = pattern[(tick / 30) % pattern.len()];
             let cur = hyst.resolve(desired, max_avail, false, hold_sec);
             if cur != last {
@@ -361,7 +491,6 @@ mod tests {
                 last = cur;
             }
         }
-        // Without hysteresis, pattern flips 120 times. With 4s hold + instant scale-up, it stays at 5!
         assert_eq!(changes, 0, "dispatch should stay stable at 5 during wave churn");
         assert_eq!(last, 5);
     }
@@ -371,50 +500,25 @@ mod tests {
         let mut hyst = DispatchHysteresis::default();
         assert_eq!(hyst.resolve(3, 10, false, 4.0), 3);
 
-        // Demand drop inside hold window stays at 3.
         hyst.tick(2.0);
         assert_eq!(hyst.resolve(1, 10, false, 4.0), 3);
 
-        // Demand spike scales UP immediately and resets hold timer.
         assert_eq!(hyst.resolve(6, 10, false, 4.0), 6);
         hyst.tick(3.5);
         assert_eq!(hyst.resolve(2, 10, false, 4.0), 6);
 
-        // Once full hold expires, scale DOWN happens once and starts a fresh hold.
         hyst.tick(0.6);
         assert_eq!(hyst.resolve(2, 10, false, 4.0), 2);
         hyst.tick(1.0);
         assert_eq!(hyst.resolve(0, 10, false, 4.0), 2);
 
-        // Manual force always overrides immediately.
         assert_eq!(hyst.resolve(0, 10, true, 4.0), 0);
-    }
-
-    #[test]
-    fn through_wall_radius_blocks_goblin_shop_snipe() {
-        let mut cfg = FlightConfig::default(); // 8.0 tiles
-        let active_radius_px = 16.0 * PX_PER_TILE;
-        // Real case from slot2/game1.sav: drone at (44.6, 41.6), beholder at (58.5, 40.5) => 13.94t.
-        let dist_px = ((58.5f32 - 44.6).hypot(40.5 - 41.6)) * PX_PER_TILE;
-        assert!(!can_through_wall_hit(dist_px, active_radius_px, &cfg));
-
-        // Close range (6.0t) is allowed.
-        assert!(can_through_wall_hit(6.0 * PX_PER_TILE, active_radius_px, &cfg));
-
-        // Raising config hot-reload radius to 16.0t allows it again.
-        cfg.through_wall_radius_tiles = 16.0;
-        assert!(can_through_wall_hit(dist_px, active_radius_px, &cfg));
-
-        // Setting 0.0 disables silent through-wall hits completely.
-        cfg.through_wall_radius_tiles = 0.0;
-        assert!(!can_through_wall_hit(1.0 * PX_PER_TILE, active_radius_px, &cfg));
     }
 
     #[test]
     fn hit_log_limiter_rate_limits_and_never_stops_at_15() {
         let mut lim = HitLogLimiter::default();
         let mut emitted = Vec::new();
-        // 40 hits over 10 seconds (exact 0.25s steps), with 2.0s interval -> 5 emitted lines.
         for _ in 0..40 {
             if let Some(sup) = lim.allow(true, 2.0) {
                 emitted.push(sup);
@@ -424,7 +528,6 @@ mod tests {
         assert_eq!(emitted.len(), 5, "expected 5 rate-limited emits, got {emitted:?}");
         assert_eq!(emitted[0], 0);
         assert_eq!(emitted[1], 7);
-        // Disabled suppresses all lines.
         assert_eq!(lim.allow(false, 2.0), None);
     }
 
