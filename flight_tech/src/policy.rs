@@ -1329,16 +1329,16 @@ mod tests {
     fn stuck_tracker_triggers_after_threshold_and_resets_on_progress() {
         let mut st = StuckTracker::default();
         let mob = 0x3000usize;
-        // Drone pinned at (98.4, 51.6) moving < 0.1t for 1.5s triggers portal escape.
+        // Drone pinned at (98.4, 51.6) moving < 0.1t for 1.0s triggers portal escape.
         let mut fired = 0;
-        for _ in 0..7 {
+        for _ in 0..5 {
             if st.update(mob, 98.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.25, STUCK_PORTAL_SEC) {
                 fired += 1;
             }
         }
         assert_eq!(fired, 1);
 
-        // Moving 2 tiles clears stalled timer cleanly.
+        // Moving 2 tiles clears stalled timer cleanly (0.5s + move + 0.5s must not fire).
         assert!(!st.update(mob, 98.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.5, STUCK_PORTAL_SEC));
         assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.5, STUCK_PORTAL_SEC));
         assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.5, STUCK_PORTAL_SEC));
