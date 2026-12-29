@@ -258,6 +258,7 @@ impl DispatchHysteresis {
             clamped
         } else if clamped == prev {
             self.last_dispatch = prev;
+            self.hold_timer = hold_sec;
             prev
         } else if self.hold_timer > 0.0 {
             self.last_dispatch = prev;
