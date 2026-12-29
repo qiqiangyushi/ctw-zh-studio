@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.610.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.620.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -26,9 +26,10 @@
 mod policy;
 
 use policy::{
-    allocate_squads, can_attack_target, plan_portal_route, should_keep_zone_during_cooldown,
-    DispatchHysteresis, FlightConfig, HitLogLimiter, StallBlacklist, StuckTracker,
-    HOME_THREAT_PAD_TILES, PX_PER_TILE, STUCK_PIT_SEC, STUCK_PORTAL_SEC,
+    allocate_squads, can_attack_target, find_nearest_open_tile, is_segment_clear_px,
+    plan_portal_route, should_keep_zone_during_cooldown, AirPathCache, DispatchHysteresis,
+    FlightConfig, HitLogLimiter, StallBlacklist, StuckTracker, HOME_THREAT_PAD_TILES, PX_PER_TILE,
+    STUCK_PIT_SEC, STUCK_PORTAL_SEC,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -59,7 +60,11 @@ const RVA_ALIEN_DRONE_UPDATE: usize = 0x0026_30F0;
 const RVA_ALIEN_DRONE_GET_ENEMY: usize = 0x0026_4F40;
 const RVA_DRONE_HAS_COLLECT: usize = 0x0026_8290;
 const RVA_DRONE_SPARK: usize = 0x0026_9190; // void __thiscall(AlienDroneLogic*, const [f32;2]*, f32 r, f32 g, f32 b) (ret 0x10)
-const RVA_SEARCHER_LINE_VIEW: usize = 0x006C_6B30; // bool __cdecl(World*, i32 x0, i32 y0, const [i32;2]* dst)
+const RVA_SEARCHER_LINE_VIEW: usize = 0x006C_6B30;
+// Byte-verified in AI::UpdateCommon (0x00223F02..0x00223F22) & World::ProbeFrontExcludeT (0x008A8530, ret 0x14):
+const RVA_WORLD_PROBE_FRONT: usize = 0x008A_8530;
+const OFF_WORLD_WIDTH: usize = 0x47C;
+const OFF_WORLD_HEIGHT: usize = 0x480; // bool __cdecl(World*, i32 x0, i32 y0, const [i32;2]* dst)
 const RVA_GAME_CAST_MAGIC: usize = 0x0044_0050;
 const RVA_TRANSFORM_GET_POS: usize = 0x007C_9770;
 const RVA_TRANSFORM_SET_POS: usize = 0x007C_9E20;
@@ -175,6 +180,8 @@ type CheckIdFn = unsafe extern "thiscall" fn(*const c_void, u32) -> bool;
 type CreatureKillFn = unsafe extern "thiscall" fn(*mut c_void);
 type DroneSparkFn = unsafe extern "thiscall" fn(*mut c_void, *const [f32; 2], f32, f32, f32);
 type LineViewFn = unsafe extern "cdecl" fn(*const c_void, i32, i32, *const [i32; 2]) -> bool;
+type ProbeFrontExcludeTFn =
+    unsafe extern "thiscall" fn(*const c_void, i32, i32, i32, i32, *const [i32; 2]) -> bool;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PerfTier {
@@ -263,6 +270,7 @@ struct State {
     enemy_assigned: HashMap<usize, u32>,
     stall_bl: StallBlacklist,
     stuck_tracker: StuckTracker,
+    air_path_cache: AirPathCache,
     rally_squad: HashSet<usize>,
     secondary_squad: HashSet<usize>,
     rally: Option<RallyPoint>,
@@ -318,6 +326,7 @@ fn default_state() -> State {
         enemy_assigned: HashMap::with_capacity(64),
         stall_bl: StallBlacklist::default(),
         stuck_tracker: StuckTracker::default(),
+        air_path_cache: AirPathCache::default(),
         rally_squad: HashSet::with_capacity(64),
         secondary_squad: HashSet::with_capacity(32),
         rally: None,
@@ -1452,6 +1461,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
     let live_guards: HashSet<usize> = st.guards.iter().map(|g| g.ptr).collect();
     st.mob_to_drone.retain(|m, _| live_guards.contains(m));
     st.stuck_tracker.retain_live(&live_guards);
+    st.air_path_cache.retain_live(&live_guards);
 
     let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
     let (to_rally, to_home) = rebalance_squads(st, false);
@@ -1578,6 +1588,32 @@ unsafe fn trigger_drone_spark(base: usize, drone_ptr: usize, ex: f32, ey: f32, i
         (1.0f32, 0.55f32, 0.12f32) // molten orange turret
     };
     spark_fn(drone_ptr as *mut c_void, &pos, r, g, b);
+}
+
+unsafe fn world_dims(base: usize) -> Option<(*const c_void, i32, i32)> {
+    if base == 0 {
+        return None;
+    }
+    let world = *((base + RVA_WORLD_PTR_GLOBAL) as *const *const c_void);
+    if world.is_null() {
+        return None;
+    }
+    let w = *((world as usize + OFF_WORLD_WIDTH) as *const i32);
+    let h = *((world as usize + OFF_WORLD_HEIGHT) as *const i32);
+    if w > 0 && h > 0 && w < 4096 && h < 4096 {
+        Some((world, w, h))
+    } else {
+        None
+    }
+}
+
+unsafe fn is_tile_solid(base: usize, world: *const c_void, w: i32, h: i32, cx: i32, cy: i32) -> bool {
+    if cx < 0 || cy < 0 || cx >= w || cy >= h {
+        return true;
+    }
+    let probe: ProbeFrontExcludeTFn = std::mem::transmute(base + RVA_WORLD_PROBE_FRONT);
+    let ignore: [i32; 2] = [-1, -1];
+    probe(world, cx, cy, 1, 0, &ignore)
 }
 
 unsafe fn has_line_of_sight(base: usize, gx: f32, gy: f32, ex: f32, ey: f32) -> bool {
@@ -1921,24 +1957,69 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
     let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.08 { dt } else { 0.016 };
     if let Some((mob, tf, tx, ty, speed, stop_ring)) = glide_goal {
         if let Some((gx, gy)) = get_creature_pos(mob, tf) {
-            let dx = tx - gx;
-            let dy = ty - gy;
-            let dist = dx.hypot(dy);
-            if dist < 400.0 * PX_PER_TILE {
-                if dist > stop_ring {
+            let dist_goal = (tx - gx).hypot(ty - gy);
+            if dist_goal < 400.0 * PX_PER_TILE {
+                let base = exe_base();
+                if let Some((world, mw, mh)) = world_dims(base) {
+                    let is_solid = |cx: i32, cy: i32| is_tile_solid(base, world, mw, mh, cx, cy);
+                    let cur_tx = (gx / PX_PER_TILE).floor() as i32;
+                    let cur_ty = (gy / PX_PER_TILE).floor() as i32;
+
+                    // If already inside a solid block, gently step to the nearest open air tile.
+                    if is_solid(cur_tx, cur_ty) {
+                        if let Some((ox, oy)) = find_nearest_open_tile(cur_tx, cur_ty, mw, mh, 3, &is_solid) {
+                            let fx = (ox as f32 + 0.5) * PX_PER_TILE;
+                            let fy = (oy as f32 + 0.5) * PX_PER_TILE;
+                            set_creature_target_cell(mob, fx, fy);
+                            set_creature_pos(mob, tf, fx, fy);
+                        }
+                    } else if dist_goal > stop_ring {
+                        // Pick open-air waypoint: straight line if clear, otherwise cached corner-safe A*
+                        // (climbs over stone mountains, exits shelter doorways, escapes pits without clipping).
+                        let wp = if is_segment_clear_px(gx, gy, tx, ty, &is_solid) {
+                            if let Ok(mut guard) = STATE.try_lock() {
+                                if let Some(st) = guard.as_mut() {
+                                    st.air_path_cache.reset(mob);
+                                }
+                            }
+                            Some((tx, ty))
+                        } else if let Ok(mut guard) = STATE.try_lock() {
+                            guard.as_mut().and_then(|st| {
+                                st.air_path_cache
+                                    .next_waypoint_px(mob, gx, gy, tx, ty, clamped_dt, mw, mh, &is_solid)
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some((wx, wy)) = wp {
+                            set_creature_target_cell(mob, wx, wy);
+                            let dx = wx - gx;
+                            let dy = wy - gy;
+                            let wdist = dx.hypot(dy);
+                            if wdist > 1.0 {
+                                let step = (speed * clamped_dt).min(wdist);
+                                let nx = (gx + dx / wdist * step).max(60.0);
+                                let ny = (gy + dy / wdist * step).max(60.0);
+                                let ntx = (nx / PX_PER_TILE).floor() as i32;
+                                let nty = (ny / PX_PER_TILE).floor() as i32;
+                                if !is_solid(ntx, nty) {
+                                    set_creature_pos(mob, tf, nx, ny);
+                                } else if !is_solid(cur_tx, (ny / PX_PER_TILE).floor() as i32) {
+                                    set_creature_pos(mob, tf, gx, ny);
+                                } else if !is_solid((nx / PX_PER_TILE).floor() as i32, cur_ty) {
+                                    set_creature_pos(mob, tf, nx, gy);
+                                }
+                            }
+                        } else {
+                            // Totally sealed (no air path or open sky): feed native target cell & stay safe.
+                            set_creature_target_cell(mob, tx, ty);
+                        }
+                    } else {
+                        set_creature_target_cell(mob, gx, gy);
+                    }
+                } else if dist_goal > stop_ring {
                     set_creature_target_cell(mob, tx, ty);
-                    let step = (speed * clamped_dt).min(dist - stop_ring);
-                    let nx = (gx + dx / dist * step).max(60.0);
-                    let ny = (gy + dy / dist * step).max(60.0);
-                    set_creature_pos(mob, tf, nx, ny);
-                } else if dist > 1.0 {
-                    let hx = tx + (gx - tx) / dist * stop_ring;
-                    let hy = ty + (gy - ty) / dist * stop_ring;
-                    set_creature_target_cell(mob, hx, hy);
-                    set_creature_pos(mob, tf, hx, hy);
-                } else {
-                    set_creature_target_cell(mob, tx, ty);
-                    set_creature_pos(mob, tf, tx, ty);
                 }
             }
         }
@@ -1969,6 +2050,7 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         st.portal_transit.remove(&mob);
                         st.portal_cooldown.insert(mob, cd);
                         st.stuck_tracker.reset(mob);
+                        st.air_path_cache.reset(mob);
                     }
                 }
                 let reason = if arrived { "Portal exit" } else { "Portal exit (unstuck)" };
@@ -1999,18 +2081,32 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     }
                 };
                 if escaped {
-                    let hdir = if tx >= gx { 1.0 } else { -1.0 };
-                    let nx = (gx + hdir * 1.2 * PX_PER_TILE).max(60.0);
-                    let ny = (gy - 2.5 * PX_PER_TILE).max(60.0);
-                    set_creature_pos(mob, tf, nx, ny);
-                    if should_log {
-                        log_line(&format!(
-                            "Pit escape: drone hopped ({:.1},{:.1}) -> ({:.1},{:.1})",
-                            gx / PX_PER_TILE,
-                            gy / PX_PER_TILE,
-                            nx / PX_PER_TILE,
-                            ny / PX_PER_TILE
-                        ));
+                    let base = exe_base();
+                    let cur_tx = (gx / PX_PER_TILE).floor() as i32;
+                    let cur_ty = (gy / PX_PER_TILE).floor() as i32;
+                    if let Some((world, mw, mh)) = world_dims(base) {
+                        let is_solid = |cx: i32, cy: i32| is_tile_solid(base, world, mw, mh, cx, cy);
+                        let hdir = if tx >= gx { 1 } else { -1 };
+                        let candidates = [
+                            (cur_tx, (cur_ty - 2).max(1)),
+                            (cur_tx + hdir, (cur_ty - 2).max(1)),
+                            (cur_tx, (cur_ty - 1).max(1)),
+                            (cur_tx + hdir, cur_ty),
+                        ];
+                        if let Some(&(ox, oy)) = candidates.iter().find(|&&(cx, cy)| cx >= 0 && cy >= 0 && cx < mw && cy < mh && !is_solid(cx, cy)) {
+                            let nx = (ox as f32 + 0.5) * PX_PER_TILE;
+                            let ny = (oy as f32 + 0.5) * PX_PER_TILE;
+                            set_creature_pos(mob, tf, nx, ny);
+                            if should_log {
+                                log_line(&format!(
+                                    "Pit escape (open-air): drone hopped ({:.1},{:.1}) -> ({:.1},{:.1})",
+                                    gx / PX_PER_TILE,
+                                    gy / PX_PER_TILE,
+                                    nx / PX_PER_TILE,
+                                    ny / PX_PER_TILE
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2366,14 +2462,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.610 installed (base=0x{base:08X}, anti-block-crush +0x4DE=0 + tight home threat + manual min-1 + Spark VFX)."
+            "Flight Tech v0.620 installed (base=0x{base:08X}, corner-safe A* + sky climb + anti-block-crush +0x4DE=0 + Spark VFX)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.610).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.620).");
     install_hook_once();
     0
 }

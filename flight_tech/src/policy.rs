@@ -1,10 +1,11 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.610.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.620.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
 //! hysteresis, portal route planning, portal cooldown stability, LOS attack range,
 //! immortal-target blacklisting, config hot-reload parsing, and hit-log rate limiting.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 pub const PX_PER_TILE: f32 = 60.0;
 pub const STALL_HIT_LIMIT: u8 = 5;
@@ -21,6 +22,10 @@ pub const STUCK_PIT_SEC: f32 = 3.5;
 /// Tight inner pad around the green shelter box to count *actual* home-breach threats.
 /// (Using the full +10t targeting pad caused passing mobs outside the wall to pin all drones at home.)
 pub const HOME_THREAT_PAD_TILES: f32 = 2.0;
+pub const AIR_PATH_PAD_TILES: i32 = 16;
+pub const AIR_PATH_MAX_EXPANSIONS: usize = 900;
+pub const AIR_PATH_REPLAN_SEC: f32 = 0.45;
+pub const AIR_PATH_ARRIVE_TILES: f32 = 0.65;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightConfig {
@@ -567,6 +572,375 @@ impl HitLogLimiter {
     }
 }
 
+/// Sample a line segment in tile space (0.35t steps) to check whether open air connects two points.
+pub fn is_segment_clear_px<F>(ax: f32, ay: f32, bx: f32, by: f32, is_solid: &F) -> bool
+where
+    F: Fn(i32, i32) -> bool,
+{
+    let dx = bx - ax;
+    let dy = by - ay;
+    let dist_t = dx.hypot(dy) / PX_PER_TILE;
+    let steps = (dist_t / 0.35).ceil().max(1.0) as i32;
+    let mut last = (i32::MIN, i32::MIN);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let cx = ((ax + dx * t) / PX_PER_TILE).floor() as i32;
+        let cy = ((ay + dy * t) / PX_PER_TILE).floor() as i32;
+        if (cx, cy) != last {
+            last = (cx, cy);
+            if is_solid(cx, cy) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Find the nearest non-solid tile within `max_r` (spiral/ring order by squared distance).
+pub fn find_nearest_open_tile<F>(
+    cx: i32,
+    cy: i32,
+    map_w: i32,
+    map_h: i32,
+    max_r: i32,
+    is_solid: &F,
+) -> Option<(i32, i32)>
+where
+    F: Fn(i32, i32) -> bool,
+{
+    if cx >= 0 && cx < map_w && cy >= 0 && cy < map_h && !is_solid(cx, cy) {
+        return Some((cx, cy));
+    }
+    let mut best: Option<(i32, i32, i32)> = None;
+    for r in 1..=max_r {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) != r {
+                    continue;
+                }
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx < 0 || ny < 0 || nx >= map_w || ny >= map_h {
+                    continue;
+                }
+                if !is_solid(nx, ny) {
+                    let d2 = dx * dx + dy * dy;
+                    if best.map(|(_, _, b)| d2 < b).unwrap_or(true) {
+                        best = Some((nx, ny, d2));
+                    }
+                }
+            }
+        }
+        if let Some((bx, by, _)) = best {
+            return Some((bx, by));
+        }
+    }
+    None
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct AStarNode {
+    f: i32,
+    g: i32,
+    x: i32,
+    y: i32,
+}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.f.cmp(&self.f).then_with(|| other.g.cmp(&self.g))
+    }
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn octile_cost(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
+    let dx = (ax - bx).abs();
+    let dy = (ay - by).abs();
+    let (mn, mx) = if dx < dy { (dx, dy) } else { (dy, dx) };
+    mn * 14 + (mx - mn) * 10
+}
+
+/// Pure corner-safe 8-direction A* air pathfinder.
+/// Routes around stone mountains, out of pits, and through 1-tile shelter doorways without clipping.
+/// Returns waypoints (excluding `start`) if a clear path exists within the local window.
+pub fn find_air_path<F>(
+    sx: i32,
+    sy: i32,
+    gx: i32,
+    gy: i32,
+    map_w: i32,
+    map_h: i32,
+    is_solid: &F,
+) -> Option<Vec<(i32, i32)>>
+where
+    F: Fn(i32, i32) -> bool,
+{
+    if map_w <= 0 || map_h <= 0 {
+        return None;
+    }
+    let start = find_nearest_open_tile(sx, sy, map_w, map_h, 3, is_solid)?;
+    let goal = find_nearest_open_tile(gx, gy, map_w, map_h, 3, is_solid)?;
+    if start == goal {
+        return Some(vec![goal]);
+    }
+
+    let min_x = (start.0.min(goal.0) - AIR_PATH_PAD_TILES).max(0);
+    let max_x = (start.0.max(goal.0) + AIR_PATH_PAD_TILES).min(map_w - 1);
+    let min_y = (start.1.min(goal.1) - AIR_PATH_PAD_TILES).max(0);
+    let max_y = (start.1.max(goal.1) + AIR_PATH_PAD_TILES).min(map_h - 1);
+
+    const DIRS: [(i32, i32, i32); 8] = [
+        (1, 0, 10),
+        (-1, 0, 10),
+        (0, 1, 10),
+        (0, -1, 10),
+        (1, 1, 14),
+        (1, -1, 14),
+        (-1, 1, 14),
+        (-1, -1, 14),
+    ];
+
+    let mut open = BinaryHeap::new();
+    let mut g_score: HashMap<(i32, i32), i32> = HashMap::new();
+    let mut came_from: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+    let mut closed: HashSet<(i32, i32)> = HashSet::new();
+
+    g_score.insert(start, 0);
+    open.push(AStarNode {
+        f: octile_cost(start.0, start.1, goal.0, goal.1),
+        g: 0,
+        x: start.0,
+        y: start.1,
+    });
+
+    let mut expansions = 0usize;
+    let mut reached = false;
+    while let Some(cur) = open.pop() {
+        let pos = (cur.x, cur.y);
+        if pos == goal {
+            reached = true;
+            break;
+        }
+        if !closed.insert(pos) {
+            continue;
+        }
+        expansions += 1;
+        if expansions > AIR_PATH_MAX_EXPANSIONS {
+            break;
+        }
+        for &(dx, dy, step_cost) in &DIRS {
+            let nx = cur.x + dx;
+            let ny = cur.y + dy;
+            if nx < min_x || nx > max_x || ny < min_y || ny > max_y {
+                continue;
+            }
+            if is_solid(nx, ny) {
+                continue;
+            }
+            // Strict no-corner-cut check for diagonals.
+            if dx != 0 && dy != 0 && (is_solid(cur.x + dx, cur.y) || is_solid(cur.x, cur.y + dy)) {
+                continue;
+            }
+            let npos = (nx, ny);
+            if closed.contains(&npos) {
+                continue;
+            }
+            let ng = cur.g + step_cost;
+            if ng < g_score.get(&npos).copied().unwrap_or(i32::MAX) {
+                g_score.insert(npos, ng);
+                came_from.insert(npos, pos);
+                let h = octile_cost(nx, ny, goal.0, goal.1);
+                open.push(AStarNode {
+                    f: ng + h,
+                    g: ng,
+                    x: nx,
+                    y: ny,
+                });
+            }
+        }
+    }
+
+    if !reached {
+        return None;
+    }
+
+    let mut path = Vec::new();
+    let mut cur = goal;
+    while cur != start {
+        path.push(cur);
+        if let Some(&prev) = came_from.get(&cur) {
+            cur = prev;
+        } else {
+            break;
+        }
+    }
+    path.reverse();
+    Some(path)
+}
+
+/// When a distant mountain blocks the local A* window, climb up into open sky above the blocking
+/// column (never entering a solid ceiling) so the drone flies cleanly over the ridge.
+pub fn sky_over_ridge_waypoint<F>(
+    sx: i32,
+    sy: i32,
+    gx: i32,
+    gy: i32,
+    map_w: i32,
+    map_h: i32,
+    is_solid: &F,
+) -> Option<(i32, i32)>
+where
+    F: Fn(i32, i32) -> bool,
+{
+    if map_w <= 0 || map_h <= 0 {
+        return None;
+    }
+    let dir = if gx >= sx { 1 } else { -1 };
+    let lo = sx.min(gx).max(0);
+    let hi = sx.max(gx).min(map_w - 1);
+
+    // Find the highest solid obstacle along the horizontal corridor (lowest y value).
+    let mut min_ridge_y = sy.min(gy);
+    let mut saw_solid = false;
+    let y_bot = sy.max(gy).min(map_h - 1);
+    let mut x = lo;
+    while x <= hi {
+        if (x - sx).abs() <= 24 {
+            for y in 1..=y_bot {
+                if is_solid(x, y) {
+                    if y - 2 < min_ridge_y {
+                        min_ridge_y = (y - 2).max(1);
+                    }
+                    saw_solid = true;
+                    break;
+                }
+            }
+        }
+        x += 1;
+    }
+    if !saw_solid {
+        return None;
+    }
+    let target_y = min_ridge_y.max(1);
+    if sy > target_y {
+        // Only climb straight up if the tile directly above is open air.
+        if sy - 1 >= 0 && !is_solid(sx, sy - 1) {
+            return Some((sx, (sy - 3).max(target_y)));
+        }
+        return None;
+    }
+    // Already above the ridge: step horizontally across open sky toward the goal.
+    let next_x = (sx + dir * 4).clamp(0, map_w - 1);
+    if !is_solid(next_x, sy) {
+        Some((next_x, sy))
+    } else {
+        None
+    }
+}
+
+struct CachedAirPath {
+    goal_cell: (i32, i32),
+    waypoints: Vec<(i32, i32)>,
+    replan_timer: f32,
+}
+
+/// Per-drone cached A* air-path tracker so pathfinding runs rarely and stays virtually free.
+#[derive(Default)]
+pub struct AirPathCache {
+    entries: HashMap<usize, CachedAirPath>,
+}
+
+impl AirPathCache {
+    pub fn next_waypoint_px<F>(
+        &mut self,
+        mob: usize,
+        gx_px: f32,
+        gy_px: f32,
+        tx_px: f32,
+        ty_px: f32,
+        dt: f32,
+        map_w: i32,
+        map_h: i32,
+        is_solid: &F,
+    ) -> Option<(f32, f32)>
+    where
+        F: Fn(i32, i32) -> bool,
+    {
+        let sx = (gx_px / PX_PER_TILE).floor() as i32;
+        let sy = (gy_px / PX_PER_TILE).floor() as i32;
+        let goal = (
+            (tx_px / PX_PER_TILE).floor() as i32,
+            (ty_px / PX_PER_TILE).floor() as i32,
+        );
+
+        let entry = self.entries.entry(mob).or_insert_with(|| CachedAirPath {
+            goal_cell: goal,
+            waypoints: Vec::new(),
+            replan_timer: AIR_PATH_REPLAN_SEC,
+        });
+        entry.replan_timer += dt;
+
+        // Drop reached waypoints.
+        while let Some(&(wx, wy)) = entry.waypoints.first() {
+            let wpx = (wx as f32 + 0.5) * PX_PER_TILE;
+            let wpy = (wy as f32 + 0.5) * PX_PER_TILE;
+            if (wpx - gx_px).hypot(wpy - gy_px) <= AIR_PATH_ARRIVE_TILES * PX_PER_TILE {
+                entry.waypoints.remove(0);
+            } else {
+                break;
+            }
+        }
+
+        let goal_shifted = (entry.goal_cell.0 - goal.0).abs() + (entry.goal_cell.1 - goal.1).abs() >= 2;
+        let next_blocked = entry
+            .waypoints
+            .first()
+            .map(|&(wx, wy)| is_solid(wx, wy))
+            .unwrap_or(true);
+
+        if entry.waypoints.is_empty() || goal_shifted || next_blocked || entry.replan_timer >= AIR_PATH_REPLAN_SEC {
+            entry.goal_cell = goal;
+            entry.replan_timer = 0.0;
+            if let Some(p) = find_air_path(sx, sy, goal.0, goal.1, map_w, map_h, is_solid) {
+                entry.waypoints = p;
+            } else if let Some(sky) = sky_over_ridge_waypoint(sx, sy, goal.0, goal.1, map_w, map_h, is_solid) {
+                entry.waypoints = vec![sky];
+            } else {
+                entry.waypoints.clear();
+            }
+        }
+
+        // Light lookahead shortcut: pick the farthest early waypoint with an unobstructed straight line.
+        let mut chosen = entry.waypoints.first().copied()?;
+        for &(wx, wy) in entry.waypoints.iter().skip(1).take(4) {
+            let wpx = (wx as f32 + 0.5) * PX_PER_TILE;
+            let wpy = (wy as f32 + 0.5) * PX_PER_TILE;
+            if is_segment_clear_px(gx_px, gy_px, wpx, wpy, is_solid) {
+                chosen = (wx, wy);
+            } else {
+                break;
+            }
+        }
+        Some((
+            (chosen.0 as f32 + 0.5) * PX_PER_TILE,
+            (chosen.1 as f32 + 0.5) * PX_PER_TILE,
+        ))
+    }
+
+    pub fn reset(&mut self, mob: usize) {
+        self.entries.remove(&mob);
+    }
+
+    pub fn retain_live(&mut self, live: &HashSet<usize>) {
+        self.entries.retain(|k, _| live.contains(k));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,5 +1208,53 @@ mod tests {
         assert!(!st.update(mob, 98.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
         assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
         assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
+    }
+
+    #[test]
+    fn air_path_climbs_over_solid_stone_mountain_without_clipping() {
+        // 5-tile wide stone ridge from y=10..=25 at x=12..=16; open sky at y=0..=9.
+        let solid = |x: i32, y: i32| (12..=16).contains(&x) && (10..=25).contains(&y);
+        let path = find_air_path(8, 18, 20, 18, 40, 30, &solid).expect("must route over ridge");
+        assert!(!path.is_empty());
+        assert_eq!(*path.last().unwrap(), (20, 18));
+        for &(x, y) in &path {
+            assert!(!solid(x, y), "path clipped solid tile ({x},{y})");
+        }
+        assert!(path.iter().any(|&(_, y)| y <= 9), "path must climb above ridge top y=9");
+    }
+
+    #[test]
+    fn air_path_exits_shelter_through_one_tile_doorway() {
+        // Enclosed shelter box x=5..=12, y=10..=16 with ONE 1-tile door at (12, 14).
+        let solid = |x: i32, y: i32| {
+            let on_wall = ((x == 5 || x == 12) && (10..=16).contains(&y))
+                || ((y == 10 || y == 16) && (5..=12).contains(&x));
+            on_wall && !(x == 12 && y == 14)
+        };
+        let path = find_air_path(8, 13, 18, 13, 30, 25, &solid).expect("must exit through doorway");
+        for &(x, y) in &path {
+            assert!(!solid(x, y), "path clipped shelter wall at ({x},{y})");
+        }
+        assert!(path.contains(&(12, 14)), "path must pass cleanly through doorway (12,14)");
+    }
+
+    #[test]
+    fn air_path_escapes_pit_and_handles_sealed_box() {
+        // Pit enclosed on left/right/bottom, open at top.
+        let pit = |x: i32, y: i32| {
+            ((x == 9 || x == 12) && (12..=20).contains(&y)) || (y == 20 && (9..=12).contains(&x))
+        };
+        let p = find_air_path(10, 18, 18, 18, 30, 25, &pit).expect("must climb out of pit");
+        for &(x, y) in &p {
+            assert!(!pit(x, y));
+        }
+        assert!(p.iter().any(|&(_, y)| y <= 11));
+
+        // Completely sealed room returns None cleanly.
+        let sealed = |x: i32, y: i32| {
+            ((x == 5 || x == 12) && (10..=16).contains(&y))
+                || ((y == 10 || y == 16) && (5..=12).contains(&x))
+        };
+        assert!(find_air_path(8, 13, 18, 13, 30, 25, &sealed).is_none());
     }
 }
