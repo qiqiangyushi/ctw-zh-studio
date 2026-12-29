@@ -1212,8 +1212,8 @@ mod tests {
 
     #[test]
     fn air_path_climbs_over_solid_stone_mountain_without_clipping() {
-        // 5-tile wide stone ridge from y=10..=25 at x=12..=16; open sky at y=0..=9.
-        let solid = |x: i32, y: i32| (12..=16).contains(&x) && (10..=25).contains(&y);
+        // 5-tile wide grounded stone mountain from y=10..=29 at x=12..=16; open sky at y=0..=9.
+        let solid = |x: i32, y: i32| (12..=16).contains(&x) && (10..=29).contains(&y);
         let path = find_air_path(8, 18, 20, 18, 40, 30, &solid).expect("must route over ridge");
         assert!(!path.is_empty());
         assert_eq!(*path.last().unwrap(), (20, 18));
