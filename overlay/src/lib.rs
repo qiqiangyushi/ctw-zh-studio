@@ -232,7 +232,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.2.17 就绪（全量方块/树木/掉落/生物官方中文悬停 + 智能寻敌）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.218 就绪（全量方块/树木/掉落/鱼类/生物中文悬停 + 智能寻敌）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -791,7 +791,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.2.17 initialized.");
+        log_line("D3D11 ImGui overlay v0.218 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -844,7 +844,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.2.17")
+        ui.window("CTW增强 游戏内实时控制台 v0.218")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -1465,7 +1465,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.2.17)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.218)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);

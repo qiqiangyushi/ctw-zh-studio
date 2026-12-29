@@ -100,7 +100,8 @@ fn lookup_smart(low: &str, dict: &HashMap<String, String>) -> Option<String> {
     for sfx in [
         "_spawn", "_hole", "_top", "_base", "_mid", "_left", "_right", "_branch", "_leaf",
         "_leaves", "_root", "_seed", "_sprout", "_growth", "_empty", "_full", "_broken",
-        "_open", "_closed", "_dirty", "_block",
+        "_open", "_closed", "_dirty", "_block", "_wave", "_female", "_stage2", "_stage3",
+        "_halloween1", "_halloween2",
     ] {
         if let Some(stem) = base.strip_suffix(sfx) {
             if !stem.is_empty() {
@@ -109,6 +110,11 @@ fn lookup_smart(low: &str, dict: &HashMap<String, String>) -> Option<String> {
                 }
             }
         }
+    }
+
+    // Generic color/type fallback for fish variants not listed explicitly (`fish_*` -> `鱼`).
+    if base.starts_with("fish_") || base.ends_with("_fish") {
+        return Some("鱼".to_owned());
     }
 
     // Prefix fallback for `earth_iron_03` -> try second token (`iron`) if prefixed with `earth_` / `stone_`.
@@ -183,6 +189,37 @@ fn fallback_label(low: &str) -> Option<&'static str> {
         "flying_turret_drone" => "飞行炮台无人机",
         "flying_tesla_drone" => "飞行特斯拉无人机",
         "worker" | "worker_female" => "矮人",
+        "dwarf_peasant" | "dwarf_peasant_female" => "矮人平民",
+        "dwarf_fortress" | "dwarf_fortress_female" => "堡垒矮人",
+        "dwarf_fortress_bow" | "dwarf_fortress_bow_female" => "堡垒弓箭手",
+        "dwarf_fortress_sword" | "dwarf_fortress_sword_female" => "堡垒剑士",
+        "fish_red" => "红鱼",
+        "fish_yellow" => "黄鱼",
+        "fish_china" => "锦鲤",
+        "ball_fish" => "河豚",
+        "piranha_deep" => "深海食人鱼",
+        "tadpole" => "蝌蚪",
+        "rat_king" => "鼠王",
+        "cave_goblin_green" => "洞穴绿哥布林",
+        "dark_elf_swordsman" => "黑暗精灵剑士",
+        "dark_elf_woman" => "黑暗精灵女战士",
+        "gargoyley_fire" => "火焰石像鬼",
+        "mummy_reptilian" => "蜥蜴木乃伊",
+        "mummy_boss_reptilian" => "蜥蜴木乃伊首领",
+        "vivern_escort" => "双足飞龙护卫",
+        "vivern_goblin" => "哥布林飞龙",
+        "walk_pumpkin" => "行走南瓜怪",
+        "zombie_fire" => "火焰僵尸",
+        "zombie_boss_santa" => "圣诞僵尸首领",
+        "zombie_halloween1" | "zombie_halloween2" => "万圣节僵尸",
+        "crip_catowl_pet" => "猫头鹰宠物",
+        "ww_bee_wave" => "蜜蜂",
+        "ww_mosquito_wave" => "蚊子",
+        "ww_toothy_wave" => "利齿怪",
+        "ww_lizard_priest_stage2" | "ww_lizard_priest_stage3" => "蜥蜴祭司",
+        "ww_lizard_warrior_stage2" | "ww_lizard_warrior_stage3" => "蜥蜴战士",
+        "ww_lizard_worker_stage2" | "ww_lizard_worker_stage3" => "蜥蜴工人",
+        "tf_level_boss_2" | "tf_level_boss_3" => "关卡首领",
         _ => return None,
     })
 }
