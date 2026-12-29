@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.700.
+//! Standalone RTS-squad + portal-transit + Spark VFX + role-split loot rescue DLL for **Flight Tech (`飞行科技`)** v0.710.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -1882,10 +1882,36 @@ unsafe fn run_loot_rescue(base: usize) {
                     None => (g.x, g.y, radius_px),
                 }
             };
-            let has_enemy = st
-                .enemies
-                .iter()
-                .any(|e| e.hp > 0.0 && (e.is_selected || (e.x - ax).hypot(e.y - ay) <= ar));
+            let local_combat_r = 14.0 * PX_PER_TILE;
+            let has_enemy = if is_tesla {
+                let locked_live = st
+                    .drone_target
+                    .get(&g.ptr)
+                    .map(|&ec| {
+                        !st.stall_bl.is_blocked(ec)
+                            && st.enemies.iter().any(|e| {
+                                e.ptr == ec
+                                    && e.hp > 0.0
+                                    && ((e.x - g.x).hypot(e.y - g.y) <= local_combat_r
+                                        || (e.x - ax).hypot(e.y - ay) <= ar.min(local_combat_r))
+                            })
+                    })
+                    .unwrap_or(false);
+                locked_live
+                    || st.enemies.iter().any(|e| {
+                        e.hp > 0.0
+                            && !st.stall_bl.is_blocked(e.ptr)
+                            && ((e.x - g.x).hypot(e.y - g.y) <= local_combat_r
+                                || (e.is_selected && (e.x - ax).hypot(e.y - ay) <= ar))
+                    })
+            } else {
+                st.enemies.iter().any(|e| {
+                    e.hp > 0.0
+                        && !st.stall_bl.is_blocked(e.ptr)
+                        && ((e.x - g.x).hypot(e.y - g.y) <= local_combat_r
+                            || (e.x - ax).hypot(e.y - ay) <= ar)
+                })
+            };
             let picked = pick_smart_loot(st, g.ptr, g.x, g.y, ax, ay, scan_r);
             let has_loot = picked.is_some();
             let urgent_lava = picked.as_ref().map(|p| p.3).unwrap_or(false);
@@ -2301,6 +2327,9 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                     let leash_r = ar.max(40.0 * PX_PER_TILE);
                     let cur_g = st.guards.iter().find(|g| g.ptr == mob).map(|g| (g.x, g.y));
                     let tp = st.drone_target.get(&mob).and_then(|&ec| {
+                        if st.stall_bl.is_blocked(ec) {
+                            return None;
+                        }
                         st.enemies.iter().find(|e| e.ptr == ec && e.hp > 0.0).and_then(|e| {
                             if e.is_selected || ar < 0.0 {
                                 Some((e.x, e.y))
@@ -2942,14 +2971,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.700 installed (base=0x{base:08X}, wider portal reach 45t/24t + alive-portal transit guard)."
+            "Flight Tech v0.710 installed (base=0x{base:08X}, blue drones collect loot after local clear instead of global selected block)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.700).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.710).");
     install_hook_once();
     0
 }
