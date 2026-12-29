@@ -1,4 +1,4 @@
-//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.580.
+//! Pure, Win32-free policy helpers and offline simulation tests for Flight Tech v0.590.
 //!
 //! Kept free of `unsafe` and engine pointers so `cargo test --lib` verifies dispatch
 //! hysteresis, portal route planning, portal cooldown stability, LOS attack range,
@@ -15,6 +15,9 @@ pub const MIN_PORTAL_SAVING_TILES: f32 = 3.0;
 pub const PORTAL_MIN_PAIR_SEP_TILES: f32 = 2.0;
 pub const PORTAL_MAX_SRC_DIST_TILES: f32 = 14.0;
 pub const PORTAL_MAX_DST_DIST_TILES: f32 = 14.0;
+pub const STUCK_DIST_TILES: f32 = 0.5;
+pub const STUCK_PORTAL_SEC: f32 = 1.5;
+pub const STUCK_PIT_SEC: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlightConfig {
@@ -311,6 +314,48 @@ where
         }
     }
     best.map(|(i, j, c)| (i, j, c, direct_cost))
+}
+
+/// Detects drones trapped in 1-tile stone pits or under closed hatches (moving < 0.5t over
+/// `limit_sec` while trying to reach a goal) and triggers escape (instant portal finish or upward hop).
+#[derive(Clone, Debug, Default)]
+pub struct StuckTracker {
+    entries: HashMap<usize, (f32, f32, f32)>, // mob -> (anchor_x, anchor_y, stalled_sec)
+}
+
+impl StuckTracker {
+    /// Returns `true` when `mob` stayed within `STUCK_DIST_TILES` of its anchor for `>= limit_sec`.
+    /// Automatically resets its timer when triggered or when the drone makes real progress.
+    pub fn update(&mut self, mob: usize, x: f32, y: f32, dt: f32, limit_sec: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() || !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        let thresh_px = STUCK_DIST_TILES * PX_PER_TILE;
+        let Some((ax, ay, sec)) = self.entries.get(&mob).copied() else {
+            self.entries.insert(mob, (x, y, 0.0));
+            return false;
+        };
+        if (x - ax).hypot(y - ay) >= thresh_px {
+            self.entries.insert(mob, (x, y, 0.0));
+            return false;
+        }
+        let next = sec + dt;
+        if next >= limit_sec {
+            self.entries.insert(mob, (x, y, 0.0));
+            true
+        } else {
+            self.entries.insert(mob, (ax, ay, next));
+            false
+        }
+    }
+
+    pub fn reset(&mut self, mob: usize) {
+        self.entries.remove(&mob);
+    }
+
+    pub fn retain_live(&mut self, live: &std::collections::HashSet<usize>) {
+        self.entries.retain(|k, _| live.contains(k));
+    }
 }
 
 /// Detects immortal/unresponsive targets (e.g. a `beetle` whose HP stays unchanged across hits)
@@ -754,5 +799,24 @@ mod tests {
         // When new rally is cleared and old still has threat, old takes over remaining avail!
         let (home, new_q, old_q) = allocate_squads(7, 0.0, 0.0, 4.0, false, true, false);
         assert_eq!((home, new_q, old_q), (2, 0, 5));
+    }
+
+    #[test]
+    fn stuck_tracker_triggers_after_threshold_and_resets_on_progress() {
+        let mut st = StuckTracker::default();
+        let mob = 0x3000usize;
+        // Drone pinned at (98.4, 51.6) moving < 0.1t for 1.5s triggers portal escape.
+        let mut fired = 0;
+        for _ in 0..7 {
+            if st.update(mob, 98.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 0.25, STUCK_PORTAL_SEC) {
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 1);
+
+        // Moving 2 tiles clears stalled timer cleanly.
+        assert!(!st.update(mob, 98.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
+        assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
+        assert!(!st.update(mob, 100.4 * PX_PER_TILE, 51.6 * PX_PER_TILE, 1.0, STUCK_PORTAL_SEC));
     }
 }

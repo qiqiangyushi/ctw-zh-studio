@@ -1,4 +1,4 @@
-//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.580.
+//! Standalone RTS-squad + portal-transit + Spark VFX helper DLL for **Flight Tech (`飞行科技`)** v0.590.
 //!
 //! - Zero D3D11 / ImGui / WndProc hooks — safe alongside any other mod.
 //! - Pins its own module handle (`GET_MODULE_HANDLE_EX_FLAG_PIN`) so exit never crashes.
@@ -27,7 +27,8 @@ mod policy;
 
 use policy::{
     allocate_squads, can_attack_target, plan_portal_route, should_keep_zone_during_cooldown,
-    DispatchHysteresis, FlightConfig, HitLogLimiter, StallBlacklist, PX_PER_TILE,
+    DispatchHysteresis, FlightConfig, HitLogLimiter, StallBlacklist, StuckTracker, PX_PER_TILE,
+    STUCK_PIT_SEC, STUCK_PORTAL_SEC,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void};
@@ -256,6 +257,7 @@ struct State {
     mob_to_drone: HashMap<usize, usize>,
     enemy_assigned: HashMap<usize, u32>,
     stall_bl: StallBlacklist,
+    stuck_tracker: StuckTracker,
     rally_squad: HashSet<usize>,
     secondary_squad: HashSet<usize>,
     rally: Option<RallyPoint>,
@@ -310,6 +312,7 @@ fn default_state() -> State {
         mob_to_drone: HashMap::with_capacity(64),
         enemy_assigned: HashMap::with_capacity(64),
         stall_bl: StallBlacklist::default(),
+        stuck_tracker: StuckTracker::default(),
         rally_squad: HashSet::with_capacity(64),
         secondary_squad: HashSet::with_capacity(32),
         rally: None,
@@ -1443,6 +1446,7 @@ unsafe fn refresh_snapshot(base: usize, st: &mut State, dt_since_last: f32) -> (
     }
     let live_guards: HashSet<usize> = st.guards.iter().map(|g| g.ptr).collect();
     st.mob_to_drone.retain(|m, _| live_guards.contains(m));
+    st.stuck_tracker.retain_live(&live_guards);
 
     let rally_pos = st.rally.as_ref().map(|r| (r.x, r.y));
     let (to_rally, to_home) = rebalance_squads(st, false);
@@ -1904,8 +1908,8 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
         orig(this, dt);
     }
 
+    let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.08 { dt } else { 0.016 };
     if let Some((mob, tf, tx, ty, speed, stop_ring)) = glide_goal {
-        let clamped_dt = if dt.is_finite() && dt > 0.0 && dt < 0.08 { dt } else { 0.016 };
         if let Some((gx, gy)) = get_creature_pos(mob, tf) {
             let dx = tx - gx;
             let dy = ty - gy;
@@ -1932,7 +1936,18 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
 
     if let Some((mob, tf, sx, sy, dx, dy)) = transit_goal {
         if let Some((gx, gy)) = get_creature_pos(mob, tf) {
-            if (sx - gx).hypot(sy - gy) <= PORTAL_ARRIVE_PX {
+            let arrived = (sx - gx).hypot(sy - gy) <= PORTAL_ARRIVE_PX;
+            let stuck_warp = !arrived && {
+                if let Ok(mut guard) = STATE.try_lock() {
+                    guard
+                        .as_mut()
+                        .map(|st| st.stuck_tracker.update(mob, gx, gy, clamped_dt, STUCK_PORTAL_SEC))
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            };
+            if arrived || stuck_warp {
                 let ox = (((mob as i32 / 4) % 5) - 2) as f32 * 40.0;
                 let ex = (dx + ox).max(60.0);
                 let ey = (dy - 40.0).max(60.0);
@@ -1943,11 +1958,40 @@ unsafe extern "thiscall" fn hook_drone_update(this: *mut c_void, dt: f32) {
                         let cd = st.cfg.portal_cooldown_sec;
                         st.portal_transit.remove(&mob);
                         st.portal_cooldown.insert(mob, cd);
+                        st.stuck_tracker.reset(mob);
                     }
                 }
+                let reason = if arrived { "Portal exit" } else { "Portal exit (unstuck)" };
                 log_line(&format!(
-                    "Portal exit: drone emerged at ({ex:.0},{ey:.0}) from portal ({dx:.0},{dy:.0})"
+                    "{reason}: drone emerged at ({ex:.0},{ey:.0}) from portal ({dx:.0},{dy:.0})"
                 ));
+            }
+        }
+    } else if let Some((mob, tf, tx, ty, _, _)) = glide_goal {
+        if let Some((gx, gy)) = get_creature_pos(mob, tf) {
+            let dist = (tx - gx).hypot(ty - gy);
+            if dist > 4.0 * PX_PER_TILE {
+                let escaped = {
+                    if let Ok(mut guard) = STATE.try_lock() {
+                        guard
+                            .as_mut()
+                            .map(|st| st.stuck_tracker.update(mob, gx, gy, clamped_dt, STUCK_PIT_SEC))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                };
+                if escaped {
+                    let ny = (gy - 2.5 * PX_PER_TILE).max(60.0);
+                    set_creature_pos(mob, tf, gx, ny);
+                    log_line(&format!(
+                        "Pit escape: drone hopped ({:.1},{:.1}) -> ({:.1},{:.1})",
+                        gx / PX_PER_TILE,
+                        gy / PX_PER_TILE,
+                        gx / PX_PER_TILE,
+                        ny / PX_PER_TILE
+                    ));
+                }
             }
         }
     }
@@ -2301,14 +2345,14 @@ fn install_hook_once() {
             }
         }
         log_line(&format!(
-            "Flight Tech v0.580 installed (base=0x{base:08X}, dual-rally priority + lean old-rally guard + portal planner + LOS Spark VFX)."
+            "Flight Tech v0.590 installed (base=0x{base:08X}, pit/hatch stuck escape + dual-rally + portal planner + LOS Spark VFX)."
         ));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn luaopen_flight_tech(_l: *mut c_void) -> c_int {
-    log_line("luaopen_flight_tech called (Flight Tech v0.580).");
+    log_line("luaopen_flight_tech called (Flight Tech v0.590).");
     install_hook_once();
     0
 }
