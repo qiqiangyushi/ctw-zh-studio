@@ -233,7 +233,7 @@ impl OverlayApp {
             god_mode_dwarves: gm,
             one_hit_kill: ohk,
             free_dig_machine: fdm,
-            status_line: "v0.219 就绪（原生金框圆形 AI 徽章 + 全量中文悬停 + 智能寻敌）· 按 F8 显示/隐藏".to_string(),
+            status_line: "v0.220 就绪（等比原生画风 AI 徽章 + 全量中文悬停 + 智能寻敌）· 按 F8 显示/隐藏".to_string(),
             hook_status: "等待挂载 Hook...".to_string(),
             panel_tab: PanelTab::Console,
             ai_bridge: BridgeState::new(),
@@ -706,15 +706,17 @@ impl OverlayApp {
         ui.text_disabled("说明：敌方 AI 策略（围门/包抄/分波）需先逆向敌方寻路钩子，本版暂未接入。");
     }
 
-    /// 科技树旁的暖铜「AI」悬浮小按钮（左键开/关 AI 界面，长按鼠标中键任意拖动并自动记住位置）。
+    /// 科技树下方原生画风「AI」圆形徽章（等比对齐右侧三个原生圆按钮；左键开/关，中键拖动记忆位置）。
     fn draw_ai_fab(&mut self, ui: &Ui) {
-        let size = 64.0f32;
         let ds = ui.io().display_size;
-        let max_x = (ds[0] - size - 6.0).max(4.0);
-        let max_y = (ds[1] - size - 6.0).max(4.0);
-        let mut pos = self
-            .ai_fab_pos
-            .unwrap_or([(ds[0] - size - 22.0).max(20.0), 322.0f32.min(max_y)]);
+        // Match native right-side Spine buttons (~84px ring at 2560x1440, proportional to viewport height).
+        let scale = (ds[1] / 1440.0).clamp(0.62, 1.5);
+        let size = (86.0 * scale).round();
+        let max_x = (ds[0] - size - 4.0).max(4.0);
+        let max_y = (ds[1] - size - 4.0).max(4.0);
+        let def_x = (ds[0] - 49.0 * scale - size * 0.5).clamp(4.0, max_x);
+        let def_y = (416.0 * scale).clamp(4.0, max_y);
+        let mut pos = self.ai_fab_pos.unwrap_or([def_x, def_y]);
         pos[0] = pos[0].clamp(4.0, max_x);
         pos[1] = pos[1].clamp(4.0, max_y);
 
@@ -821,11 +823,11 @@ impl ImguiRenderLoop for OverlayApp {
     ) {
         Self::load_chinese_font(ctx);
         Self::apply_warm_dark_style(ctx);
-        const AI_MEDALLION_RGBA: &[u8] = include_bytes!("../assets/ai_medallion_128.rgba");
-        match render_context.load_texture(AI_MEDALLION_RGBA, 128, 128) {
+        const AI_MEDALLION_RGBA: &[u8] = include_bytes!("../assets/ai_medallion_160.rgba");
+        match render_context.load_texture(AI_MEDALLION_RGBA, 160, 160) {
             Ok(tid) => {
                 self.ai_fab_tex = Some(tid);
-                log_line("Loaded circular gold AI medallion texture (128x128 RGBA).");
+                log_line("Loaded circular gold AI medallion texture (160x160 RGBA).");
             }
             Err(e) => log_line(&format!("AI medallion texture load failed (using vector fallback): {e:?}")),
         }
@@ -843,7 +845,7 @@ impl ImguiRenderLoop for OverlayApp {
             Ok(()) => log_line("Smart AI hooks installed: Worker::GetEnemy (0x0084A900) + Worker::ExcludeTask (0x00848080)."),
             Err(e) => log_line(&format!("Smart AI hook failed: {e}")),
         }
-        log_line("D3D11 ImGui overlay v0.219 initialized.");
+        log_line("D3D11 ImGui overlay v0.220 initialized.");
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -896,7 +898,7 @@ impl ImguiRenderLoop for OverlayApp {
 
         let mut open = self.visible;
         let mut hide_clicked = false;
-        ui.window("CTW增强 游戏内实时控制台 v0.219")
+        ui.window("CTW增强 游戏内实时控制台 v0.220")
             .opened(&mut open)
             .position([70.0, 60.0], Condition::FirstUseEver)
             .size([880.0, 820.0], Condition::FirstUseEver)
@@ -1517,7 +1519,7 @@ fn install_hook_once() {
         return;
     }
     let hraw = MODULE_RAW.load(Ordering::SeqCst);
-    log_line("Installing standalone Rust D3D11 Present hook (v0.219)...");
+    log_line("Installing standalone Rust D3D11 Present hook (v0.220)...");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(800));
         let hmod = HINSTANCE(hraw as *mut c_void);
