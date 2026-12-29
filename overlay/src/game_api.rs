@@ -47,7 +47,7 @@ const OFF_WORLD_VIEW_POS_Y: usize = 0x470;
 const OFF_WORLD_BLOCK_SIZE: usize = 0x488;
 const OFF_WORLD_BLOCK_SIZE_SCALED: usize = 0x48C;
 const CRAFT_RES_STRIDE: usize = 0x298;
-const OFF_RES_NAME_SSO: usize = 0x04; // MSVC std::string { union[16], size(+0x10), cap(+0x14) }
+const OFF_RES_NAME_SSO: usize = 0x5C; // PDB: CraftResource.Name(+0x58) -> BaseString(+0x04); verified 2104/2104 in CraftWorld.exe
 const OFF_RES_FLAGS: usize = 0x40;
 const FLAG_RES_SKIP: u32 = 0x0200_0000;
 
